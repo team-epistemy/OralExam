@@ -3454,12 +3454,26 @@ class ExamAssignQuestion(BaseModel):
     q: str = Field(min_length=1, max_length=5000)
 
 
+def _clean_answer_limit(v) -> Optional[int]:
+    """Validate a raw per-answer limit from an untyped config dict: int seconds in
+    [15, 1800], else None (no limit)."""
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        return None
+    return n if 15 <= n <= 1800 else None
+
+
 class AssignExamRequest(BaseModel):
     """Persist a built exam variant's questions and create an assignment from them."""
     title: str = Field(min_length=1, max_length=300)
     questions: List[ExamAssignQuestion]
     difficulty: str = Field(default="balanced", pattern=r"^(recall|balanced|deep)$")
     duration_minutes: Optional[int] = None
+    # Optional per-answer time limit (seconds). None = no per-answer limit (default);
+    # the whole-exam duration_minutes still applies. Lockdown deterrent: leaves no
+    # time to look an answer up in another tab.
+    answer_time_limit_seconds: Optional[int] = Field(default=None, ge=15, le=1800)
     assignment_type: str = Field(default="assignment", pattern=r"^(practice|assignment|exam)$")
     # Case-based assessment: when true, students can open the course reference
     # materials ("View Case") during the exam. Default off (issue S-E-2.1#2).
@@ -3486,6 +3500,10 @@ class UpdateAssignmentRequest(BaseModel):
     questions: List[ExamAssignQuestion]
     difficulty: str = Field(default="balanced", pattern=r"^(recall|balanced|deep)$")
     duration_minutes: Optional[int] = None
+    # Optional per-answer time limit (seconds). None = no per-answer limit (default);
+    # the whole-exam duration_minutes still applies. Lockdown deterrent: leaves no
+    # time to look an answer up in another tab.
+    answer_time_limit_seconds: Optional[int] = Field(default=None, ge=15, le=1800)
     assignment_type: str = Field(default="assignment", pattern=r"^(practice|assignment|exam)$")
     include_case: bool = False
     session_id: Optional[str] = None
@@ -4028,6 +4046,7 @@ def _register_questions(app: FastAPI, deps) -> None:
                     cfg = _json.dumps({
                         "adaptive": True, "max_questions": len(question_ids),
                         "time_limit_minutes": req.duration_minutes,
+                        "answer_time_limit_seconds": req.answer_time_limit_seconds,
                         "difficulty": req.difficulty, "shuffle_questions": False,
                         "include_case": req.include_case,
                         # Snapshot the week scope so it stays attributed to this
@@ -4221,6 +4240,7 @@ def _register_questions(app: FastAPI, deps) -> None:
                     cfg = _json.dumps({
                         "adaptive": True, "max_questions": len(question_ids),
                         "time_limit_minutes": req.duration_minutes,
+                        "answer_time_limit_seconds": req.answer_time_limit_seconds,
                         "difficulty": req.difficulty, "shuffle_questions": False,
                         "include_case": req.include_case,
                         "scope_session_id": req.session_id,
@@ -4719,6 +4739,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     "adaptive": config_raw.get("adaptive", True),
                     "max_questions": len(question_ids),
                     "time_limit_minutes": config_raw.get("duration_minutes"),
+                    "answer_time_limit_seconds": _clean_answer_limit(config_raw.get("answer_time_limit_seconds")),
                     "difficulty": config_raw.get("difficulty", "balanced"),
                     "shuffle_questions": config_raw.get("shuffle_questions", False),
                     "include_case": config_raw.get("include_case", False),
@@ -4947,6 +4968,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     "status": arow[4],
                     "difficulty": cfg.get("difficulty", "balanced"),
                     "duration_minutes": cfg.get("time_limit_minutes"),
+                    "answer_time_limit_seconds": cfg.get("answer_time_limit_seconds"),
                     "include_case": bool(cfg.get("include_case")),
                     "question_count": len(questions),
                     "questions": questions,

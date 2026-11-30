@@ -72,6 +72,7 @@ export interface AssignmentPreview {
   status: string;
   difficulty: string;
   duration_minutes: number | null;
+  answer_time_limit_seconds?: number | null;
   include_case: boolean;
   question_count: number;
   questions: Array<{ question_id: string; topic: string; text: string; index: number }>;
@@ -231,7 +232,7 @@ export type AssignmentType = 'practice' | 'assignment' | 'exam';
 
 export async function assignExam(
   courseId: string,
-  body: { title: string; questions: ExamVariantQuestion[]; difficulty: string; duration_minutes?: number; assignment_type?: AssignmentType; include_case?: boolean; session_id?: string; scope_concepts?: string[]; draft?: boolean },
+  body: { title: string; questions: ExamVariantQuestion[]; difficulty: string; duration_minutes?: number; answer_time_limit_seconds?: number; assignment_type?: AssignmentType; include_case?: boolean; session_id?: string; scope_concepts?: string[]; draft?: boolean },
 ): Promise<AssignExamResult> {
   return post<AssignExamResult>(`/api/courses/${courseId}/exams/assign`, body);
 }
@@ -242,7 +243,7 @@ export async function assignExam(
 // code 'has_attempts' if a real student has already started it.
 export async function updateAssignment(
   assignmentId: string,
-  body: { title: string; questions: ExamVariantQuestion[]; difficulty: string; duration_minutes?: number; assignment_type?: AssignmentType; include_case?: boolean; session_id?: string; scope_concepts?: string[] },
+  body: { title: string; questions: ExamVariantQuestion[]; difficulty: string; duration_minutes?: number; answer_time_limit_seconds?: number; assignment_type?: AssignmentType; include_case?: boolean; session_id?: string; scope_concepts?: string[] },
 ): Promise<AssignExamResult & { code?: string }> {
   return post<AssignExamResult & { code?: string }>(`/api/assignments/${assignmentId}/update`, body);
 }

@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useMutation } from '@tanstack/react-query';
-import { Send, Loader2, CheckCircle, ChevronLeft, ChevronRight, Clock, Mic, Volume2, VolumeX, BookOpen, MessageSquare } from 'lucide-react';
+import { Send, Loader2, CheckCircle, ChevronLeft, ChevronRight, Clock, Mic, Volume2, VolumeX, BookOpen, MessageSquare, ShieldAlert } from 'lucide-react';
 import { downloadTranscriptPdf, examTranscript } from '../../transcript';
 import { typeNoun, typeNounLower } from '../../assignmentType';
 import { startExamSession, submitAnswer, getSessionStatus, completeSession, getAssignmentCase, publishAssignment, discardDraft, getAnswerAudioUrl, uploadAnswerAudio, recordIntegrityEvent, type IntegrityEvent } from '../../api/exam';
@@ -95,15 +95,18 @@ interface AssignmentMeta {
   question_count: number | null;
   assignment_type: string;
   text_first: boolean;
+  // Optional per-answer time limit set by the professor; null/absent = no limit.
+  answer_time_limit_seconds?: number | null;
 }
 
 async function fetchAssignmentMeta(assignmentId: string): Promise<AssignmentMeta> {
-  const data = await get<{ config?: { time_limit_minutes?: number; max_questions?: number }; assignment_type?: string; text_first?: boolean }>(`/api/assignments/${assignmentId}`);
+  const data = await get<{ config?: { time_limit_minutes?: number; max_questions?: number; answer_time_limit_seconds?: number | null }; assignment_type?: string; text_first?: boolean }>(`/api/assignments/${assignmentId}`);
   return {
     duration_minutes: data.config?.time_limit_minutes ?? null,
     question_count: data.config?.max_questions ?? null,
     assignment_type: data.assignment_type ?? 'assignment',
     text_first: data.text_first ?? true,
+    answer_time_limit_seconds: data.config?.answer_time_limit_seconds ?? null,
   };
 }
 
@@ -672,6 +675,10 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
   // Demo speaking tests are a pure spoken experience: no EDS numbers, no concept
   // map, no text box (see the render gates below). Practice/preview keep them.
   const showDraftScores = (isPractice || preview) && !isDemo;
+  // Lockdown (browser-level deterrents): graded, authenticated attempts only —
+  // never practice, professor preview, or demo. A browser can't stop a second
+  // device; this makes the copy-paste-to-another-tab route inconvenient and visible.
+  const lockdown = !preview && !isDemo && !isPractice;
 
   // Auto-speak the latest examiner line (question or probe) as it appears.
   useEffect(() => {
@@ -760,6 +767,10 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
   // clock (startTime = now). Only called from the readiness screen's Start button.
   const beginExam = useCallback(async () => {
     if (!assignmentId || starting) return;
+    // Must be requested inside the Start click (user gesture), before any await.
+    const fsRequest = lockdown && document.fullscreenEnabled && !document.fullscreenElement
+      ? document.documentElement.requestFullscreen().catch(() => {})
+      : null;
     setStarting(true);
     setError('');
     try {
@@ -789,6 +800,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
       setGraphNodes([]); setGraphEdges([]); setLitNodes([]); setLitEdges([]);
       setStartTime(now);
       setDurationMinutes(dur);
+      if (fsRequest) await fsRequest;   // settle fullscreen before the lockdown gate checks it
       setPhase('taking');
       if (!preview && !isDemo) saveExamState(assignmentId, {
         version: EXAM_STATE_VERSION,
@@ -804,7 +816,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
     } finally {
       setStarting(false);
     }
-  }, [assignmentId, starting, meta, durationMinutes, isPractice, practiceTimed, preview]);
+  }, [assignmentId, starting, meta, durationMinutes, isPractice, practiceTimed, preview, lockdown]);
 
   // Pre-flight mic permission check on the readiness screen. Requests audio, then
   // immediately releases the stream — we only want to surface permission state so
@@ -894,6 +906,54 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
       document.removeEventListener('fullscreenchange', onFs);
     };
   }, [preview, isDemo, sessionId, phase]);
+
+  // ── Lockdown mode (prevent, on top of the detect-and-flag above) ───────────
+  // During a graded attempt: block copy/cut/paste/context-menu/drag-drop, keep the
+  // exam fullscreen, and cover the exam with a blocking overlay whenever the
+  // student leaves the tab or exits fullscreen. The clock keeps running (pausing
+  // would reward leaving). Window `blur` is deliberately NOT a trigger — it also
+  // fires when focus moves into an embedded case viewer or a mic permission prompt.
+  const [lockViolation, setLockViolation] = useState<null | 'tab' | 'fullscreen'>(null);
+  const [lockViolations, setLockViolations] = useState(0);
+  const fsSupported = typeof document !== 'undefined' && !!document.fullscreenEnabled;
+  const enterFullscreen = useCallback(async () => {
+    if (!fsSupported || document.fullscreenElement) return;
+    try { await document.documentElement.requestFullscreen(); } catch { /* user/browser refused */ }
+  }, [fsSupported]);
+
+  useEffect(() => {
+    if (!lockdown || phase !== 'taking') { setLockViolation(null); return; }
+    // Resumed after a refresh (or fullscreen was refused) → gate until fullscreen.
+    if (fsSupported && !document.fullscreenElement) setLockViolation('fullscreen');
+    const flag = (kind: 'tab' | 'fullscreen') => {
+      setLockViolation(kind);
+      setLockViolations(n => n + 1);
+    };
+    const block = (e: Event) => e.preventDefault();
+    const onVis = () => { if (document.hidden) flag('tab'); };
+    const onFs = () => { if (fsSupported && !document.fullscreenElement) flag('fullscreen'); };
+    const blocked = ['copy', 'cut', 'paste', 'contextmenu', 'drop', 'dragstart'] as const;
+    blocked.forEach(t => document.addEventListener(t, block));
+    document.addEventListener('visibilitychange', onVis);
+    document.addEventListener('fullscreenchange', onFs);
+    return () => {
+      blocked.forEach(t => document.removeEventListener(t, block));
+      document.removeEventListener('visibilitychange', onVis);
+      document.removeEventListener('fullscreenchange', onFs);
+    };
+  }, [lockdown, phase, fsSupported]);
+
+  // Leave fullscreen once the attempt is over.
+  useEffect(() => {
+    if (lockdown && (phase === 'review' || phase === 'done') && document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
+    }
+  }, [lockdown, phase]);
+
+  const returnToExam = useCallback(async () => {
+    await enterFullscreen();
+    if (!fsSupported || document.fullscreenElement) setLockViolation(null);
+  }, [enterFullscreen, fsSupported]);
 
   // ── Countdown timer ────────────────────────────────────────────────────────
 
@@ -1074,9 +1134,10 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
 
   // ── Handle answer submit ───────────────────────────────────────────────────
 
-  const handleAnswer = useCallback(() => {
-    if (!draft.trim() || answerMutation.isPending || timerExpired) return;
-    const studentText = draft.trim();
+  // forcedText: used by the per-answer timer to submit on expiry (even if empty).
+  const handleAnswer = useCallback((forcedText?: string) => {
+    const studentText = (typeof forcedText === 'string' ? forcedText : draft).trim();
+    if (!studentText || answerMutation.isPending || timerExpired) return;
     stopMic();          // end dictation so it can't spill into the next turn
     const subTurn = qData[current]?.attempts || 0;
     setDraft('');
@@ -1107,6 +1168,43 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
     })();
   }, [draft, current, answerMutation, scrollBottom, timerExpired, stopMic,
       qData, isDemo, sessionId, stopRecordingAndGetBlob]);
+
+  // ── Per-answer time limit (optional, professor-set; off by default) ────────
+  // Each examiner turn (question or follow-up probe) gets its own countdown.
+  // Deadlines are keyed per turn and kept in a ref, so navigating away and back
+  // does not reset the clock. On expiry, whatever is drafted is submitted
+  // (or a "no answer" marker). Never applies to demo speaking tests.
+  const answerLimit = !isDemo ? (meta?.answer_time_limit_seconds ?? null) : null;
+  const answerDeadlinesRef = useRef<Record<string, number>>({});
+  const [answerSecondsLeft, setAnswerSecondsLeft] = useState<number | null>(null);
+  const lastTurn = cur?.turns[cur.turns.length - 1];
+  const awaitingAnswer = phase === 'taking' && !!cur && !cur.done && lastTurn?.role === 'evaluator'
+    && !answerMutation.isPending && !timerExpired;
+  const turnKey = cur ? `${current}:${cur.turns.length}` : '';
+  const handleAnswerRef = useRef(handleAnswer);
+  handleAnswerRef.current = handleAnswer;
+  const draftRef = useRef(draft);
+  draftRef.current = draft;
+
+  useEffect(() => {
+    if (!answerLimit || !awaitingAnswer) { setAnswerSecondsLeft(null); return; }
+    const deadlines = answerDeadlinesRef.current;
+    if (!deadlines[turnKey]) deadlines[turnKey] = Date.now() + answerLimit * 1000;
+    const deadline = deadlines[turnKey];
+    let fired = false;
+    const tick = () => {
+      const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+      setAnswerSecondsLeft(left);
+      if (left === 0 && !fired) {
+        fired = true;
+        const text = draftRef.current.trim() || '(No answer — time ran out)';
+        handleAnswerRef.current(text);
+      }
+    };
+    tick();
+    const id = setInterval(tick, 500);
+    return () => clearInterval(id);
+  }, [answerLimit, awaitingAnswer, turnKey]);
 
   // ── Keyboard shortcut ──────────────────────────────────────────────────────
 
@@ -1261,6 +1359,12 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
             <li className="flex gap-2"><CheckCircle className="w-4 h-4 text-success mt-0.5 flex-shrink-0" /> Answer by voice (microphone) or by typing — your choice, and you can switch anytime.</li>
             <li className="flex gap-2"><CheckCircle className="w-4 h-4 text-success mt-0.5 flex-shrink-0" /> Your progress auto-saves; if you refresh, you'll resume where you left off.</li>
             <li className="flex gap-2"><CheckCircle className="w-4 h-4 text-success mt-0.5 flex-shrink-0" /> Keep this {typeLower} open in a single browser tab.</li>
+            {!isDemo && meta?.answer_time_limit_seconds ? (
+              <li className="flex gap-2"><Clock className="w-4 h-4 text-gold mt-0.5 flex-shrink-0" /> <span><strong>Timed answers:</strong> you have {meta.answer_time_limit_seconds} seconds for each answer (including follow-ups). When time runs out, whatever you've said or typed is submitted.</span></li>
+            ) : null}
+            {lockdown && (
+              <li className="flex gap-2"><ShieldAlert className="w-4 h-4 text-red-600 mt-0.5 flex-shrink-0" /> <span><strong>Lockdown mode:</strong> this {typeLower} runs full-screen. Copy, paste and right-click are disabled, and leaving the window or full-screen is recorded and shown to your instructor.</span></li>
+            )}
             {!isDemo && (
               <li className="flex gap-2"><CheckCircle className="w-4 h-4 text-success mt-0.5 flex-shrink-0" /> When you answer by voice, your spoken answers are recorded so your instructor can review them. Recordings are kept for 30 days.</li>
             )}
@@ -1546,6 +1650,24 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
 
   return (
     <div className="max-w-7xl mx-auto flex flex-col min-h-[80vh]">
+      {lockViolation && (
+        <div role="alertdialog" aria-modal="true" className="fixed inset-0 z-[100] bg-navy/95 flex items-center justify-center p-6">
+          <div className="bg-white rounded-xl max-w-md w-full p-6 text-center shadow-xl">
+            <ShieldAlert className="w-10 h-10 text-red-600 mx-auto mb-3" />
+            <h2 className="text-lg font-semibold text-ink mb-2">
+              {lockViolation === 'tab' ? 'You left the exam window' : 'This exam must stay full-screen'}
+            </h2>
+            <p className="text-sm text-ink-light mb-4">
+              {lockViolations > 0
+                ? <>This has been recorded and is visible to your instructor ({lockViolations} {lockViolations === 1 ? 'time' : 'times'} so far). The timer is still running.</>
+                : <>Return to full-screen to continue. The timer is running.</>}
+            </p>
+            <button onClick={returnToExam} className="px-4 py-2 bg-navy text-white rounded-lg text-sm font-medium hover:bg-navy/90">
+              Return to {typeLower}
+            </button>
+          </div>
+        </div>
+      )}
       {preview && (
         <div className="flex items-center gap-2 bg-purple-50 border border-purple-200 text-purple-800 rounded-xl px-4 py-2.5 mb-3 text-sm">
           <span className="font-semibold">Preview</span>
@@ -1710,6 +1832,13 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
             </div>
           ) : (
             <div className="mb-3">
+              {answerSecondsLeft !== null && (
+                <div className={`flex items-center gap-1.5 text-xs font-medium mb-1.5 ${answerSecondsLeft <= 15 ? 'text-red-600' : 'text-ink-light'}`}>
+                  <Clock className="w-3.5 h-3.5" />
+                  Time left for this answer: {Math.floor(answerSecondsLeft / 60)}:{String(answerSecondsLeft % 60).padStart(2, '0')}
+                  <span className="text-muted font-normal">— submits automatically when it runs out</span>
+                </div>
+              )}
               {/* Demo speaking tests are voice-only — the typed-answer box is
                   hidden; the mic dictates into the (unseen) draft and submits. */}
               {!isDemo ? (
@@ -1751,7 +1880,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
                   {ttsOn ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
                 </button>
                 <button
-                  onClick={handleAnswer}
+                  onClick={() => handleAnswer()}
                   disabled={!draft.trim() || answerMutation.isPending}
                   className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 bg-navy text-white rounded-lg text-sm font-medium hover:bg-navy-light disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                 >
