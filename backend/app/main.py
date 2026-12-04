@@ -226,6 +226,18 @@ def migrate() -> None:
             print(f"applying {migration_032.name} ...")
             cur.execute(migration_032.read_text())
 
+        # Always apply migration_033 (exam_session.question_overrides; idempotent)
+        migration_033 = db_dir / "migration_033_session_overrides.sql"
+        if migration_033.exists():
+            print(f"applying {migration_033.name} ...")
+            cur.execute(migration_033.read_text())
+
+        # Always apply migration_034 (exam_session.integrity_flags; idempotent)
+        migration_034 = db_dir / "migration_034_integrity_flags.sql"
+        if migration_034.exists():
+            print(f"applying {migration_034.name} ...")
+            cur.execute(migration_034.read_text())
+
     conn.commit()
     print("all schemas applied")
 
