@@ -55,6 +55,20 @@ EDS_BETA = 0.6
 # Generativity bonus weight for novel extensions beyond expected path.
 EDS_GAMMA = 0.15
 
+
+def compute_eds(node_score: float, edge_score: float, gen_score: float = 0.0) -> float:
+    """Correctness-only EDS in [0, 1] = clamp01(α·node + β·edge + γ·gen).
+
+    Two scored signals: concepts named correctly (node) and multi-concept / causal
+    links correct (edge). Used by the class-performance dashboard's topic MASTERY
+    figure, which passes only node+edge (gen defaults to 0), so the result is the
+    pure coverage score regardless of the live EDS_GAMMA bonus. There is no
+    authenticity/recitation gate — genuineness is not part of the rubric.
+    """
+    eds = EDS_ALPHA * node_score + EDS_BETA * edge_score + EDS_GAMMA * gen_score
+    return round(min(1.0, max(0.0, eds)), 4)
+
+
 # -- Upload / Ingestion Limits -------------------------------------------------
 
 # Largest single file accepted for upload. Above this, presign rejects with a
