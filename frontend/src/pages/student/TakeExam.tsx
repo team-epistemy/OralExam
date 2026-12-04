@@ -14,6 +14,7 @@ import { EDSGauge, EDSBreakdown, EDSExplainer } from '../../components/Eds';
 import type { ExamQuestion, AnswerResponse, EDSComponents } from '../../api/exam';
 import ProctoringConsent from '../../components/ProctoringConsent';
 import { useProctoring } from '../../proctoring/useProctoring';
+import { uploadAnswerAudio } from '../../api/proctoring';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -408,6 +409,9 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
   const mediaRecRef = useRef<MediaRecorder | null>(null);
   const recChunksRef = useRef<Blob[]>([]);
   const recStreamRef = useRef<MediaStream | null>(null);
+  // Latest recorded answer clip (Google-STT path), kept after transcription so
+  // the submit handler can upload it for instructor re-listen (authed exams only).
+  const lastAudioBlobRef = useRef<Blob | null>(null);
   const spokenRef = useRef<string>('');
   // Org "text-first render" flag (from assignment meta): true = show probe immediately +
   // play TTS async; false = reveal probe text together with the audio. Kept in a ref so
@@ -537,6 +541,9 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
           mediaRecRef.current = null;
           setListening(false); setSpeaking(false);
           if (!blob.size) return;
+          // Keep the clip for upload on submit (non-demo); the ASR transcript
+          // still drives the answer text below.
+          lastAudioBlobRef.current = isDemo ? null : blob;
           setTranscribing(true);
           try {
             const transcript = isDemo ? await demoTranscribe(demoToken!, blob) : await transcribeAudio(blob);
@@ -1026,8 +1033,16 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
     scrollBottom();
 
     if (needsProctor && proctorConsent === 'granted') proctorCapture(current);  // response snapshot
+    // Upload the spoken-answer clip for instructor re-listen (authed exams only;
+    // reuses the proctoring session_media plumbing). Fire-and-forget — never
+    // blocks grading. turn_index is the question's sub-turn (this attempt).
+    const clip = lastAudioBlobRef.current;
+    lastAudioBlobRef.current = null;
+    if (!isDemo && sessionId && clip && clip.size > 0) {
+      void uploadAnswerAudio(sessionId, clip, current).catch(() => {});  // turn_index = question index
+    }
     answerMutation.mutate({ questionIndex: current, text: studentText });
-  }, [draft, current, answerMutation, scrollBottom, timerExpired, stopMic, needsProctor, proctorConsent, proctorCapture]);
+  }, [draft, current, answerMutation, scrollBottom, timerExpired, stopMic, needsProctor, proctorConsent, proctorCapture, isDemo, sessionId]);
 
   // ── Keyboard shortcut ──────────────────────────────────────────────────────
 

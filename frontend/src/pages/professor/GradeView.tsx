@@ -102,6 +102,7 @@ interface TurnEvaluation {
   eds_delta: number;
   feedback?: string;
   rationale?: string;
+  transcription_suspect?: boolean;
   cefr?: Cefr | null;
   components?: {
     node_coverage?: number | null;
@@ -467,6 +468,7 @@ function groupByQuestion(evals: TurnEvaluation[]) {
         question_text: attempts.find((a) => a.question_text)?.question_text || '',
         eds_score: best.eds_score,
         eds_bucket: best.eds_bucket,
+        transcription_suspect: attempts.some((a) => a.transcription_suspect),
         attempts,
       };
     });
@@ -722,33 +724,55 @@ function ProctoringPanel({ sessionId }: { sessionId: string }) {
   });
   if (media.length === 0) return null;
   const identity = media.find((m) => m.kind === 'identity');
-  const rest = media.filter((m) => m.kind !== 'identity');
+  const audio = media.filter((m) => m.kind === 'response_audio');
+  const rest = media.filter((m) => m.kind !== 'identity' && m.kind !== 'response_audio');
   const label = (m: { kind: string; turn_index: number | null }) =>
     m.kind === 'response' ? `Answer${m.turn_index != null ? ` ${m.turn_index + 1}` : ''}` : 'Proctor';
+  const snapshotCount = media.length - audio.length;
   return (
     <div className="rounded-lg bg-white border border-gray-200 p-4 space-y-3">
       <div className="flex items-center justify-between">
-        <h4 className="text-xs font-medium text-gray-500 uppercase tracking-wide">Proctoring — {media.length} snapshot{media.length === 1 ? '' : 's'}</h4>
-        <span className="text-[11px] text-gray-400">camera stills · integrity review</span>
+        <h4 className="text-xs font-medium text-gray-500 uppercase tracking-wide">
+          Proctoring — {snapshotCount} snapshot{snapshotCount === 1 ? '' : 's'}
+          {audio.length > 0 && ` · ${audio.length} recording${audio.length === 1 ? '' : 's'}`}
+        </h4>
+        <span className="text-[11px] text-gray-400">integrity review</span>
       </div>
-      <div className="flex gap-4">
-        {identity && (
-          <figure className="flex-shrink-0">
-            <img src={identity.url} alt="identity" className="w-28 h-28 object-cover rounded-lg border border-gray-200" />
-            <figcaption className="text-[11px] text-gray-500 mt-1 text-center">Identity</figcaption>
-          </figure>
-        )}
-        <div className="flex gap-2 overflow-x-auto">
-          {rest.map((m) => (
-            <figure key={m.media_id} className="flex-shrink-0">
-              <img src={m.url} alt={m.kind} className="w-20 h-20 object-cover rounded border border-gray-200" />
-              <figcaption className="text-[10px] text-gray-400 mt-0.5 text-center">
-                {label(m)}{m.captured_at ? ` · ${new Date(m.captured_at).toLocaleTimeString()}` : ''}
-              </figcaption>
+      {(identity || rest.length > 0) && (
+        <div className="flex gap-4">
+          {identity && (
+            <figure className="flex-shrink-0">
+              <img src={identity.url} alt="identity" className="w-28 h-28 object-cover rounded-lg border border-gray-200" />
+              <figcaption className="text-[11px] text-gray-500 mt-1 text-center">Identity</figcaption>
             </figure>
-          ))}
+          )}
+          <div className="flex gap-2 overflow-x-auto">
+            {rest.map((m) => (
+              <figure key={m.media_id} className="flex-shrink-0">
+                <img src={m.url} alt={m.kind} className="w-20 h-20 object-cover rounded border border-gray-200" />
+                <figcaption className="text-[10px] text-gray-400 mt-0.5 text-center">
+                  {label(m)}{m.captured_at ? ` · ${new Date(m.captured_at).toLocaleTimeString()}` : ''}
+                </figcaption>
+              </figure>
+            ))}
+          </div>
         </div>
-      </div>
+      )}
+      {audio.length > 0 && (
+        <div className="space-y-1.5">
+          {audio
+            .slice()
+            .sort((a, b) => (a.turn_index ?? 0) - (b.turn_index ?? 0))
+            .map((m) => (
+              <div key={m.media_id} className="flex items-center gap-2">
+                <span className="text-[11px] text-gray-500 w-20 flex-shrink-0">
+                  Answer{m.turn_index != null ? ` ${m.turn_index + 1}` : ''}
+                </span>
+                <audio controls preload="none" src={m.url} className="h-8 w-full max-w-sm" />
+              </div>
+            ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -859,24 +883,32 @@ function SessionDetail({
               <div key={group.turn_index} className="bg-white rounded-lg border border-gray-100 p-4">
                 <div className="flex items-start justify-between gap-3 mb-2">
                   <p className="text-sm font-medium text-gray-900">Q{group.turn_index + 1}. {group.question_text || 'Question'}</p>
-                  {(() => {
-                    // A speaking exam's score is a CEFR band, not an EDS bucket —
-                    // show the band so the header matches the panel below it.
-                    // Re-graded against the reviewer's committed overrides.
-                    const gc = effectiveResult(group.attempts, applied);
-                    if (gc) {
+                  <div className="flex items-center gap-2 flex-shrink-0">
+                    {group.transcription_suspect && (
+                      <span className="inline-flex items-center gap-1 text-xs font-medium whitespace-nowrap px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200"
+                            title="An answer here looks like a possible speech-to-text error — review the transcript (and the recording, if present).">
+                        <AlertTriangle className="w-3 h-3" /> Review — possible mishear
+                      </span>
+                    )}
+                    {(() => {
+                      // A speaking exam's score is a CEFR band, not an EDS bucket —
+                      // show the band so the header matches the panel below it.
+                      // Re-graded against the reviewer's committed overrides.
+                      const gc = effectiveResult(group.attempts, applied);
+                      if (gc) {
+                        return (
+                          <span className={`text-xs font-semibold whitespace-nowrap px-2 py-0.5 rounded ${bandStyle(Math.round(gc.overall_score ?? 0))}`}>
+                            {gc.overall_band}
+                          </span>
+                        );
+                      }
                       return (
-                        <span className={`text-xs font-semibold whitespace-nowrap px-2 py-0.5 rounded ${bandStyle(Math.round(gc.overall_score ?? 0))}`}>
-                          {gc.overall_band}
+                        <span className={`text-xs font-semibold whitespace-nowrap px-2 py-0.5 rounded ${edsBgColor(group.eds_score * 100)} ${edsColor(group.eds_score * 100)}`}>
+                          {Math.round(group.eds_score * 100)} · {group.eds_bucket}
                         </span>
                       );
-                    }
-                    return (
-                      <span className={`text-xs font-semibold whitespace-nowrap px-2 py-0.5 rounded ${edsBgColor(group.eds_score * 100)} ${edsColor(group.eds_score * 100)}`}>
-                        {Math.round(group.eds_score * 100)} · {group.eds_bucket}
-                      </span>
-                    );
-                  })()}
+                    })()}
+                  </div>
                 </div>
                 <div className="space-y-2">
                   {group.attempts.map((ev, i) => (
@@ -899,6 +931,11 @@ function SessionDetail({
                         {ev.cefr?.words?.length && !sessionGrade.anonymized
                           ? <AnswerWithPauses words={ev.cefr.words} />
                           : (ev.student_answer || <em className="text-gray-400">no answer</em>)}
+                        {ev.transcription_suspect && (
+                          <span className="ml-2 inline-flex items-center gap-1 text-[11px] font-medium text-amber-700" title="This response may be a speech-to-text error.">
+                            <AlertTriangle className="w-3 h-3" /> possible mishear
+                          </span>
+                        )}
                       </p>
                       {(ev.rationale || ev.feedback) && (
                         <div className="mt-2">

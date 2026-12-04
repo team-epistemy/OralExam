@@ -12,19 +12,20 @@ export default function ProctoringConsent({
           <div className="w-10 h-10 rounded-xl bg-blue-50 flex items-center justify-center">
             <Camera className="w-5 h-5 text-blue-600" />
           </div>
-          <h1 className="text-lg font-semibold text-gray-900">Camera monitoring for this exam</h1>
+          <h1 className="text-lg font-semibold text-gray-900">Monitoring for this exam</h1>
         </div>
         <p className="text-sm text-gray-600">
-          This exam is proctored. With your consent, your camera will capture still images while you take it:
+          This exam is proctored. With your consent, while you take it we capture:
         </p>
         <ul className="text-sm text-gray-600 list-disc pl-5 space-y-1">
           <li>a photo at the start to confirm your identity,</li>
-          <li>periodic snapshots during the exam, and</li>
-          <li>a snapshot as you submit each answer.</li>
+          <li>periodic camera snapshots during the exam,</li>
+          <li>a snapshot as you submit each answer, and</li>
+          <li>a recording of each spoken answer, for review.</li>
         </ul>
         <div className="rounded-lg bg-gray-50 border border-gray-100 p-3 text-xs text-gray-500 space-y-1">
-          <p className="flex items-center gap-1.5 text-gray-600 font-medium"><ShieldCheck className="w-3.5 h-3.5" /> How your images are handled</p>
-          <p>Still images only — no audio or continuous video. They are stored securely, visible only to your instructor and exam administrators for integrity review, and deleted after 90 days.</p>
+          <p className="flex items-center gap-1.5 text-gray-600 font-medium"><ShieldCheck className="w-3.5 h-3.5" /> How this is handled</p>
+          <p>Still images and your spoken-answer recordings only — no continuous video. They are stored securely, visible only to your instructor and exam administrators for integrity review, and deleted after 90 days.</p>
         </div>
         <p className="text-sm text-gray-600">
           If you decline, you won't be able to take this proctored exam. You can close this and contact your instructor.

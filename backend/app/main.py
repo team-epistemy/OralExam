@@ -238,6 +238,12 @@ def migrate() -> None:
             print(f"applying {migration_034.name} ...")
             cur.execute(migration_034.read_text())
 
+        # Always apply migration_035 (session_media.kind += 'response_audio'; idempotent)
+        migration_035 = db_dir / "migration_035_response_audio_media.sql"
+        if migration_035.exists():
+            print(f"applying {migration_035.name} ...")
+            cur.execute(migration_035.read_text())
+
     conn.commit()
     print("all schemas applied")
 
