@@ -1,7 +1,7 @@
 import { useState, useEffect, useMemo } from 'react';
 import { useParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Users, BarChart3, CheckCircle2, ChevronDown, ChevronUp, X, Save, Loader2 } from 'lucide-react';
+import { Users, BarChart3, CheckCircle2, ChevronDown, ChevronUp, X, Save, Loader2, AlertTriangle } from 'lucide-react';
 import { get, post } from '../../api/client';
 import { getCefrCalibration, saveCefrCalibration } from '../../api/exam';
 import { listProctoring } from '../../api/proctoring';
@@ -16,6 +16,21 @@ interface SessionSummary {
   overall_eds: number | null;
   completed_at: string | null;
   anonymized?: boolean;
+  integrity_flags?: Record<string, number>;
+}
+
+// Compact "3 tab-switches · 2 pastes" summary from the integrity counts.
+const INTEGRITY_LABELS: Record<string, string> = {
+  tab_hidden: 'tab-switch', window_blur: 'left window', paste: 'paste',
+  copy: 'copy', context_menu: 'right-click', fullscreen_exit: 'left fullscreen',
+};
+function integritySummary(flags?: Record<string, number>): string {
+  if (!flags) return '';
+  const parts = Object.entries(flags)
+    .filter(([, n]) => n > 0)
+    .sort((a, b) => b[1] - a[1])
+    .map(([k, n]) => `${n} ${INTEGRITY_LABELS[k] || k}${n > 1 && !/s$/.test(INTEGRITY_LABELS[k] || k) ? 's' : ''}`);
+  return parts.join(' · ');
 }
 
 interface AssignmentDetail {
@@ -103,28 +118,28 @@ interface GradeReleaseResponse {
   grades: Array<{ session_id: string; student_id: string; grade_id: string; final_score?: number; status: string }>;
 }
 
+// Band thresholds mirror the backend EDS buckets (high >= 0.7, medium >= 0.3,
+// low) so the row Band and the per-question bucket tell the same story:
+//   Advanced >= 70 · Intermediate 30-69 · Beginner < 30.
 function edsColor(score: number | null): string {
   if (score === null) return 'text-gray-400';
-  if (score >= 85) return 'text-green-600';
-  if (score >= 70) return 'text-blue-600';
-  if (score >= 50) return 'text-yellow-600';
+  if (score >= 70) return 'text-green-600';
+  if (score >= 30) return 'text-yellow-600';
   return 'text-red-600';
 }
 
 function edsBgColor(score: number | null): string {
   if (score === null) return 'bg-gray-50';
-  if (score >= 85) return 'bg-green-50';
-  if (score >= 70) return 'bg-blue-50';
-  if (score >= 50) return 'bg-yellow-50';
+  if (score >= 70) return 'bg-green-50';
+  if (score >= 30) return 'bg-yellow-50';
   return 'bg-red-50';
 }
 
 function edsBand(score: number | null): string {
   if (score === null) return 'N/A';
-  if (score >= 85) return 'Distinction';
-  if (score >= 70) return 'Proficient';
-  if (score >= 50) return 'Developing';
-  return 'Starting';
+  if (score >= 70) return 'Advanced';
+  if (score >= 30) return 'Intermediate';
+  return 'Beginner';
 }
 
 // ── CEFR speaking panel ──────────────────────────────────────────────────────
@@ -654,7 +669,15 @@ function SessionRow({
   return (
     <>
       <tr className="hover:bg-gray-50 cursor-pointer transition-colors" onClick={onToggle}>
-        <td className="px-5 py-3"><p className="text-sm font-medium text-gray-900">{session.student_email}</p></td>
+        <td className="px-5 py-3">
+          <p className="text-sm font-medium text-gray-900">{session.student_email}</p>
+          {integritySummary(session.integrity_flags) && (
+            <span className="mt-0.5 inline-flex items-center gap-1 text-[11px] font-medium text-amber-700"
+                  title="Client-side integrity signals during the exam — detection only, review in context.">
+              <AlertTriangle className="w-3 h-3" /> {integritySummary(session.integrity_flags)}
+            </span>
+          )}
+        </td>
         <td className="px-5 py-3">{statusBadge(session.status)}</td>
         {!isSpeaking && (
           <td className="px-5 py-3">
@@ -822,7 +845,7 @@ function SessionDetail({
     <div className="space-y-4">
       {sessionGrade.anonymized && (
         <div className="rounded-lg bg-blue-50 border border-blue-100 px-3 py-2 text-xs text-blue-800">
-          Practice test — anonymized. Student identity and verbatim answers are hidden; only scores and reasoning are shown.
+          Practice test — student identity is anonymized (shown as “Student N”). Answers and scores are shown so you can see how each response maps to its score.
         </div>
       )}
       <ProctoringPanel sessionId={sessionId} />
@@ -875,10 +898,13 @@ function SessionDetail({
                             pauses marked — the same view the student gets. */}
                         {ev.cefr?.words?.length && !sessionGrade.anonymized
                           ? <AnswerWithPauses words={ev.cefr.words} />
-                          : (ev.student_answer || <em className="text-gray-400">{sessionGrade.anonymized ? 'hidden (anonymized)' : 'no answer'}</em>)}
+                          : (ev.student_answer || <em className="text-gray-400">no answer</em>)}
                       </p>
                       {(ev.rationale || ev.feedback) && (
-                        <p className="mt-1 text-xs text-gray-500"><span className="font-medium text-gray-600">Why this score:</span>{' '}{ev.rationale || ev.feedback}</p>
+                        <div className="mt-2">
+                          <p className="text-xs font-semibold uppercase tracking-wide text-gray-700">Scoring Details</p>
+                          <p className="mt-0.5 text-sm text-gray-800 leading-relaxed">{ev.rationale || ev.feedback}</p>
+                        </div>
                       )}
                       {ev.cefr && (
                         <>
@@ -891,8 +917,10 @@ function SessionDetail({
                         </>
                       )}
                       {ev.components && (
-                        <div className="mt-1 flex flex-wrap gap-x-3 gap-y-0.5 text-[11px] text-gray-400">
-                          {ev.components.recitation_gate != null && <span>authenticity R={ev.components.recitation_gate.toFixed(2)}</span>}
+                        <div className="mt-1.5 flex flex-wrap gap-x-3 gap-y-0.5 text-xs font-medium text-gray-700">
+                          {/* authenticity (R) is captured but NOT part of the EDS score
+                              (α·concepts + β·links; γ=0, no R-gate), so it's omitted here
+                              to avoid implying it drives the number. */}
                           {ev.components.node_coverage != null && <span>concepts {Math.round(ev.components.node_coverage * 100)}%</span>}
                           {ev.components.edge_coverage != null && <span>causal links {Math.round(ev.components.edge_coverage * 100)}%</span>}
                         </div>

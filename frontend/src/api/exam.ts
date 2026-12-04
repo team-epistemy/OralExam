@@ -80,6 +80,11 @@ export interface AnswerResponse {
   eds_question?: number;
   eds_components?: EDSComponents;
   cefr?: CefrTurn; // present only for the communication (CEFR speaking) exam
+  // Examiner gave up probing a stuck question (repeated answer) → advance.
+  move_on?: boolean;
+  // Student signalled stress → swap in an easier backup question in place.
+  stressed?: boolean;
+  replacement_question?: { text: string; topic: string; concept_id: string };
 }
 
 // Human per-dimension band overrides for the CEFR speaking exam (calibration).
@@ -203,6 +208,14 @@ export async function submitAnswer(
   });
 }
 
+// Report a client-side integrity event (tab switch, paste, …) during an exam.
+// Detection only + non-punitive; fire-and-forget from the caller.
+export type IntegrityEvent =
+  | 'tab_hidden' | 'window_blur' | 'paste' | 'copy' | 'context_menu' | 'fullscreen_exit';
+export async function recordIntegrityEvent(sessionId: string, event: IntegrityEvent): Promise<void> {
+  await post(`/api/sessions/${sessionId}/integrity`, { event });
+}
+
 export async function getSessionStatus(sessionId: string): Promise<SessionStatus> {
   return get<SessionStatus>(`/api/sessions/${sessionId}/status`);
 }
@@ -316,6 +329,17 @@ export async function assignExam(
   body: { title: string; questions: ExamVariantQuestion[]; difficulty: string; duration_minutes?: number; assignment_type?: AssignmentType; include_case?: boolean; session_id?: string; scope_concepts?: string[]; draft?: boolean },
 ): Promise<AssignExamResult> {
   return post<AssignExamResult>(`/api/courses/${courseId}/exams/assign`, body);
+}
+
+// Edit an existing assignment in place, preserving its id (continued-draft /
+// edit-assignment flows). Status is unchanged server-side; the caller flips a
+// draft to active with publishAssignment afterward. Returns status 'error' with
+// code 'has_attempts' if a real student has already started it.
+export async function updateAssignment(
+  assignmentId: string,
+  body: { title: string; questions: ExamVariantQuestion[]; difficulty: string; duration_minutes?: number; assignment_type?: AssignmentType; include_case?: boolean; session_id?: string; scope_concepts?: string[] },
+): Promise<AssignExamResult & { code?: string }> {
+  return post<AssignExamResult & { code?: string }>(`/api/assignments/${assignmentId}/update`, body);
 }
 
 export async function publishAssignment(assignmentId: string): Promise<{ status: string; assignment_id: string }> {
