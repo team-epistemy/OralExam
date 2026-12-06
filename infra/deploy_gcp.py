@@ -73,15 +73,17 @@ def migrate_command() -> str:
     # One-off migrate: run the container's `migrate` subcommand with Cloud SQL attached.
     # (Idempotent — applies every migration_0NN present, incl. 033/034/035.)
     # `migrate` is an ARG to the image ENTRYPOINT (python -m backend.app.main), so
-    # use --args. Also --clear-command: `jobs deploy` MERGES, so a prior bad
-    # `--command migrate` persists and keeps overriding the entrypoint unless
-    # explicitly cleared (→ exec fails trying to run a binary named "migrate").
+    # use --args (NOT --command, which overrides the entrypoint). `jobs deploy`
+    # MERGES spec, so delete any existing job first — otherwise a previously-set
+    # --command sticks and keeps overriding the entrypoint (no --clear-command in
+    # gcloud 565). Delete is harmless: it's a stateless one-off runner.
     return (
+        f"gcloud run jobs delete epistemy-migrate --project {PROJECT} --region {REGION} --quiet 2>/dev/null; "
         f"gcloud run jobs deploy epistemy-migrate --project {PROJECT} --region {REGION} "
         f"--image {AR_IMAGE} --service-account {RUNTIME_SA} "
         f"--set-cloudsql-instances {CLOUDSQL} "
         f"--set-env-vars {','.join(f'{k}={v}' for k, v in ENV.items())} "
-        f"--clear-command --args migrate --max-retries 0 "
+        f"--args migrate --max-retries 0 "
         f"&& gcloud run jobs execute epistemy-migrate --project {PROJECT} --region {REGION} --wait"
     )
 
