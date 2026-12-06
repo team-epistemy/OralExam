@@ -58,13 +58,14 @@ def build() -> None:
 
 
 def deploy_command() -> str:
-    env_flag = ",".join(f"{k}={v}" for k, v in ENV.items())
+    # IMAGE-ONLY swap. The port adds NO new backend env vars, and the live service
+    # carries vars this script must not clobber (EPISTEMY_AUTH_PROVIDER=gcip, the
+    # GCIP api key, Pub/Sub, Vertex). `gcloud run deploy --image` WITHOUT
+    # --set-env-vars preserves the existing env/SA/cloudsql/resources — so we only
+    # swap the container image. (Confirmed against `services describe` 2026-12-05.)
     return (
         f"gcloud run deploy {SERVICE} --project {PROJECT} --region {REGION} "
-        f"--image {AR_IMAGE} --service-account {RUNTIME_SA} "
-        f"--add-cloudsql-instances {CLOUDSQL} "
-        f"--memory 2Gi --cpu 2 --no-allow-unauthenticated "
-        f"--set-env-vars {env_flag}"
+        f"--image {AR_IMAGE}"
     )
 
 
