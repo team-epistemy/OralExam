@@ -32,6 +32,15 @@ def migrate() -> None:
     db_dir = pathlib.Path(__file__).resolve().parent.parent / "db"
 
     with conn.cursor() as cur:
+        # Some migrations run data statements (e.g. the migration_002 session dedup)
+        # against FORCE-RLS tables whose policies evaluate current_setting('app.org_id').
+        # On AWS the owner role bypasses RLS so this never fires; on GCP Cloud SQL the
+        # owner is NOT bypassrls, so the policy evaluates and errors with
+        # "unrecognized configuration parameter app.org_id" unless the GUC is set.
+        # Set a dummy tenant for the migrate session — harmless where RLS is bypassed,
+        # and migrations are schema DDL (any RLS-filtered backfill is a historical
+        # no-op under the dummy org).
+        cur.execute("SELECT set_config('app.org_id', '00000000-0000-0000-0000-000000000000', false)")
         # Only apply schema.sql if the org table doesn't exist yet
         cur.execute(
             "SELECT EXISTS (SELECT 1 FROM information_schema.tables "
