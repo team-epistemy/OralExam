@@ -72,12 +72,15 @@ def deploy_command() -> str:
 def migrate_command() -> str:
     # One-off migrate: run the container's `migrate` subcommand with Cloud SQL attached.
     # (Idempotent — applies every migration_0NN present, incl. 033/034/035.)
+    # NOTE: `migrate` is an ARG to the image ENTRYPOINT (python -m backend.app.main),
+    # so use --args (overrides CMD) NOT --command (overrides the entrypoint → exec
+    # fails trying to run a binary named "migrate").
     return (
         f"gcloud run jobs deploy epistemy-migrate --project {PROJECT} --region {REGION} "
         f"--image {AR_IMAGE} --service-account {RUNTIME_SA} "
         f"--set-cloudsql-instances {CLOUDSQL} "
         f"--set-env-vars {','.join(f'{k}={v}' for k, v in ENV.items())} "
-        f"--command migrate --max-retries 0 "
+        f"--args migrate --max-retries 0 "
         f"&& gcloud run jobs execute epistemy-migrate --project {PROJECT} --region {REGION} --wait"
     )
 
