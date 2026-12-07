@@ -32,6 +32,15 @@ def migrate() -> None:
     db_dir = pathlib.Path(__file__).resolve().parent.parent / "db"
 
     with conn.cursor() as cur:
+        # Some migrations run data statements (e.g. the migration_002 session dedup)
+        # against FORCE-RLS tables whose policies evaluate current_setting('app.org_id').
+        # On AWS the owner role bypasses RLS so this never fires; on GCP Cloud SQL the
+        # owner is NOT bypassrls, so the policy evaluates and errors with
+        # "unrecognized configuration parameter app.org_id" unless the GUC is set.
+        # Set a dummy tenant for the migrate session — harmless where RLS is bypassed,
+        # and migrations are schema DDL (any RLS-filtered backfill is a historical
+        # no-op under the dummy org).
+        cur.execute("SELECT set_config('app.org_id', '00000000-0000-0000-0000-000000000000', false)")
         # Only apply schema.sql if the org table doesn't exist yet
         cur.execute(
             "SELECT EXISTS (SELECT 1 FROM information_schema.tables "
@@ -226,6 +235,24 @@ def migrate() -> None:
             print(f"applying {migration_032.name} ...")
             cur.execute(migration_032.read_text())
 
+        # Always apply migration_033 (exam_session.question_overrides; idempotent)
+        migration_033 = db_dir / "migration_033_session_overrides.sql"
+        if migration_033.exists():
+            print(f"applying {migration_033.name} ...")
+            cur.execute(migration_033.read_text())
+
+        # Always apply migration_034 (exam_session.integrity_flags; idempotent)
+        migration_034 = db_dir / "migration_034_integrity_flags.sql"
+        if migration_034.exists():
+            print(f"applying {migration_034.name} ...")
+            cur.execute(migration_034.read_text())
+
+        # Always apply migration_035 (session_media.kind += 'response_audio'; idempotent)
+        migration_035 = db_dir / "migration_035_response_audio_media.sql"
+        if migration_035.exists():
+            print(f"applying {migration_035.name} ...")
+            cur.execute(migration_035.read_text())
+
     conn.commit()
     print("all schemas applied")
 
@@ -287,11 +314,30 @@ def smoke() -> None:
     smoke_test.run(load_settings())
 
 
+def seed_cohort() -> None:
+    """Seed N synthetic students against a real assignment (demo/test data).
+
+    Usage: seed-cohort <course_name> <assignment_title> [n=10] [curve=bell] [domain] [max_followups]
+    """
+    from backend.app import seed_cohort as sc
+    args = sys.argv[2:]
+    if len(args) < 2:
+        print("usage: seed-cohort <course_name> <assignment_title> [n] [curve] [domain] [max_followups]")
+        return
+    course, title = args[0], args[1]
+    n = int(args[2]) if len(args) > 2 else 10
+    curve = args[3] if len(args) > 3 else "bell"
+    domain = args[4] if len(args) > 4 else "columbia.demo"
+    max_followups = int(args[5]) if len(args) > 5 else 1
+    sc.run(course, title, n=n, curve=curve, domain=domain, max_followups=max_followups)
+
+
 def main() -> None:
     """Dispatch on the first CLI argument."""
     command = sys.argv[1] if len(sys.argv) > 1 else "serve"
     {"serve": serve, "worker": worker, "migrate": migrate,
-     "clean": clean, "bootstrap": bootstrap, "smoke": smoke}.get(command, serve)()
+     "clean": clean, "bootstrap": bootstrap, "smoke": smoke,
+     "seed-cohort": seed_cohort}.get(command, serve)()
 
 
 if __name__ == "__main__":

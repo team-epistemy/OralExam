@@ -4,7 +4,7 @@ import { useMutation } from '@tanstack/react-query';
 import { Send, Loader2, CheckCircle, ChevronLeft, ChevronRight, Clock, Mic, Volume2, VolumeX, BookOpen, MessageSquare } from 'lucide-react';
 import { downloadTranscriptPdf, examTranscript } from '../../transcript';
 import { typeNoun, typeNounLower } from '../../assignmentType';
-import { startExamSession, submitAnswer, getSessionStatus, completeSession, getAssignmentCase, publishAssignment, discardDraft, transcribeAudio } from '../../api/exam';
+import { startExamSession, submitAnswer, getSessionStatus, completeSession, getAssignmentCase, publishAssignment, discardDraft, transcribeAudio, recordIntegrityEvent, type IntegrityEvent } from '../../api/exam';
 import type { CaseMaterial } from '../../api/exam';
 import { demoMeta, demoCase, demoStart, demoAnswer, demoComplete, demoTts, demoTranscribe } from '../../api/demo';
 import { get } from '../../api/client';
@@ -14,6 +14,7 @@ import { EDSGauge, EDSBreakdown, EDSExplainer } from '../../components/Eds';
 import type { ExamQuestion, AnswerResponse, EDSComponents } from '../../api/exam';
 import ProctoringConsent from '../../components/ProctoringConsent';
 import { useProctoring } from '../../proctoring/useProctoring';
+import { uploadAnswerAudio } from '../../api/proctoring';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -408,6 +409,9 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
   const mediaRecRef = useRef<MediaRecorder | null>(null);
   const recChunksRef = useRef<Blob[]>([]);
   const recStreamRef = useRef<MediaStream | null>(null);
+  // Latest recorded answer clip (Google-STT path), kept after transcription so
+  // the submit handler can upload it for instructor re-listen (authed exams only).
+  const lastAudioBlobRef = useRef<Blob | null>(null);
   const spokenRef = useRef<string>('');
   // Org "text-first render" flag (from assignment meta): true = show probe immediately +
   // play TTS async; false = reveal probe text together with the audio. Kept in a ref so
@@ -537,6 +541,9 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
           mediaRecRef.current = null;
           setListening(false); setSpeaking(false);
           if (!blob.size) return;
+          // Keep the clip for upload on submit (non-demo); the ASR transcript
+          // still drives the answer text below.
+          lastAudioBlobRef.current = isDemo ? null : blob;
           setTranscribing(true);
           try {
             const transcript = isDemo ? await demoTranscribe(demoToken!, blob) : await transcribeAudio(blob);
@@ -854,6 +861,42 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
 
   const timerExpired = durationMinutes !== null && secondsRemaining === 0;
 
+  // ── Exam integrity logging (detect-and-flag) ───────────────────────────────
+  // Authenticated exams only, during the attempt: report tab switches, window
+  // blur, paste/copy, context-menu, and fullscreen-exit so the professor can see
+  // them in GradeView. Detection only — a browser can't block other apps — and
+  // non-punitive. Each event type is throttled so a flurry counts once.
+  useEffect(() => {
+    if (preview || isDemo || !sessionId || phase !== 'taking') return;
+    const last: Record<string, number> = {};
+    const report = (event: IntegrityEvent) => {
+      const now = Date.now();
+      if (last[event] && now - last[event] < 2000) return;   // throttle per type
+      last[event] = now;
+      void recordIntegrityEvent(sessionId, event).catch(() => {});
+    };
+    const onVis = () => { if (document.hidden) report('tab_hidden'); };
+    const onBlur = () => report('window_blur');
+    const onPaste = () => report('paste');
+    const onCopy = () => report('copy');
+    const onCtx = () => report('context_menu');
+    const onFs = () => { if (!document.fullscreenElement) report('fullscreen_exit'); };
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('paste', onPaste);
+    document.addEventListener('copy', onCopy);
+    document.addEventListener('contextmenu', onCtx);
+    document.addEventListener('fullscreenchange', onFs);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('paste', onPaste);
+      document.removeEventListener('copy', onCopy);
+      document.removeEventListener('contextmenu', onCtx);
+      document.removeEventListener('fullscreenchange', onFs);
+    };
+  }, [preview, isDemo, sessionId, phase]);
+
   // ── Scroll to bottom of chat ───────────────────────────────────────────────
 
   const scrollBottom = useCallback(() => {
@@ -882,15 +925,41 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
     },
     onSuccess: (data: AnswerResponse, variables) => {
       const { questionIndex } = variables;
+
+      // ── Stress fallback: the backend swapped in an easier backup question for
+      //    this slot. Replace the question in place, reset its conversation, and
+      //    narrate the reassurance + new question. No score is committed here.
+      if (data.replacement_question) {
+        const rq = data.replacement_question;
+        const reassure = data.probe || "No problem — let's try a different question.";
+        setQuestions((prev) => prev.map((q, i) =>
+          i === questionIndex ? { ...q, text: rq.text, topic: rq.topic } : q));
+        setQData((prev) => prev.map((q, i) => i === questionIndex ? {
+          ...q,
+          turns: [...q.turns,
+            { role: 'evaluator' as const, text: reassure },
+            { role: 'evaluator' as const, text: `Question ${questionIndex + 1}. ${rq.text}` }],
+          attempts: 0, attempted: false, done: false, score: 0, edsComponents: null,
+        } : q));
+        setDraft('');
+        spokenRef.current = '';   // let the auto-speak narrate the new question
+        scrollBottom();
+        return;
+      }
+
       const attempt = (qData[questionIndex]?.attempts || 0) + 1;
       const maxed = attempt >= MAX_TURNS;
-      const advance = maxed;
+      // Advance on the turn cap OR when the backend decides the student is stuck
+      // repeating the same answer and we should move on.
+      const advance = maxed || !!data.move_on;
 
       // Show the student ONLY the examiner's spoken probe. `feedback` is an internal
       // grader assessment (used for scoring/professor review), never surfaced here.
       let bubble: string;
       if (advance) {
-        bubble = 'Answer recorded.';
+        // On a move-on, speak the examiner's actual move-on line; on the plain
+        // turn cap, the neutral "recorded" acknowledgement.
+        bubble = data.move_on ? (data.probe || 'Let’s move on.') : 'Answer recorded.';
       } else {
         bubble = data.probe || 'Could you say more about your reasoning?';
       }
@@ -911,6 +980,11 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
           }),
         );
         scrollBottom();
+        // On a stuck move-on, gently advance to the next question after the
+        // examiner's line has been shown (and had a beat to narrate).
+        if (data.move_on && questionIndex < N - 1) {
+          setTimeout(() => goTo(questionIndex + 1), 1400);
+        }
       };
 
       const canTts = ttsOn && ttsAvailable;
@@ -959,8 +1033,16 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
     scrollBottom();
 
     if (needsProctor && proctorConsent === 'granted') proctorCapture(current);  // response snapshot
+    // Upload the spoken-answer clip for instructor re-listen (authed exams only;
+    // reuses the proctoring session_media plumbing). Fire-and-forget — never
+    // blocks grading. turn_index is the question's sub-turn (this attempt).
+    const clip = lastAudioBlobRef.current;
+    lastAudioBlobRef.current = null;
+    if (!isDemo && sessionId && clip && clip.size > 0) {
+      void uploadAnswerAudio(sessionId, clip, current).catch(() => {});  // turn_index = question index
+    }
     answerMutation.mutate({ questionIndex: current, text: studentText });
-  }, [draft, current, answerMutation, scrollBottom, timerExpired, stopMic, needsProctor, proctorConsent, proctorCapture]);
+  }, [draft, current, answerMutation, scrollBottom, timerExpired, stopMic, needsProctor, proctorConsent, proctorCapture, isDemo, sessionId]);
 
   // ── Keyboard shortcut ──────────────────────────────────────────────────────
 
