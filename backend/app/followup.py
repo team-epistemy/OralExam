@@ -62,3 +62,28 @@ def looks_stressed(text):
     """True if the answer plainly expresses distress / inability to continue."""
     t = normalize_answer(text)
     return any(phrase in t for phrase in STRESS_PHRASES)
+
+
+# The student is asking the EXAMINER to clarify/rephrase the question (not
+# answering it). Such a turn must be answered helpfully and NOT scored/penalized.
+# Deterministic fallback for the obvious cases; the eval model's `clarify` flag
+# catches the rest. Kept conservative — requires an explicit ask-to-clarify cue,
+# not merely a question mark (students may phrase a real answer as a question).
+CLARIFY_PHRASES = (
+    "can you rephrase", "could you rephrase", "please rephrase", "rephrase the question",
+    "can you repeat", "could you repeat", "repeat the question", "say that again",
+    "can you reword", "reword the question", "restate the question",
+    "what do you mean", "what does that mean", "i don't understand the question",
+    "i dont understand the question", "i don't understand what", "not sure what you're asking",
+    "not sure what you are asking", "what are you asking", "can you clarify",
+    "could you clarify", "please clarify", "can you explain the question",
+    "can you give an example", "could you give an example", "can you give me an example",
+    "what do you mean by", "which part", "can you simplify",
+)
+
+
+def looks_like_clarifying_question(text):
+    """True if the student is asking the examiner to clarify/rephrase, rather than
+    attempting an answer. Conservative keyword match (see CLARIFY_PHRASES)."""
+    t = normalize_answer(text)
+    return any(phrase in t for phrase in CLARIFY_PHRASES)

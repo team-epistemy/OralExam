@@ -35,6 +35,9 @@ export interface AnswerResponse {
   replacement_question?: { text: string; topic: string; concept_id: string };
   // Examiner flagged this answer as a likely speech-to-text error (for review).
   transcription_suspect?: boolean;
+  // Student asked a clarifying question — `probe` carries the examiner's
+  // clarification; the turn is NOT scored and must not consume an attempt.
+  clarify?: boolean;
 }
 
 export interface SessionStatus {

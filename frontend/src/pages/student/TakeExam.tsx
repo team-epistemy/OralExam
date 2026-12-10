@@ -968,6 +968,21 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
     onSuccess: (data: AnswerResponse, variables) => {
       const { questionIndex } = variables;
 
+      // ── Clarifying question: the student asked the examiner to clarify, not
+      //    answered. Show the clarification and keep the question OPEN — do not
+      //    score, do not consume an attempt, do not advance. The student answers
+      //    next. (`data.probe` carries the examiner's clarification.)
+      if (data.clarify) {
+        const reply = data.probe || "Sure — take it as asking you to reason through it in your own words.";
+        setQData((prev) => prev.map((q, i) => i === questionIndex
+          ? { ...q, turns: [...q.turns, { role: 'evaluator' as const, text: reply }] }
+          : q));
+        setDraft('');
+        spokenRef.current = '';   // narrate the clarification
+        scrollBottom();
+        return;
+      }
+
       // ── Stress fallback: the backend swapped in an easier backup question for
       //    this slot. Replace the question in place, reset its conversation, and
       //    narrate the reassurance + new question. No score is committed here.

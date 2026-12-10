@@ -5,6 +5,7 @@ suite collects without fastapi — matching how CI installs only the lean deps.
 """
 from backend.app.followup import count_trailing_repeats as _count_trailing_repeats
 from backend.app.followup import looks_stressed as _looks_stressed
+from backend.app.followup import looks_like_clarifying_question as _clarify
 
 
 def test_repeats_novel_answer_is_zero():
@@ -47,3 +48,19 @@ def test_normal_answers_not_flagged_as_stress():
               "Little's Law relates L, lambda and W.",
               "I think throughput stays constant here."]:
         assert not _looks_stressed(t), t
+
+
+def test_clarifying_questions_detected():
+    for t in ["Can you rephrase the question?", "What do you mean by that?",
+              "Could you repeat that please", "I don't understand the question",
+              "can you give an example?", "what are you asking exactly",
+              "can you clarify what you mean", "can you simplify this"]:
+        assert _clarify(t), t
+
+
+def test_real_answers_not_flagged_as_clarifying():
+    for t in ["Throughput is the rate work exits the system.",
+              "Little's Law says L = lambda times W.",
+              "I think utilization rises because arrivals outpace service.",
+              "The queue grows when arrival rate exceeds service rate."]:
+        assert not _clarify(t), t

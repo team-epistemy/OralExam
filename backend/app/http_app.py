@@ -155,7 +155,32 @@ from backend.app.followup import (  # noqa: E402
     MOVE_ON_LINE as _MOVE_ON_LINE,
     count_trailing_repeats as _count_trailing_repeats,
     looks_stressed as _looks_stressed,
+    looks_like_clarifying_question as _looks_like_clarifying_question,
 )
+
+
+# Spoken-clarification prompt: when a student asks the examiner to clarify/rephrase
+# the question (rather than answering it), produce a helpful conversational reply.
+# Per product decision, it MAY include an illustrative example/analogy — but must
+# clarify the QUESTION, never hand over the exam's actual answer.
+_CLARIFIER_TEMPLATE = (
+    "You are a warm oral examiner. The student is NOT answering yet — they asked you to "
+    "clarify the question below. Respond in 1-3 spoken sentences that help them understand "
+    "what's being asked. You MAY give a brief illustrative example or analogy, but it must "
+    "be a DIFFERENT scenario used only to explain the question — never state, lead to, or "
+    "hint at the actual answer to the exam question. Then invite them to answer. "
+    "No preamble, no 'great question', just the clarification.\n"
+    'Exam question: "{{QUESTION_TEXT}}"\n'
+    'Student said: "{{STUDENT_TEXT}}"\n'
+    'Respond ONLY with minified JSON, no prose, no code fences: '
+    '{"clarification": "the spoken clarification, 1-3 sentences"}'
+)
+
+
+def build_clarifier_prompt(question_text: str, student_text: str) -> str:
+    return (_CLARIFIER_TEMPLATE
+            .replace("{{QUESTION_TEXT}}", question_text or "")
+            .replace("{{STUDENT_TEXT}}", student_text or ""))
 
 
 def build_examiner_eval_prompt(repo, org_id, question_text, expected_path,
@@ -1232,6 +1257,21 @@ def _demo_answer_turn(repo, settings, org_id, course_id, student_id, session_id,
                        ORDER BY answered_at""",
                     (session_id, question_id, actual_turn_id))
         prior = [r[0] for r in cur.fetchall() if r[0]]
+
+    # Clarifying question (demo): answer it, return UNSCORED (no evaluation row) so
+    # it carries no EDS and doesn't consume an attempt — same as the authed flow.
+    if _looks_like_clarifying_question(answer_text):
+        try:
+            cj = call_bedrock(settings, build_clarifier_prompt(question_text, answer_text),
+                              answer_text, max_tokens=LLM_MAX_TOKENS_EVALUATION,
+                              temperature=0.3, retries=1, timeout=_EVAL_TIMEOUT_S)
+            reply = (cj.get("clarification") or "").strip()
+        except Exception as exc:
+            logger.warning("demo clarifier failed: %s", exc)
+            reply = ""
+        return {"answered": False, "adequate": False, "feedback": "",
+                "probe": reply or "Sure — take it as asking you to reason through it in your own words.",
+                "eds_delta": 0, "clarify": True}
 
     use_eds = bool(expected_path.get("nodes"))
     probe_directive = ""
@@ -5625,6 +5665,30 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     )
                     prior_answers = [r[0] for r in cur.fetchall() if r[0]]
 
+                # ── Clarifying question (never penalized) ────────────────
+                # The student is asking the examiner to clarify/rephrase, not
+                # answering. Reply helpfully and return WITHOUT writing any
+                # evaluation row (no EDS impact) — the frontend keeps the question
+                # open and does not consume an attempt. Deterministic catch here;
+                # the eval model's `clarify` flag catches less obvious phrasings
+                # below. (Demo previews get this too — it's not a score.)
+                def _clarify_reply():
+                    try:
+                        cj = call_bedrock(
+                            settings, build_clarifier_prompt(question_text, req.answer_text),
+                            req.answer_text, max_tokens=LLM_MAX_TOKENS_EVALUATION,
+                            temperature=0.3, retries=1, timeout=_EVAL_TIMEOUT_S)
+                        txt = (cj.get("clarification") or "").strip()
+                    except Exception as exc:
+                        logger.warning("clarifier call failed: %s", exc)
+                        txt = ""
+                    return txt or ("Sure — think of it as asking you to walk through the "
+                                   "reasoning in your own words. Take your time and give it a go.")
+
+                if _looks_like_clarifying_question(req.answer_text):
+                    return {"answered": False, "adequate": False, "feedback": "",
+                            "probe": _clarify_reply(), "eds_delta": 0, "clarify": True}
+
                 # ── Stress fallback ──────────────────────────────────────
                 # A student signalling distress ("I'm stressed, I don't know this")
                 # gets a different, easier question from the course banks instead of
@@ -5802,11 +5866,21 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     feedback = (parsed.get("feedback") or "").strip()
                     probe = (parsed.get("probe") or "").strip()
                     transcription_suspect = bool(parsed.get("transcription_suspect", False))
+                    clarify_flag = bool(parsed.get("clarify", False))
                 except Exception as eval_err:
                     logger.warning("Bedrock Socratic eval failed: %s", eval_err)
                     answered, adequate, feedback, probe = _heuristic_eval(
                         req.answer_text
                     )
+                    clarify_flag = False
+
+                # Model-detected clarifying question (phrasings the keyword list
+                # missed): answer it, return UNSCORED — no evaluation row written,
+                # so no EDS impact and the attempt isn't consumed. (sonnet path;
+                # the deterministic catch above covers hybrid.)
+                if clarify_flag:
+                    return {"answered": False, "adequate": False, "feedback": "",
+                            "probe": _clarify_reply(), "eds_delta": 0, "clarify": True}
 
                 # ── Compute EDS score ────────────────────────────────────
                 if not use_eds_formula:
