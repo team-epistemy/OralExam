@@ -50,6 +50,7 @@ interface TurnEvaluation {
   eds_delta: number;
   feedback?: string;
   rationale?: string;
+  transcription_suspect?: boolean;
   components?: {
     node_coverage?: number | null;
     edge_coverage?: number | null;
@@ -356,7 +357,11 @@ function SessionDetail({
                       {group.attempts.length > 1 && (
                         <p className="text-[11px] uppercase tracking-wide text-gray-400">{i === 0 ? 'Initial answer' : `Probe response ${i}`}</p>
                       )}
-                      <p className="text-sm text-gray-700"><span className="text-gray-400">Answer:</span>{' '}{ev.student_answer || <em className="text-gray-400">{sessionGrade.anonymized ? 'hidden (anonymized)' : 'no answer'}</em>}</p>
+                      <p className="text-sm text-gray-700"><span className="text-gray-400">Answer:</span>{' '}{ev.student_answer || <em className="text-gray-400">{sessionGrade.anonymized ? 'hidden (anonymized)' : 'no answer'}</em>}
+                        {ev.transcription_suspect && (
+                          <span title="The examiner flagged this answer as a likely speech-to-text mishearing. It was judged on intended meaning and not penalized." className="ml-2 inline-flex items-center rounded-full bg-amber-50 border border-amber-200 px-2 py-0.5 text-[10px] font-medium text-amber-700 align-middle">possible mishear</span>
+                        )}
+                      </p>
                       {(ev.rationale || ev.feedback) && (
                         <p className="mt-1 text-xs text-gray-500"><span className="font-medium text-gray-600">Why this score:</span>{' '}{ev.rationale || ev.feedback}</p>
                       )}

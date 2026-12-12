@@ -28,6 +28,9 @@ export interface AnswerResponse {
   eds_delta: number;
   eds_question?: number;
   eds_components?: EDSComponents;
+  // Examiner flagged the answer as a likely speech-to-text mishearing. Judged on
+  // intended meaning and never penalized; surfaced to the professor for review.
+  transcription_suspect?: boolean;
 }
 
 export interface SessionStatus {

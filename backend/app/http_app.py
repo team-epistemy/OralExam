@@ -130,9 +130,15 @@ EXAMINER_EVAL_TEMPLATE = (
     "skipped) and push on that precise gap or next causal link. Do NOT emit a generic, "
     "reusable phrase like 'tell me more', 'explain the mechanism', or 'why does that "
     "matter' — the probe must only make sense as a reply to what they just said.\n"
+    "TRANSCRIPTION: the answer may be dictated via speech-to-text. If it contains words "
+    "that look like mishearings (homophones or nonsensical substitutions that garble an "
+    "otherwise sensible answer, e.g. 'invested' for 'invest it'), set "
+    "transcription_suspect=true, judge the answer on its evident intended meaning, and "
+    "do NOT penalize the student for the suspected mishearing. Otherwise set it false.\n"
     "{{PROBE_DIRECTIVE}}\n"
     "Respond ONLY with minified JSON, no prose, no code fences:\n"
     '{"clarify": false, "answered": true, "adequate": false, '
+    '"transcription_suspect": false, '
     '"feedback": "one sentence", "probe": "follow-up question", '
     '"eds": {"nodes_demonstrated": ["list of node labels demonstrated"], '
     '"edges_demonstrated": [0, 1], '
@@ -214,9 +220,14 @@ EXAMINER_PROBE_TEMPLATE = (
     "- Ground it in what they actually said: push on the specific gap or next causal link.\n"
     "- Never name, define, or hint at a concept the student has not already produced.\n"
     "- Never join two questions with \"and\", \"or\", or \"also\". Plain spoken sentence.\n"
+    "TRANSCRIPTION: the answer may be dictated via speech-to-text. If it contains likely "
+    "mishearings (homophones or nonsensical substitutions, e.g. 'invested' for 'invest "
+    "it'), set transcription_suspect=true, judge on the evident intended meaning, and do "
+    "NOT penalize the student for the mishearing. Otherwise set it false.\n"
     "{{PROBE_DIRECTIVE}}\n"
     "Respond ONLY with minified JSON, no prose, no code fences:\n"
     '{"clarify": false, "answered": true, "adequate": false, '
+    '"transcription_suspect": false, '
     '"feedback": "one-sentence internal assessment, always present", '
     '"probe": "ONE grounded question, <=25 words, no acknowledgment"}'
 )
@@ -1235,6 +1246,7 @@ def _demo_answer_turn(repo, settings, org_id, course_id, student_id, session_id,
         feedback = (parsed.get("feedback") or "").strip(); probe = (parsed.get("probe") or "").strip()
     except Exception:
         answered, adequate, feedback, probe = _heuristic_eval(answer_text)
+    transcription_suspect = bool(parsed.get("transcription_suspect", False)) if isinstance(parsed, dict) else False
 
     if not use_eds:
         eds_delta = 0 if not answered else (10 if adequate else 4)
@@ -1246,10 +1258,11 @@ def _demo_answer_turn(repo, settings, org_id, course_id, student_id, session_id,
                                eds_bucket = EXCLUDED.eds_bucket, raw_llm_output = EXCLUDED.raw_llm_output""",
                         (str(_uuid.uuid4()), actual_turn_id, org_id, course_id, student_id, question_id,
                          eds_delta / 10.0, "high" if adequate else ("medium" if answered else "low"),
-                         _json.dumps({"answered": answered, "adequate": adequate, "feedback": feedback, "probe": probe})))
+                         _json.dumps({"answered": answered, "adequate": adequate, "feedback": feedback, "probe": probe,
+                                      "transcription_suspect": transcription_suspect})))
         repo.conn.commit()
         return {"answered": answered, "adequate": adequate, "feedback": feedback,
-                "probe": probe, "eds_delta": eds_delta}
+                "probe": probe, "eds_delta": eds_delta, "transcription_suspect": transcription_suspect}
 
     eds_raw = parsed.get("eds", {}) if isinstance(parsed, dict) else {}
     exp_nodes = expected_path.get("nodes", []); exp_edges = expected_path.get("edges", [])
@@ -1289,7 +1302,8 @@ def _demo_answer_turn(repo, settings, org_id, course_id, student_id, session_id,
                     (str(_uuid.uuid4()), actual_turn_id, org_id, course_id, student_id, question_id, eds_q,
                      "high" if eds_q >= 0.7 else ("medium" if eds_q >= 0.3 else "low"),
                      _json.dumps({"answered": answered, "adequate": adequate, "feedback": feedback,
-                                  "probe": probe, "eds_question": eds_q}), _json.dumps(comp)))
+                                  "probe": probe, "eds_question": eds_q,
+                                  "transcription_suspect": transcription_suspect}), _json.dumps(comp)))
         try:
             cur.execute("""INSERT INTO question_eds_aggregate
                            (session_id, question_id, org_id, node_score, edge_score, r_gate, gen_score_norm, coverage, final_eds, turn_details)
@@ -1303,6 +1317,7 @@ def _demo_answer_turn(repo, settings, org_id, course_id, student_id, session_id,
     repo.conn.commit()
     return {"answered": answered, "adequate": adequate, "feedback": feedback, "probe": probe,
             "eds_delta": int(eds_q * 10), "eds_question": eds_q,
+            "transcription_suspect": transcription_suspect,
             "eds_components": {"node_score": agg_node, "edge_score": agg_edge, "r_gate": agg_R, "gen_score": agg_gen},
             # Live knowledge graph for this question: the concept nodes + causal edges
             # the answer is measured against, and which of them the student has
@@ -5237,16 +5252,19 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         h_adequate = bool(pj.get("adequate", False))
                         h_feedback = (pj.get("feedback") or "").strip()
                         h_probe = (pj.get("probe") or "").strip()
+                        h_suspect = bool(pj.get("transcription_suspect", False))
                     except Exception as eval_err:
                         logger.warning("Hybrid Haiku probe failed: %s", eval_err)
                         h_answered, h_adequate, h_feedback, h_probe = _heuristic_eval(
                             req.answer_text)
+                        h_suspect = False
                     # Preliminary evaluation row; EDS score filled in by the async worker.
                     # eds_bucket must satisfy evaluation_bucket_chk (low|medium|high), so use
                     # a provisional bucket from answered/adequate; the async EDS overwrites it.
                     # `eds_pending` in raw_llm_output is the real "not yet scored" signal.
                     prelim = {"answered": h_answered, "adequate": h_adequate,
                               "feedback": h_feedback, "probe": h_probe,
+                              "transcription_suspect": h_suspect,
                               "eds_pending": True, "eval_mode": "hybrid"}
                     prelim_bucket = ("high" if h_adequate
                                      else ("medium" if h_answered else "low"))
@@ -5272,6 +5290,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         daemon=True).start()
                     return {"answered": h_answered, "adequate": h_adequate,
                             "feedback": h_feedback, "probe": h_probe,
+                            "transcription_suspect": h_suspect,
                             "eds_delta": 0, "eds_pending": True}
 
                 answered = False
@@ -5303,6 +5322,8 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     answered, adequate, feedback, probe = _heuristic_eval(
                         req.answer_text
                     )
+                # Examiner-flagged likely speech-to-text mishearing (never penalized).
+                transcription_suspect = bool(parsed.get("transcription_suspect", False))
 
                 # ── Compute EDS score ────────────────────────────────────
                 if not use_eds_formula:
@@ -5321,6 +5342,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         "feedback": feedback,
                         "probe": probe,
                         "eds_delta": eds_delta,
+                        "transcription_suspect": transcription_suspect,
                     }
                     with repo.conn.cursor() as cur:
                         cur.execute(
@@ -5347,6 +5369,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         "feedback": feedback,
                         "probe": probe,
                         "eds_delta": eds_delta,
+                        "transcription_suspect": transcription_suspect,
                     }
 
                 # ── EDS Formula Path ─────────────────────────────────────
@@ -5430,6 +5453,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     "probe": probe,
                     "eds_delta": int(eds_question * 10),
                     "eds_question": eds_question,
+                    "transcription_suspect": transcription_suspect,
                 }
                 with repo.conn.cursor() as cur:
                     cur.execute(
@@ -5487,6 +5511,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     "probe": probe,
                     "eds_delta": int(eds_question * 10),
                     "eds_question": eds_question,
+                    "transcription_suspect": transcription_suspect,
                     "eds_components": {
                         "node_score": agg_node_score,
                         "edge_score": agg_edge_score,
@@ -5720,6 +5745,7 @@ def _register_evaluation(app: FastAPI, deps) -> None:
                     "eds_bucket": row[3],
                     "answered": raw.get("answered", True),
                     "adequate": raw.get("adequate", False),
+                    "transcription_suspect": raw.get("transcription_suspect", False),
                     "feedback": raw.get("feedback", ""),
                     "probe": raw.get("probe", ""),
                     "eds_delta": raw.get("eds_delta", 0),
@@ -5816,6 +5842,7 @@ def _register_evaluation(app: FastAPI, deps) -> None:
                         "eds_bucket": er[2],
                         "answered": raw.get("answered", True),
                         "adequate": raw.get("adequate", False),
+                        "transcription_suspect": raw.get("transcription_suspect", False),
                         "feedback": fb,
                         "eds_delta": raw.get("eds_delta", 0),
                         "components": {
