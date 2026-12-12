@@ -17,6 +17,8 @@ export interface TopicStat {
   pct_mastered: number; // share who demonstrated it on the full EDS rubric (>= bar)
   avg_mastered: number;
   n_attempted: number;
+  band?: 'well_understood' | 'developing' | 'needs_revision';  // heat-map band (by mastery)
+  low_evidence?: boolean;  // too few responses to trust the %
 }
 
 export interface CoursePerformance {

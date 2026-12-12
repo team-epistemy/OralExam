@@ -207,9 +207,24 @@ def _persist_agent(cur, org_id, course_id, assignment_id, student_id, questions,
     return session_id, overall
 
 
+def _effective_skill(base, topic, topic_profile):
+    """base skill scaled by the per-topic multiplier (case-insensitive substring
+    match on the topic/concept label), clamped to [0,1]. 1.0 = no change."""
+    if not topic_profile:
+        return base
+    t = str(topic or "").strip().lower()
+    mult = 1.0
+    for key, m in topic_profile.items():
+        k = str(key).strip().lower()
+        if k and (k in t or t in k):
+            mult = float(m)
+            break
+    return max(0.0, min(1.0, base * mult))
+
+
 def run(course_name: str, assignment_title: str, n: int = 10,
         curve: str = "bell", domain: str = "columbia.demo",
-        max_followups: int = 1) -> None:
+        max_followups: int = 1, topic_profile: dict | None = None) -> None:
     settings = Settings()
     conn = factory.db_connection(settings)
     conn.autocommit = False
@@ -235,16 +250,21 @@ def run(course_name: str, assignment_title: str, n: int = 10,
     eval_fn = agent_sim.default_eval_fn(settings)
     skills = agent_sim.skill_curve(n, curve)
     now = datetime.now(timezone.utc)
-    print(f"seeding {len(skills)} agents (curve={curve}, max_followups={max_followups}); "
-          f"skills={skills}", flush=True)
+    print(f"seeding {len(skills)} agents (curve={curve}, max_followups={max_followups}, "
+          f"topic_profile={topic_profile or {}}); skills={skills}", flush=True)
 
     results = []
     for i, skill in enumerate(skills):
-        directive = agent_sim.persona_directive(skill)
         student_id = f"sim-student-{i + 1:02d}@{domain}"
         try:
-            per_q = [agent_sim.take_question(q, directive, answer_fn, eval_fn,
-                                             max_followups) for q in questions]
+            # Per-question directive: the student's ability is scaled per topic so
+            # specific topics come out weak/strong (demo heat-map). No profile ⇒
+            # one directive for all questions (unchanged behavior).
+            per_q = [agent_sim.take_question(
+                        q,
+                        agent_sim.persona_directive(_effective_skill(skill, q.get("topic"), topic_profile)),
+                        answer_fn, eval_fn, max_followups)
+                     for q in questions]
             sid, overall = _persist_agent(cur, org_id, course_id, assignment_id,
                                           student_id, questions, per_q, now)
             conn.commit()

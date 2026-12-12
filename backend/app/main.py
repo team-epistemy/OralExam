@@ -275,16 +275,35 @@ def seed_cohort() -> None:
     Usage: seed-cohort <course_name> <assignment_title> [n=10] [curve=bell] [domain]
     """
     from backend.app import seed_cohort as sc
-    args = sys.argv[2:]
+    # Positional args, minus any --flags (e.g. --topic-profile 'DDM=0.4,Risk=0.5').
+    raw = sys.argv[2:]
+    topic_profile = None
+    args = []
+    i = 0
+    while i < len(raw):
+        if raw[i] == "--topic-profile" and i + 1 < len(raw):
+            topic_profile = {}
+            for pair in raw[i + 1].split(","):
+                if "=" in pair:
+                    k, v = pair.split("=", 1)
+                    try:
+                        topic_profile[k.strip()] = float(v)
+                    except ValueError:
+                        pass
+            i += 2
+        else:
+            args.append(raw[i]); i += 1
     if len(args) < 2:
-        print("usage: seed-cohort <course_name> <assignment_title> [n] [curve] [domain] [max_followups]")
+        print("usage: seed-cohort <course> <assignment> [n] [curve] [domain] [max_followups] "
+              "[--topic-profile 'Topic=mult,...']")
         return
     course, title = args[0], args[1]
     n = int(args[2]) if len(args) > 2 else 10
     curve = args[3] if len(args) > 3 else "bell"
     domain = args[4] if len(args) > 4 else "columbia.demo"
     max_followups = int(args[5]) if len(args) > 5 else 1
-    sc.run(course, title, n=n, curve=curve, domain=domain, max_followups=max_followups)
+    sc.run(course, title, n=n, curve=curve, domain=domain, max_followups=max_followups,
+           topic_profile=topic_profile)
 
 
 def main() -> None:

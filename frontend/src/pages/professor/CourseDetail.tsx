@@ -11,7 +11,7 @@ import { listMaterials } from '../../api/materials';
 import { createStudentsBatch, dropCourseStudent, resetStudentPassword } from '../../api/students';
 import { listStudents, deleteCourse, getSyllabus, type Syllabus } from '../../api/courses';
 import { DEFAULT_ORG, appPath } from '../../config';
-import { getCoursePerformance } from '../../api/performance';
+import { getCoursePerformance, type TopicStat } from '../../api/performance';
 import DocumentViewerModal from '../../components/DocumentViewerModal';
 import DocumentGraphModal from '../../components/DocumentGraphModal';
 
@@ -1116,40 +1116,69 @@ function PerformanceTab({ courseId }: { courseId: string }) {
         </div>
       </div>
 
-      {/* Topic coverage — Named (recalled the concepts) vs Mastered (full EDS) */}
-      <div className="bg-white rounded-xl border border-gray-200 p-5">
-        <div className="flex items-baseline justify-between mb-1">
-          <h4 className="text-xs font-bold uppercase tracking-wide text-gray-400">Topic coverage</h4>
-          <div className="flex items-center gap-3 text-[11px] text-gray-500">
-            <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-emerald-500 inline-block" /> Mastered</span>
-            <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-gray-300 inline-block" /> Named</span>
-          </div>
-        </div>
-        <p className="text-xs text-gray-500 mb-4">
-          % of students who <span className="font-medium text-emerald-700">mastered</span> each topic (full reasoning, EDS &ge; {_pct(data.bar)}) vs
-          merely <span className="font-medium">named</span> its concepts.
-        </p>
-        {data.topics.length === 0 ? (
-          <p className="text-sm text-gray-400">No graded topics yet.</p>
-        ) : (
-          <div className="space-y-3">
-            {data.topics.map((t) => (
-              <div key={t.label} className="flex items-center gap-3">
-                <span className="text-sm text-gray-700 w-44 flex-shrink-0 truncate" title={t.label}>{t.label}</span>
-                {/* Named = full-width faint track; Mastered = filled emerald overlay */}
-                <div className="flex-1 h-2.5 bg-gray-100 rounded-full overflow-hidden relative">
-                  <div className="absolute inset-y-0 left-0 rounded-full bg-gray-300" style={{ width: _pct(t.pct_named ?? t.pct_students) }} />
-                  <div className="absolute inset-y-0 left-0 rounded-full bg-emerald-500" style={{ width: _pct(t.pct_mastered ?? 0) }} />
-                </div>
-                <span className="text-xs font-mono w-20 text-right tabular-nums">
-                  <span className="text-emerald-600 font-semibold">{_pct(t.pct_mastered ?? 0)}</span>
-                  <span className="text-gray-400"> / {_pct(t.pct_named ?? t.pct_students)}</span>
-                </span>
+      {/* Topic heat-map — Mastered % per topic, colored by band; Named shown behind. */}
+      {(() => {
+        // Heat-map bands (by mastery). Fall back to pct_mastered when band absent.
+        const bandOf = (t: TopicStat) => t.band ?? (
+          (t.pct_mastered ?? 0) >= 0.7 ? 'well_understood'
+          : (t.pct_mastered ?? 0) >= 0.4 ? 'developing' : 'needs_revision');
+        const fill: Record<string, string> = {
+          well_understood: 'bg-emerald-500', developing: 'bg-amber-400', needs_revision: 'bg-rose-500',
+        };
+        const textc: Record<string, string> = {
+          well_understood: 'text-emerald-600', developing: 'text-amber-600', needs_revision: 'text-rose-600',
+        };
+        // Topics flagged for class discussion: needs_revision with enough evidence.
+        const revise = data.topics.filter((t) => bandOf(t) === 'needs_revision' && !t.low_evidence);
+        return (
+          <div className="bg-white rounded-xl border border-gray-200 p-5">
+            <div className="flex items-baseline justify-between mb-1">
+              <h4 className="text-xs font-bold uppercase tracking-wide text-gray-400">Topic heat-map</h4>
+              <div className="flex items-center gap-3 text-[11px] text-gray-500">
+                <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-emerald-500 inline-block" /> understood</span>
+                <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-amber-400 inline-block" /> developing</span>
+                <span className="inline-flex items-center gap-1"><span className="w-2.5 h-2.5 rounded-full bg-rose-500 inline-block" /> needs revision</span>
               </div>
-            ))}
+            </div>
+            <p className="text-xs text-gray-500 mb-3">
+              Each bar = % of students who <span className="font-medium text-emerald-700">mastered</span> the topic
+              (full reasoning, EDS &ge; {_pct(data.bar)}); the faint bar behind is % who merely <span className="font-medium">named</span> it.
+            </p>
+            {revise.length > 0 && (
+              <div className="mb-4 rounded-lg bg-rose-50 border border-rose-200 px-3 py-2 text-xs text-rose-800">
+                <span className="font-semibold">Needs class discussion:</span>{' '}
+                {revise.map((t) => t.label).join(', ')} — students name these but can't yet explain the reasoning.
+              </div>
+            )}
+            {data.topics.length === 0 ? (
+              <p className="text-sm text-gray-400">No graded topics yet.</p>
+            ) : (
+              <div className="space-y-3">
+                {data.topics.map((t) => {
+                  const b = bandOf(t);
+                  return (
+                    <div key={t.label} className="flex items-center gap-3">
+                      <span className="text-sm text-gray-700 w-44 flex-shrink-0 truncate" title={t.label}>{t.label}</span>
+                      <div className="flex-1 h-2.5 bg-gray-100 rounded-full overflow-hidden relative">
+                        <div className="absolute inset-y-0 left-0 rounded-full bg-gray-300" style={{ width: _pct(t.pct_named ?? t.pct_students) }} />
+                        <div className={`absolute inset-y-0 left-0 rounded-full ${fill[b]}`} style={{ width: _pct(t.pct_mastered ?? 0) }} />
+                      </div>
+                      {t.low_evidence ? (
+                        <span className="text-[11px] text-gray-400 w-28 text-right italic" title={`only ${t.n_attempted} response(s)`}>not enough evidence</span>
+                      ) : (
+                        <span className="text-xs font-mono w-28 text-right tabular-nums">
+                          <span className={`${textc[b]} font-semibold`}>{_pct(t.pct_mastered ?? 0)}</span>
+                          <span className="text-gray-400"> / {_pct(t.pct_named ?? t.pct_students)}</span>
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
-        )}
-      </div>
+        );
+      })()}
 
       <p className="text-xs text-gray-400 leading-relaxed">
         <span className="font-medium">Named</span> = recalled the topic's concepts; <span className="font-medium">Mastered</span> =

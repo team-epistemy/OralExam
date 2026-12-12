@@ -18,8 +18,22 @@ ASPECTS = [
     ("application", "Application", "Connected and applied concepts (incl. case scenarios)", "edge_score"),
 ]
 
+# A topic needs at least this many student responses before its % is trustworthy;
+# below it the UI shows "not enough evidence" instead of a misleading number.
+MIN_EVIDENCE = 3
 
-def aggregate_performance(rows, label_of=None, bar: float = 0.5) -> dict:
+
+def mastery_band(score: float) -> str:
+    """Map a 0..1 mastery figure to a class heat-map band.
+    well_understood (>=0.7) · developing (0.4-0.69) · needs_revision (<0.4)."""
+    if score >= 0.7:
+        return "well_understood"
+    if score >= 0.4:
+        return "developing"
+    return "needs_revision"
+
+
+def aggregate_performance(rows, label_of=None, bar: float = 0.5, min_evidence: int = MIN_EVIDENCE) -> dict:
     """Aggregate practice-session answers into anonymized class figures.
 
     rows: iterable of ``(student_id, concept_ids, eds_components)`` — one per
@@ -96,6 +110,10 @@ def aggregate_performance(rows, label_of=None, bar: float = 0.5) -> dict:
             "pct_mastered": round((mastered_demoed / n), 3) if n else 0.0,
             "avg_mastered": round(avg(mastered_scores), 3),
             "n_attempted": len(named_scores),
+            # Heat-map band (by mastered %) + evidence guard. The UI colors the
+            # topic by `band` and shows "not enough evidence" when low_evidence.
+            "band": mastery_band((mastered_demoed / n) if n else 0.0),
+            "low_evidence": len(named_scores) < min_evidence,
         })
     # Order by mastery (the figure the UI leads with), then name.
     topics.sort(key=lambda x: (-x["pct_mastered"], x["label"]))

@@ -82,3 +82,18 @@ def test_non_dict_components_are_skipped():
     out = aggregate_performance(
         [("s1", ["x"], None), ("s2", ["x"], {"node_score": 0.9})], {}, bar=0.5)
     assert out["practice_takers"] == 1  # s1's None row contributed no student
+
+
+def test_topic_band_and_evidence_flag():
+    from backend.app.performance import mastery_band
+    assert mastery_band(0.8) == "well_understood"
+    assert mastery_band(0.5) == "developing"
+    assert mastery_band(0.2) == "needs_revision"
+    # littles-law: 1 of 2 mastered (0.5 pct) → developing; n_attempted=2 < default 3 → low_evidence
+    out = aggregate_performance(ROWS, LABELS, bar=0.5)
+    ll = _topic(out, "Little's Law")
+    assert ll["band"] == "developing"
+    assert ll["low_evidence"] is True
+    # with min_evidence=1, not low
+    out2 = aggregate_performance(ROWS, LABELS, bar=0.5, min_evidence=1)
+    assert _topic(out2, "Little's Law")["low_evidence"] is False
