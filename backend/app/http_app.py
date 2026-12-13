@@ -153,10 +153,43 @@ EXAMINER_EVAL_TEMPLATE = (
 from backend.app.followup import (  # noqa: E402
     STUCK_REPHRASE_DIRECTIVE as _STUCK_REPHRASE_DIRECTIVE,
     MOVE_ON_LINE as _MOVE_ON_LINE,
+    OFFER_MOVE_ON_LINE as _OFFER_MOVE_ON_LINE,
     count_trailing_repeats as _count_trailing_repeats,
     looks_stressed as _looks_stressed,
     looks_like_clarifying_question as _looks_like_clarifying_question,
 )
+
+
+def _nonanswer_streak(repo, session_id, question_id, exclude_turn_id) -> int:
+    """Count consecutive prior real-answer attempts on this question that the
+    examiner judged non-answers (answered=false), most-recent-first.
+
+    Clarify/stress turns write no evaluation row, so they don't count. Used to cap
+    probing: after one scaffolding probe on a non-answer (streak>=1 on the NEXT
+    non-answer) we stop probing and offer to move on instead of drilling.
+    """
+    try:
+        with repo.conn.cursor() as cur:
+            cur.execute(
+                """SELECT e.raw_llm_output FROM evaluation e
+                   JOIN session_turn st ON st.turn_id = e.turn_id
+                   WHERE st.session_id = %s::uuid AND st.question_id = %s::uuid
+                         AND e.turn_id != %s::uuid
+                   ORDER BY st.answered_at DESC""",
+                (session_id, question_id, exclude_turn_id),
+            )
+            rows = cur.fetchall()
+    except Exception:
+        repo.conn.rollback()
+        return 0
+    streak = 0
+    for (raw,) in rows:
+        r = raw if isinstance(raw, dict) else (_json.loads(raw) if raw else {})
+        if r.get("answered") is False:
+            streak += 1
+        else:
+            break
+    return streak
 
 
 # Spoken-clarification prompt: when a student asks the examiner to clarify/rephrase
@@ -1304,6 +1337,13 @@ def _demo_answer_turn(repo, settings, org_id, course_id, student_id, session_id,
     except Exception:
         answered, adequate, feedback, probe = _heuristic_eval(answer_text)
 
+    # Can't-answer: after one scaffolding probe on a non-answer, stop probing and
+    # offer to move on instead of drilling (same behavior as the authed flow).
+    offer_move_on = False
+    if not answered and _nonanswer_streak(repo, session_id, question_id, actual_turn_id) >= 1:
+        offer_move_on = True
+        probe = _OFFER_MOVE_ON_LINE
+
     if not use_eds:
         eds_delta = 0 if not answered else (10 if adequate else 4)
         with repo.conn.cursor() as cur:
@@ -1317,7 +1357,7 @@ def _demo_answer_turn(repo, settings, org_id, course_id, student_id, session_id,
                          _json.dumps({"answered": answered, "adequate": adequate, "feedback": feedback, "probe": probe})))
         repo.conn.commit()
         return {"answered": answered, "adequate": adequate, "feedback": feedback,
-                "probe": probe, "eds_delta": eds_delta}
+                "probe": probe, "eds_delta": eds_delta, "offer_move_on": offer_move_on}
 
     eds_raw = parsed.get("eds", {}) if isinstance(parsed, dict) else {}
     exp_nodes = expected_path.get("nodes", []); exp_edges = expected_path.get("edges", [])
@@ -1370,7 +1410,7 @@ def _demo_answer_turn(repo, settings, org_id, course_id, student_id, session_id,
             repo.conn.rollback()
     repo.conn.commit()
     return {"answered": answered, "adequate": adequate, "feedback": feedback, "probe": probe,
-            "eds_delta": int(eds_q * 10), "eds_question": eds_q,
+            "eds_delta": int(eds_q * 10), "eds_question": eds_q, "offer_move_on": offer_move_on,
             "eds_components": {"node_score": agg_node, "edge_score": agg_edge, "r_gate": agg_R, "gen_score": agg_gen},
             # Live knowledge graph for this question: the concept nodes + causal edges
             # the answer is measured against, and which of them the student has
@@ -5834,10 +5874,16 @@ def _register_delivery(app: FastAPI, deps) -> None:
                               question_index, actual_turn_id, question_id, question_text,
                               expected_path, ctx, h_answered, h_adequate, h_feedback, h_probe),
                         daemon=True).start()
+                    # Can't-answer: after one probe on a non-answer, offer to move on.
+                    h_offer_move_on = (
+                        not h_answered and not move_on
+                        and _nonanswer_streak(repo, session_id, question_id, actual_turn_id) >= 1)
                     return {"answered": h_answered, "adequate": h_adequate,
                             "feedback": h_feedback,
-                            "probe": _MOVE_ON_LINE if move_on else h_probe,
+                            "probe": _OFFER_MOVE_ON_LINE if h_offer_move_on else (
+                                _MOVE_ON_LINE if move_on else h_probe),
                             "eds_delta": 0, "eds_pending": True, "move_on": move_on,
+                            "offer_move_on": h_offer_move_on,
                             "transcription_suspect": h_suspect}
 
                 answered = False
@@ -5881,6 +5927,17 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 if clarify_flag:
                     return {"answered": False, "adequate": False, "feedback": "",
                             "probe": _clarify_reply(), "eds_delta": 0, "clarify": True}
+
+                # ── Can't-answer: one probe, then OFFER to move on ───────
+                # If the student still hasn't answered after one scaffolding probe
+                # (a prior non-answer on this question), stop probing and ask whether
+                # they want to move on — don't keep drilling to the turn cap. The
+                # frontend surfaces a "move on" control; the student may still retry.
+                offer_move_on = False
+                if not answered and not move_on:
+                    if _nonanswer_streak(repo, session_id, question_id, actual_turn_id) >= 1:
+                        offer_move_on = True
+                        probe = _OFFER_MOVE_ON_LINE
 
                 # ── Compute EDS score ────────────────────────────────────
                 if not use_eds_formula:
@@ -5927,6 +5984,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         "probe": _MOVE_ON_LINE if move_on else probe,
                         "eds_delta": eds_delta,
                         "move_on": move_on,
+                        "offer_move_on": offer_move_on,
                         "transcription_suspect": transcription_suspect,
                     }
 
@@ -6070,6 +6128,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     "eds_delta": int(eds_question * 10),
                     "eds_question": eds_question,
                     "move_on": move_on,
+                    "offer_move_on": offer_move_on,
                     "transcription_suspect": transcription_suspect,
                     "eds_components": {
                         "node_score": agg_node_score,

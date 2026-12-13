@@ -21,6 +21,14 @@ STUCK_REPHRASE_DIRECTIVE = (
 # Spoken line when the examiner gives up probing a stuck question and advances.
 MOVE_ON_LINE = "That's alright — let's move on to the next question."
 
+# Spoken line when a student can't answer after one scaffolding probe: stop probing
+# and OFFER the choice to move on (the student may still try once more). Unlike
+# MOVE_ON_LINE this does NOT auto-advance — the frontend surfaces a "move on" control.
+OFFER_MOVE_ON_LINE = (
+    "No pressure — would you like to move on to the next question, or give this one "
+    "another try?"
+)
+
 # Phrases that signal distress / inability to continue, as a deterministic fallback
 # so the stress path fires even if the model misses it or on the heuristic eval path.
 STRESS_PHRASES = (

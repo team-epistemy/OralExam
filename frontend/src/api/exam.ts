@@ -30,6 +30,10 @@ export interface AnswerResponse {
   eds_components?: EDSComponents;
   // Examiner gave up probing a stuck question (repeated answer) → advance.
   move_on?: boolean;
+  // Student couldn't answer after one scaffolding probe → stop probing and OFFER
+  // to move on (`probe` carries the spoken offer). Does NOT auto-advance; the
+  // student may still try once more or choose to move to the next question.
+  offer_move_on?: boolean;
   // Student signalled stress → swap in an easier backup question in place.
   stressed?: boolean;
   replacement_question?: { text: string; topic: string; concept_id: string };

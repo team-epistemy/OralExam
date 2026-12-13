@@ -27,6 +27,9 @@ interface QuestionState {
   attempts: number;
   attempted: boolean;
   done: boolean;
+  // The examiner offered to move on after the student couldn't answer. Surfaces a
+  // "move to next question" control; cleared when the student submits another answer.
+  offerMoveOn?: boolean;
   score: number;
   edsComponents: EDSComponents | null;
   // Grader's per-answer assessment (AnswerResponse.feedback). Never shown mid-exam
@@ -1004,6 +1007,30 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
         return;
       }
 
+      // ── Can't-answer: the examiner probed once, the student still couldn't
+      //    answer, so it OFFERS to move on rather than drilling. Show the offer and
+      //    a "move to the next question" control, but keep the question open so the
+      //    student can still try once more. Not scored into advance unless the turn
+      //    cap is hit. (`data.probe` carries the spoken offer.)
+      if (data.offer_move_on) {
+        const attempt = (qData[questionIndex]?.attempts || 0) + 1;
+        const maxed = attempt >= MAX_TURNS;
+        const reply = data.probe || 'No pressure — would you like to move on to the next question, or give it another try?';
+        setQData((prev) => prev.map((q, i) => i === questionIndex ? {
+          ...q,
+          turns: [...q.turns, { role: 'evaluator' as const, text: reply }],
+          attempts: attempt,
+          attempted: true,
+          done: maxed,
+          offerMoveOn: !maxed,
+        } : q));
+        setDraft('');
+        spokenRef.current = '';   // narrate the offer
+        scrollBottom();
+        if (maxed && questionIndex < N - 1) setTimeout(() => goTo(questionIndex + 1), 1400);
+        return;
+      }
+
       const attempt = (qData[questionIndex]?.attempts || 0) + 1;
       const maxed = attempt >= MAX_TURNS;
       // Advance when: the answer is adequate (the examiner only sets adequate=true
@@ -1141,6 +1168,14 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
     stopMic();          // discard any in-flight dictation before switching questions
     setDraft('');
     setCurrent(i);
+  };
+
+  // Student accepted the examiner's offer to move on: close this question and go to
+  // the next one (or to review, if this was the last).
+  const moveToNext = () => {
+    stopMic();
+    setQData((prev) => prev.map((q, i) => i === current ? { ...q, done: true, offerMoveOn: false } : q));
+    if (current < N - 1) goTo(current + 1); else submitExam();
   };
 
   // ── Submit exam ────────────────────────────────────────────────────────────
@@ -1785,6 +1820,17 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
                   )}
                 </button>
               </div>
+              {cur?.offerMoveOn && (
+                <div className="mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-parchment/60 px-3 py-2 text-xs text-ink-light">
+                  <span className="flex-1">No pressure — give it one more try above, or move on.</span>
+                  <button
+                    onClick={moveToNext}
+                    className="inline-flex items-center gap-1 rounded-lg bg-navy px-3 py-1.5 text-xs font-medium text-white hover:bg-navy-light transition-colors"
+                  >
+                    Move to the next question <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
               {listening && (
                 <div className="mt-2 flex items-center gap-2 text-xs text-muted">
                   <Mic className="w-3.5 h-3.5 flex-shrink-0 text-success" />
