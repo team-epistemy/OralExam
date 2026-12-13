@@ -6,6 +6,7 @@ suite collects without fastapi — matching how CI installs only the lean deps.
 from backend.app.followup import count_trailing_repeats as _count_trailing_repeats
 from backend.app.followup import looks_stressed as _looks_stressed
 from backend.app.followup import looks_like_clarifying_question as _clarify
+from backend.app.followup import MOVE_ON_LINE, OFFER_MOVE_ON_LINE
 
 
 def test_repeats_novel_answer_is_zero():
@@ -64,3 +65,12 @@ def test_real_answers_not_flagged_as_clarifying():
               "I think utilization rises because arrivals outpace service.",
               "The queue grows when arrival rate exceeds service rate."]:
         assert not _clarify(t), t
+
+
+def test_offer_move_on_line_is_distinct_and_asks():
+    # The can't-answer OFFER (ask, keep the question open) must be a non-empty line
+    # distinct from the auto-advance MOVE_ON line, and phrased as a question/choice.
+    assert OFFER_MOVE_ON_LINE and OFFER_MOVE_ON_LINE.strip()
+    assert OFFER_MOVE_ON_LINE != MOVE_ON_LINE
+    assert "move on" in OFFER_MOVE_ON_LINE.lower()
+    assert "?" in OFFER_MOVE_ON_LINE  # it offers a choice rather than announcing
