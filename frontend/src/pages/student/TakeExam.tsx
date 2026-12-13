@@ -1006,9 +1006,11 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
 
       const attempt = (qData[questionIndex]?.attempts || 0) + 1;
       const maxed = attempt >= MAX_TURNS;
-      // Advance on the turn cap OR when the backend decides the student is stuck
-      // repeating the same answer and we should move on.
-      const advance = maxed || !!data.move_on;
+      // Advance when: the answer is adequate (the examiner only sets adequate=true
+      // for clear mechanistic/causal reasoning, so a genuinely good answer stops the
+      // probe loop instead of being re-asked up to MAX_TURNS times), OR the turn cap
+      // is hit, OR the backend decides the student is stuck repeating and we move on.
+      const advance = maxed || data.adequate || !!data.move_on;
 
       // Show the student ONLY the examiner's spoken probe. `feedback` is an internal
       // grader assessment (used for scoring/professor review), never surfaced here.
@@ -1273,7 +1275,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
           <h2 className="text-sm font-semibold text-muted uppercase tracking-wide mb-3">How this works</h2>
           <ul className="space-y-2 text-sm text-ink-light">
             <li className="flex gap-2"><CheckCircle className="w-4 h-4 text-success mt-0.5 flex-shrink-0" /> It's oral — each question is read aloud, and the examiner may ask follow-up probes before moving on.</li>
-            <li className="flex gap-2"><CheckCircle className="w-4 h-4 text-success mt-0.5 flex-shrink-0" /> Answer by voice (microphone) or by typing — your choice, and you can switch anytime.</li>
+            <li className="flex gap-2"><CheckCircle className="w-4 h-4 text-success mt-0.5 flex-shrink-0" /> Type your answer in the box, or tap the microphone to dictate it — and you can edit the text before you submit.</li>
             <li className="flex gap-2"><CheckCircle className="w-4 h-4 text-success mt-0.5 flex-shrink-0" /> Your progress auto-saves; if you refresh, you'll resume where you left off.</li>
             <li className="flex gap-2"><CheckCircle className="w-4 h-4 text-success mt-0.5 flex-shrink-0" /> Keep this {typeLower} open in a single browser tab.</li>
             {!isDemo && (
@@ -1783,6 +1785,12 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
                   )}
                 </button>
               </div>
+              {listening && (
+                <div className="mt-2 flex items-center gap-2 text-xs text-muted">
+                  <Mic className="w-3.5 h-3.5 flex-shrink-0 text-success" />
+                  Dictation fills the box — check it reads right and edit any mishears before you submit.
+                </div>
+              )}
               {micNotice && (
                 <div className="mt-2 flex items-start gap-2 text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
                   <Mic className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
