@@ -132,12 +132,18 @@ EXAMINER_EVAL_TEMPLATE = (
     "matter' — the probe must only make sense as a reply to what they just said.\n"
     "{{PROBE_DIRECTIVE}}\n"
     "Set stressed=true if the student expresses distress or an inability to continue "
-    "(e.g. 'I'm stressed', 'I don't know this', 'I can't', or asks to skip).\n"
+    "(e.g. 'I'm stressed', 'I don't know this', 'I can't').\n"
+    "Set move_on_intent=true if the student explicitly asks to ADVANCE to the next "
+    "question rather than answering — e.g. 'let's move on', 'can we go to the next "
+    "question', 'skip this one and continue', 'I'd rather come back to this later' — in "
+    "ANY language. This is a neutral request to proceed: distinct from stressed (which "
+    "asks for an easier question) and from clarify (which asks you to rephrase). When "
+    "move_on_intent=true the student is NOT answering, so also set answered=false.\n"
     "Set transcription_suspect=true if the answer reads like a speech-to-text error — "
     "garbled, incoherent, or semantically disconnected from the question in a way that "
     "suggests mis-transcription (a misheard word) rather than a genuinely wrong answer.\n"
     "Respond ONLY with minified JSON, no prose, no code fences:\n"
-    '{"clarify": false, "stressed": false, "transcription_suspect": false, '
+    '{"clarify": false, "stressed": false, "move_on_intent": false, "transcription_suspect": false, '
     '"answered": true, "adequate": false, '
     '"feedback": "one sentence", "probe": "follow-up question", '
     '"eds": {"nodes_demonstrated": ["list of node labels demonstrated"], '
@@ -154,9 +160,11 @@ from backend.app.followup import (  # noqa: E402
     STUCK_REPHRASE_DIRECTIVE as _STUCK_REPHRASE_DIRECTIVE,
     MOVE_ON_LINE as _MOVE_ON_LINE,
     OFFER_MOVE_ON_LINE as _OFFER_MOVE_ON_LINE,
+    MOVE_ON_ACK_LINE as _MOVE_ON_ACK_LINE,
     count_trailing_repeats as _count_trailing_repeats,
     looks_stressed as _looks_stressed,
     looks_like_clarifying_question as _looks_like_clarifying_question,
+    looks_like_move_on_request as _looks_like_move_on_request,  # degraded-path fail-safe only
 )
 
 
@@ -291,12 +299,16 @@ EXAMINER_PROBE_TEMPLATE = (
     "- Never join two questions with \"and\", \"or\", or \"also\". Plain spoken sentence.\n"
     "{{PROBE_DIRECTIVE}}\n"
     "Set stressed=true if the student expresses distress or an inability to continue "
-    "(e.g. 'I'm stressed', 'I don't know this', 'I can't', or asks to skip).\n"
+    "(e.g. 'I'm stressed', 'I don't know this', 'I can't').\n"
+    "Set move_on_intent=true if the student explicitly asks to ADVANCE to the next "
+    "question rather than answering (e.g. 'let's move on', 'skip this one and "
+    "continue'), in ANY language — distinct from stressed and clarify; also set "
+    "answered=false in that case.\n"
     "Set transcription_suspect=true if the answer reads like a speech-to-text error — "
     "garbled or semantically disconnected from the question in a way that suggests a "
     "misheard word rather than a wrong answer.\n"
     "Respond ONLY with minified JSON, no prose, no code fences:\n"
-    '{"clarify": false, "stressed": false, "transcription_suspect": false, '
+    '{"clarify": false, "stressed": false, "move_on_intent": false, "transcription_suspect": false, '
     '"answered": true, "adequate": false, '
     '"feedback": "one-sentence internal assessment, always present", '
     '"probe": "ONE grounded question, <=25 words, no acknowledgment"}'
@@ -1318,8 +1330,10 @@ def _demo_answer_turn(repo, settings, org_id, course_id, student_id, session_id,
         system_prompt = ("You are an Epistemy Socratic oral examiner. "
                          f"The current exam question is: \"{question_text}\". "
                          "When the answer is incomplete, ask ONE short guiding sub-question. "
+                         "Set move_on_intent=true (and answered=false) if the student explicitly "
+                         "asks to advance to the next question rather than answering, in any language. "
                          "Respond ONLY with minified JSON: "
-                         '{"clarify": false, "answered": true, "adequate": false, '
+                         '{"clarify": false, "move_on_intent": false, "answered": true, "adequate": false, '
                          '"feedback": "one sentence", "probe": "one short follow-up"}')
 
     ctx = f"Exam question: {question_text}\n\n"
@@ -1334,8 +1348,20 @@ def _demo_answer_turn(repo, settings, org_id, course_id, student_id, session_id,
                               retries=1, timeout=_EVAL_TIMEOUT_S)
         answered = bool(parsed.get("answered", False)); adequate = bool(parsed.get("adequate", False))
         feedback = (parsed.get("feedback") or "").strip(); probe = (parsed.get("probe") or "").strip()
+        move_on_flag = bool(parsed.get("move_on_intent", False))
     except Exception:
         answered, adequate, feedback, probe = _heuristic_eval(answer_text)
+        # Eval model unavailable → English keyword fail-safe so an explicit move-on
+        # request still advances instead of looping (primary signal is the model flag).
+        move_on_flag = _looks_like_move_on_request(answer_text)
+
+    # Explicit move-on request (demo): the student asked to advance. Honor it
+    # immediately rather than re-evaluating as a (non-)answer — which caused the demo
+    # to loop on "Do you want to move on?". UNSCORED, no evaluation row, no attempt
+    # consumed; the frontend advances on move_on.
+    if move_on_flag:
+        return {"answered": False, "adequate": False, "feedback": "",
+                "probe": _MOVE_ON_ACK_LINE, "eds_delta": 0, "move_on": True}
 
     # Can't-answer: after one scaffolding probe on a non-answer, stop probing and
     # offer to move on instead of drilling (same behavior as the authed flow).
@@ -5793,10 +5819,14 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         "or a single causal link, so the student can build toward the answer themselves. "
                         "First, detect whether the student is NOT answering but instead asking you to "
                         "rephrase, reword, repeat, restate, or clarify the question. If so, set clarify=true. "
+                        "Also detect whether the student is explicitly asking to ADVANCE to the next "
+                        "question (e.g. 'let's move on', 'can we go to the next question', 'skip this one "
+                        "and continue'), in ANY language. If so, set move_on_intent=true and answered=false "
+                        "— this is a neutral request to proceed, not an answer. "
                         "Otherwise, decide whether the student genuinely attempted to answer THIS question "
                         "with relevant content. "
                         "Treat 'I don't know', 'not sure', 'no idea', blank replies, gibberish, off-topic "
-                        "answers, refusals, or asking to skip as NOT answered. "
+                        "answers, or refusals as NOT answered. "
                         "Assess whether the answer demonstrates causal understanding (not just recall). "
                         "'adequate' may be true ONLY if 'answered' is true AND the student demonstrates "
                         "clear mechanistic/causal reasoning with specific details — not just a surface-level or partial answer. "
@@ -5810,7 +5840,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         "error — garbled or disconnected from the question in a way that suggests a "
                         "misheard word rather than a wrong answer. "
                         "Respond ONLY with minified JSON, no prose and no code fences: "
-                        '{"clarify": bool, "transcription_suspect": bool, "answered": bool, "adequate": bool, '
+                        '{"clarify": bool, "move_on_intent": bool, "transcription_suspect": bool, "answered": bool, "adequate": bool, '
                         '"feedback": "one sentence on what was strong or thin", '
                         '"probe": "ONE short follow-up that quotes/paraphrases the student and targets their specific gap"}'
                     )
@@ -5839,11 +5869,21 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         h_feedback = (pj.get("feedback") or "").strip()
                         h_probe = (pj.get("probe") or "").strip()
                         h_suspect = bool(pj.get("transcription_suspect", False))
+                        h_move_on = bool(pj.get("move_on_intent", False))
                     except Exception as eval_err:
                         logger.warning("Hybrid Haiku probe failed: %s", eval_err)
                         h_answered, h_adequate, h_feedback, h_probe = _heuristic_eval(
                             req.answer_text)
                         h_suspect = False
+                        # Model unavailable → English keyword fail-safe (primary is the flag).
+                        h_move_on = _looks_like_move_on_request(req.answer_text)
+                    # Explicit move-on request: the student asked to advance (any
+                    # language, per the model). Honor it — UNSCORED, no evaluation row,
+                    # no async EDS — and let the frontend advance on move_on=True.
+                    if h_move_on:
+                        return {"answered": False, "adequate": False, "feedback": "",
+                                "probe": _MOVE_ON_ACK_LINE, "eds_delta": 0,
+                                "move_on": True}
                     # Preliminary evaluation row; EDS score filled in by the async worker.
                     # eds_bucket must satisfy evaluation_bucket_chk (low|medium|high), so use
                     # a provisional bucket from answered/adequate; the async EDS overwrites it.
@@ -5913,12 +5953,16 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     probe = (parsed.get("probe") or "").strip()
                     transcription_suspect = bool(parsed.get("transcription_suspect", False))
                     clarify_flag = bool(parsed.get("clarify", False))
+                    move_on_intent = bool(parsed.get("move_on_intent", False))
                 except Exception as eval_err:
                     logger.warning("Bedrock Socratic eval failed: %s", eval_err)
                     answered, adequate, feedback, probe = _heuristic_eval(
                         req.answer_text
                     )
                     clarify_flag = False
+                    # Eval model unavailable → English keyword fail-safe so an explicit
+                    # move-on request still advances (primary signal is the model flag).
+                    move_on_intent = _looks_like_move_on_request(req.answer_text)
 
                 # Model-detected clarifying question (phrasings the keyword list
                 # missed): answer it, return UNSCORED — no evaluation row written,
@@ -5927,6 +5971,16 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 if clarify_flag:
                     return {"answered": False, "adequate": False, "feedback": "",
                             "probe": _clarify_reply(), "eds_delta": 0, "clarify": True}
+
+                # Model-detected move-on request (language-agnostic): the student asked
+                # to advance to the next question rather than answering. Honor it on ANY
+                # turn — don't re-evaluate as an answer, which made the move-on offer
+                # repeat forever. UNSCORED, no evaluation row, no attempt consumed; the
+                # frontend advances on move_on=True.
+                if move_on_intent:
+                    return {"answered": False, "adequate": False, "feedback": "",
+                            "probe": _MOVE_ON_ACK_LINE, "eds_delta": 0,
+                            "move_on": True}
 
                 # ── Can't-answer: one probe, then OFFER to move on ───────
                 # If the student still hasn't answered after one scaffolding probe

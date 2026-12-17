@@ -29,6 +29,10 @@ OFFER_MOVE_ON_LINE = (
     "another try?"
 )
 
+# Spoken acknowledgement when the student EXPLICITLY asks to move on (as opposed to
+# the examiner offering). Advances to the next question with a brief receipt.
+MOVE_ON_ACK_LINE = "Sure — let's move on to the next question."
+
 # Phrases that signal distress / inability to continue, as a deterministic fallback
 # so the stress path fires even if the model misses it or on the heuristic eval path.
 STRESS_PHRASES = (
@@ -95,3 +99,31 @@ def looks_like_clarifying_question(text):
     attempting an answer. Conservative keyword match (see CLARIFY_PHRASES)."""
     t = normalize_answer(text)
     return any(phrase in t for phrase in CLARIFY_PHRASES)
+
+
+# Move-on detection is MODEL-FIRST: the eval model's language-agnostic
+# `move_on_intent` flag is the primary signal, so a request to advance works in any
+# language the cohort speaks. The keyword list below is NOT that primary path — it is
+# a DEGRADED-PATH FAIL-SAFE, used only when the eval model is unavailable (the call
+# raises and the flow falls back to the heuristic evaluator). In that failure window
+# a phrase list is better than nothing: it keeps an explicit *English* "move on" from
+# looping. It is intentionally English-only and intentionally NOT consulted on the
+# normal path — do not promote it to primary (it will not scale across languages).
+MOVE_ON_PHRASES = (
+    "move on", "move on to the next", "move to the next", "move to next",
+    "move onto the next", "move to the next question", "next question",
+    "go to the next question", "go to next question", "go to the next one",
+    "on to the next", "let's move on", "lets move on", "can we move on",
+    "could we move on", "i want to move on", "i'd like to move on",
+    "i would like to move on", "let's move to the next", "i'm done with this one",
+    "im done with this one", "ready for the next", "ready to move on",
+    "next one please", "move along", "skip to the next",
+)
+
+
+def looks_like_move_on_request(text):
+    """FAIL-SAFE ONLY. True if the text is an explicit English request to advance to
+    the next question. Used only on the degraded path (eval model unavailable) — the
+    primary, language-agnostic signal is the model's `move_on_intent` flag."""
+    t = normalize_answer(text)
+    return any(phrase in t for phrase in MOVE_ON_PHRASES)
