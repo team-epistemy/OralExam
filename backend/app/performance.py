@@ -151,6 +151,23 @@ def drill_subtopics(rows, label_of=None, bar: float = 0.5, min_evidence: int = M
     return out
 
 
+def session_summary(turns, label_of=None, bar: float = 0.5, strong_bar: float = 0.7,
+                    weak_bar: float = 0.4, max_each: int = 2) -> dict:
+    """Band + concept-graph summary for ONE session's turns (P-P-3.1 roster row).
+
+    turns: iterable of (concept_ids, eds_components). Returns {mastery, band, strong,
+    weak, summary}. Thin wrapper over per_student_view so the logic stays in one place.
+    """
+    rows = [("_", cids, comp) for cids, comp in turns]
+    view = per_student_view(rows, label_of, bar, strong_bar, weak_bar, max_each)
+    if not view:
+        return {"mastery": 0.0, "band": mastery_band(0.0), "strong": [], "weak": [],
+                "summary": _summary_text([], [])}
+    v = view[0]
+    return {"mastery": v["mastery"], "band": v["band"], "strong": v["strong"],
+            "weak": v["weak"], "summary": v["summary"]}
+
+
 def aggregate_performance(rows, label_of=None, bar: float = 0.5, min_evidence: int = MIN_EVIDENCE,
                           gap_target: float = 0.6, even_threshold: float = 0.15,
                           min_participants: int = 25) -> dict:

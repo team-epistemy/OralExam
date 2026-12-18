@@ -1,5 +1,7 @@
 """Unit tests for the anonymized practice-performance aggregation."""
-from backend.app.performance import aggregate_performance, per_student_view, drill_subtopics
+from backend.app.performance import (
+    aggregate_performance, per_student_view, drill_subtopics, session_summary,
+)
 
 
 def _aspect(out, key):
@@ -207,3 +209,21 @@ def test_drill_subtopics_marks_low_evidence():
     out = drill_subtopics(rows, {"x": "X"}, bar=0.5, min_evidence=3)
     assert out[0]["low_evidence"] is True
     assert out[0]["by_module"][0]["low_evidence"] is True
+
+
+# ── Per-session roster summary (P-P-3.1 roster row) ──────────────────────────
+def test_session_summary_band_and_concept_summary():
+    turns = [
+        (["valuation"], {"node_score": 1.0, "edge_score": 1.0}),   # strong
+        (["capm"], {"node_score": 0.1, "edge_score": 0.0}),        # weak
+    ]
+    s = session_summary(turns, {"valuation": "Valuation", "capm": "CAPM"})
+    assert "Valuation" in s["strong"] and "CAPM" in s["weak"]
+    assert s["summary"] == "Strong on Valuation; needs work on CAPM."
+    assert s["band"] in ("well_understood", "developing", "needs_revision")
+
+
+def test_session_summary_empty_turns():
+    s = session_summary([], {})
+    assert s["summary"] == "Not enough evidence yet."
+    assert s["strong"] == [] and s["weak"] == []

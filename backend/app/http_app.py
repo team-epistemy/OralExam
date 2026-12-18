@@ -51,7 +51,7 @@ from backend.app.concept_graph import (
     snapshot_course_graph, syllabus_version_ids,
 )
 from backend.app.graph_curation import apply_curation
-from backend.app.performance import aggregate_performance
+from backend.app.performance import aggregate_performance, session_summary
 from backend.db.postgres import PostgresRepository
 
 logger = logging.getLogger(__name__)
@@ -5140,10 +5140,49 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 except Exception:
                     repo.conn.rollback()
 
+                # Per-session concept-graph summary: a mastery band + a short
+                # "strong on X; needs work on Y" line against the concept graph
+                # (P-P-3.1). Reuses the tested performance helper; guarded so a
+                # missing/empty graph never breaks the roster.
+                summary_by_session = {}
+                try:
+                    course_id = None
+                    with repo.conn.cursor() as cur:
+                        cur.execute("SELECT course_id FROM assignment WHERE assignment_id = %s::uuid",
+                                    (assignment_id,))
+                        crow = cur.fetchone()
+                        course_id = str(crow[0]) if crow else None
+                    if course_id:
+                        graph = _query_graph_version(repo, caller.org_id, course_id)
+                        label_of = {}
+                        for c in (graph.get("concepts") or []):
+                            lbl = c.get("label")
+                            if lbl:
+                                if c.get("id"):
+                                    label_of[str(c["id"])] = lbl
+                                label_of[str(lbl)] = lbl
+                        turns_by_session = {}
+                        with repo.conn.cursor() as cur:
+                            cur.execute(
+                                """SELECT st.session_id, q.concept_ids, e.eds_components
+                                   FROM exam_session es
+                                   JOIN session_turn st ON st.session_id = es.session_id
+                                   JOIN evaluation e ON e.turn_id = st.turn_id
+                                   JOIN question q ON q.question_id = st.question_id
+                                   WHERE es.assignment_id = %s::uuid AND NOT es.is_preview""",
+                                (assignment_id,))
+                            for sid, cids, comp in cur.fetchall():
+                                turns_by_session.setdefault(str(sid), []).append((cids, comp))
+                        for sid, turns in turns_by_session.items():
+                            summary_by_session[sid] = session_summary(turns, label_of)
+                except Exception:
+                    repo.conn.rollback()
+
                 sessions = []
                 for r in rows:
                     overall_eds = round(float(r[5]) * 100, 1) if r[5] is not None else None
                     who = label_by_student.get(r[1], r[1]) if anon else r[1]
+                    summ = summary_by_session.get(str(r[0]), {})
                     sessions.append({
                         "session_id": str(r[0]),
                         "student_id": who,
@@ -5154,6 +5193,10 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         "completed_at": r[4].isoformat() if r[4] else None,
                         "anonymized": anon,
                         "integrity_flags": flags_by_session.get(str(r[0]), {}),
+                        # P-P-3.1: concept-graph summary + band for the per-student row
+                        "concept_summary": summ.get("summary", ""),
+                        "mastery_band": summ.get("band"),
+                        "weak_topics": summ.get("weak", []),
                     })
 
                 return sessions

@@ -4,6 +4,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Users, BarChart3, CheckCircle2, ChevronDown, ChevronUp, X, Save, Loader2, AlertTriangle } from 'lucide-react';
 import { get, post } from '../../api/client';
 import { getTurnAudio } from '../../api/exam';
+import { orderSessionsLowestFirst } from '../../lib/roster';
 import { Breadcrumbs } from '../../components/Breadcrumbs';
 import { useToast } from '../../components/Toast';
 import { Volume2 } from 'lucide-react';
@@ -42,6 +43,9 @@ interface SessionSummary {
   completed_at: string | null;
   anonymized?: boolean;
   integrity_flags?: Record<string, number>;
+  concept_summary?: string;                 // P-P-3.1: "Strong on X; needs work on Y."
+  mastery_band?: string;
+  weak_topics?: string[];
 }
 
 // Compact "3 tab-switches · 2 pastes" summary from the integrity counts.
@@ -298,7 +302,7 @@ export default function GradeView() {
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
-              {sessions.map((session) => (
+              {orderSessionsLowestFirst(sessions).map((session) => (
                 <SessionRow
                   key={session.session_id}
                   session={session}
@@ -350,6 +354,9 @@ function SessionRow({
       <tr className="hover:bg-gray-50 cursor-pointer transition-colors" onClick={onToggle}>
         <td className="px-5 py-3">
           <p className="text-sm font-medium text-gray-900">{session.student_email}</p>
+          {session.concept_summary && (
+            <p className="mt-0.5 text-xs text-gray-500">{session.concept_summary}</p>
+          )}
           {integritySummary(session.integrity_flags) && (
             <span className="mt-0.5 inline-flex items-center gap-1 text-[11px] font-medium text-amber-700"
                   title="Client-side integrity signals during the exam — detection only, review in context.">
