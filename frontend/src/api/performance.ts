@@ -24,11 +24,42 @@ export interface TopicStat {
 export interface CoursePerformance {
   practice_takers: number;
   bar: number;
+  gap_target?: number;
   aspects: AspectStat[];
   topics: TopicStat[];
+  gaps?: TopicStat[];          // top-3 weakest topics below target (P-P-1.1)
+  class_even?: boolean;        // no meaningful spread between topics (P-P-1.2)
+  spread?: number;
+  representative?: boolean;    // practice_takers >= min_participants (P-P-5.2)
+  min_participants?: number;
 }
 
 // Anonymized class performance on the course's practice tests (professor only).
 export function getCoursePerformance(courseId: string): Promise<CoursePerformance> {
   return get<CoursePerformance>(`/api/courses/${courseId}/performance`);
+}
+
+export interface ClassViewSummary {
+  participationWarning: string | null;  // P-P-5.2: shown when the sample is too small
+  even: boolean;                        // P-P-1.2: no standout gaps
+  evenMessage: string | null;
+  gaps: TopicStat[];                    // P-P-1.1: top-3 weakest (empty when even)
+}
+
+// Pure display logic for the class view (unit-tested): decides the participation
+// warning, the "class is even" message, and the top-gaps list from the API payload.
+export function summarizeClassView(perf: CoursePerformance): ClassViewSummary {
+  const n = perf.practice_takers ?? 0;
+  const minN = perf.min_participants ?? 0;
+  const representative = perf.representative !== false;
+  const participationWarning = representative
+    ? null
+    : `Low participation: ${n}${minN ? ` of ${minN} needed` : ''} — results may not be representative.`;
+  const even = perf.class_even === true;
+  return {
+    participationWarning,
+    even,
+    evenMessage: even ? 'The class is even across topics — no standout gaps.' : null,
+    gaps: even ? [] : (perf.gaps ?? []),
+  };
 }

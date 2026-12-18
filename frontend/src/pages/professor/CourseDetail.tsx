@@ -11,7 +11,7 @@ import { listMaterials } from '../../api/materials';
 import { createStudentsBatch, dropCourseStudent, resetStudentPassword } from '../../api/students';
 import { listStudents, deleteCourse, getSyllabus, type Syllabus } from '../../api/courses';
 import { DEFAULT_ORG, appPath } from '../../config';
-import { getCoursePerformance, type TopicStat } from '../../api/performance';
+import { getCoursePerformance, summarizeClassView, type TopicStat } from '../../api/performance';
 import DocumentViewerModal from '../../components/DocumentViewerModal';
 import DocumentGraphModal from '../../components/DocumentGraphModal';
 
@@ -1095,6 +1095,37 @@ function PerformanceTab({ courseId }: { courseId: string }) {
         <h3 className="text-sm font-semibold text-gray-900">Class performance</h3>
         <span className="text-xs text-gray-500">Anonymized · n = {n} student{n === 1 ? '' : 's'}</span>
       </div>
+
+      {/* Participation warning + top gaps / class-even note (P-P-5.2 / 1.1 / 1.2) */}
+      {(() => {
+        const s = summarizeClassView(data);
+        return (
+          <>
+            {s.participationWarning && (
+              <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-800">
+                {s.participationWarning}
+              </div>
+            )}
+            {s.even ? (
+              <div className="rounded-lg bg-blue-50 border border-blue-100 px-3 py-2 text-xs text-blue-800">
+                {s.evenMessage}
+              </div>
+            ) : s.gaps.length > 0 ? (
+              <div className="bg-white rounded-xl border border-gray-200 p-5">
+                <h4 className="text-xs font-bold uppercase tracking-wide text-gray-400 mb-2">Top gaps to discuss</h4>
+                <ol className="space-y-1">
+                  {s.gaps.map((t) => (
+                    <li key={t.label} className="flex items-center justify-between text-sm">
+                      <span className="text-gray-800">{t.label}</span>
+                      <span className="text-xs text-rose-600">{_pct(t.pct_mastered ?? 0)} mastered</span>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            ) : null}
+          </>
+        );
+      })()}
 
       {/* Cognitive aspects */}
       <div className="bg-white rounded-xl border border-gray-200 p-5">
