@@ -11,7 +11,7 @@ import { listMaterials } from '../../api/materials';
 import { createStudentsBatch, dropCourseStudent, resetStudentPassword } from '../../api/students';
 import { listStudents, deleteCourse, getSyllabus, type Syllabus } from '../../api/courses';
 import { DEFAULT_ORG, appPath } from '../../config';
-import { getCoursePerformance, summarizeClassView, type TopicStat } from '../../api/performance';
+import { getCoursePerformance, getCourseDrill, summarizeClassView, orderDrillSeries, type TopicStat } from '../../api/performance';
 import DocumentViewerModal from '../../components/DocumentViewerModal';
 import DocumentGraphModal from '../../components/DocumentGraphModal';
 
@@ -1070,6 +1070,13 @@ function PerformanceTab({ courseId }: { courseId: string }) {
     queryFn: () => getCoursePerformance(courseId),
     enabled: !!courseId,
   });
+  // Drill-down: clicking a topic reveals its mastery across modules (P-P-1.4).
+  const [drillTopic, setDrillTopic] = useState<string | null>(null);
+  const { data: drill } = useQuery({
+    queryKey: ['course-drill', courseId],
+    queryFn: () => getCourseDrill(courseId),
+    enabled: !!courseId && drillTopic !== null,
+  });
 
   if (isLoading) {
     return <div className="bg-white rounded-xl border border-gray-200 p-8 text-center text-sm text-gray-500">Loading performance…</div>;
@@ -1187,20 +1194,59 @@ function PerformanceTab({ courseId }: { courseId: string }) {
               <div className="space-y-3">
                 {data.topics.map((t) => {
                   const b = bandOf(t);
+                  const open = drillTopic === t.label;
+                  const sub = drill?.subtopics.find((s) => s.label === t.label);
                   return (
-                    <div key={t.label} className="flex items-center gap-3">
-                      <span className="text-sm text-gray-700 w-44 flex-shrink-0 truncate" title={t.label}>{t.label}</span>
-                      <div className="flex-1 h-2.5 bg-gray-100 rounded-full overflow-hidden relative">
-                        <div className="absolute inset-y-0 left-0 rounded-full bg-gray-300" style={{ width: _pct(t.pct_named ?? t.pct_students) }} />
-                        <div className={`absolute inset-y-0 left-0 rounded-full ${fill[b]}`} style={{ width: _pct(t.pct_mastered ?? 0) }} />
-                      </div>
-                      {t.low_evidence ? (
-                        <span className="text-[11px] text-gray-400 w-28 text-right italic" title={`only ${t.n_attempted} response(s)`}>not enough evidence</span>
-                      ) : (
-                        <span className="text-xs font-mono w-28 text-right tabular-nums">
-                          <span className={`${textc[b]} font-semibold`}>{_pct(t.pct_mastered ?? 0)}</span>
-                          <span className="text-gray-400"> / {_pct(t.pct_named ?? t.pct_students)}</span>
+                    <div key={t.label}>
+                      <button
+                        type="button"
+                        onClick={() => setDrillTopic(open ? null : t.label)}
+                        title="Show mastery across modules"
+                        className="w-full flex items-center gap-3 text-left rounded px-1 py-0.5 hover:bg-gray-50"
+                      >
+                        <span className="text-sm text-gray-700 w-44 flex-shrink-0 truncate flex items-center gap-1">
+                          {open ? <ChevronDown className="w-3 h-3 text-gray-400" /> : <ChevronRight className="w-3 h-3 text-gray-300" />}
+                          <span className="truncate" title={t.label}>{t.label}</span>
                         </span>
+                        <div className="flex-1 h-2.5 bg-gray-100 rounded-full overflow-hidden relative">
+                          <div className="absolute inset-y-0 left-0 rounded-full bg-gray-300" style={{ width: _pct(t.pct_named ?? t.pct_students) }} />
+                          <div className={`absolute inset-y-0 left-0 rounded-full ${fill[b]}`} style={{ width: _pct(t.pct_mastered ?? 0) }} />
+                        </div>
+                        {t.low_evidence ? (
+                          <span className="text-[11px] text-gray-400 w-28 text-right italic" title={`only ${t.n_attempted} response(s)`}>not enough evidence</span>
+                        ) : (
+                          <span className="text-xs font-mono w-28 text-right tabular-nums">
+                            <span className={`${textc[b]} font-semibold`}>{_pct(t.pct_mastered ?? 0)}</span>
+                            <span className="text-gray-400"> / {_pct(t.pct_named ?? t.pct_students)}</span>
+                          </span>
+                        )}
+                      </button>
+                      {open && (
+                        <div className="mt-1 ml-5 pl-3 border-l-2 border-gray-100">
+                          {!drill ? (
+                            <p className="text-xs text-gray-400 py-1">Loading trend…</p>
+                          ) : !sub || sub.by_module.length === 0 ? (
+                            <p className="text-xs text-gray-400 py-1">No cross-module data for this topic yet.</p>
+                          ) : (
+                            <div className="py-1">
+                              <p className="text-[11px] uppercase tracking-wide text-gray-400 mb-2">Mastery across modules</p>
+                              <div className="flex items-end gap-2">
+                                {orderDrillSeries(sub, drill.modules).map((m) => {
+                                  const mb = m.pct_mastered >= 0.7 ? 'well_understood' : m.pct_mastered >= 0.4 ? 'developing' : 'needs_revision';
+                                  return (
+                                    <div key={m.module} className="flex flex-col items-center gap-1 w-16">
+                                      <div className="w-full h-16 bg-gray-100 rounded flex items-end overflow-hidden" title={`${_pct(m.pct_mastered)} mastered · n=${m.n_students}`}>
+                                        <div className={`w-full ${fill[mb]}`} style={{ height: _pct(m.pct_mastered) }} />
+                                      </div>
+                                      <span className="text-[10px] text-gray-500 truncate w-full text-center" title={m.module}>{m.module}</span>
+                                      <span className="text-[10px] font-mono text-gray-600">{_pct(m.pct_mastered)}</span>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+                        </div>
                       )}
                     </div>
                   );

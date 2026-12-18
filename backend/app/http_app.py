@@ -51,7 +51,7 @@ from backend.app.concept_graph import (
     snapshot_course_graph, syllabus_version_ids,
 )
 from backend.app.graph_curation import apply_curation
-from backend.app.performance import aggregate_performance, session_summary
+from backend.app.performance import aggregate_performance, session_summary, drill_subtopics
 from backend.db.postgres import PostgresRepository
 
 logger = logging.getLogger(__name__)
@@ -1935,6 +1935,19 @@ def _register_course_ops(app: FastAPI, deps) -> None:
                 _release_repo(d, repo)
         return _guard(deps, _do)
 
+    @app.get(R.COURSE_PERFORMANCE_DRILL)
+    def course_performance_drill(course_id: str, x_org_name: str = Header(...),
+                                 x_user_id: str = Header("operator"), x_role: str = Header("professor")):
+        """Sub-topic class mastery tracked across modules (class-view drill, P-P-1.4)."""
+        def _do():
+            d = deps(); repo = _request_repo(d)
+            try:
+                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                return _query_course_drill(repo, caller.org_id, course_id)
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
     # ── Class sessions (a course maps to N sessions) ──────────────────────────
     @app.get(R.COURSE_SESSIONS)
     def list_sessions(course_id: str, x_org_name: str = Header(...),
@@ -2999,6 +3012,45 @@ def _query_course_performance(repo, org_id: str, course_id: str) -> dict:
 
     # Deterministic aggregation lives in the web-free performance module (tested).
     return aggregate_performance(rows, label_of, bar=0.5)
+
+
+def _query_course_drill(repo, org_id: str, course_id: str) -> dict:
+    """Sub-topic class mastery tracked across modules, for the class-view drill (P-P-1.4).
+
+    Module = the assignment (one knowledge check per module). Returns the per-sub-topic
+    cross-module series plus the module labels in chronological order.
+    """
+    graph = _query_graph_version(repo, org_id, course_id)
+    label_of: dict = {}
+    for c in (graph.get("concepts") or []):
+        lbl = c.get("label")
+        if lbl:
+            if c.get("id"):
+                label_of[str(c["id"])] = lbl
+            label_of[str(lbl)] = lbl
+
+    with repo.conn.cursor() as cur:
+        cur.execute(
+            """SELECT es.student_id, q.concept_ids, e.eds_components, a.title, a.created_at
+               FROM exam_session es
+               JOIN assignment a ON a.assignment_id = es.assignment_id
+               JOIN session_turn st ON st.session_id = es.session_id
+               JOIN evaluation e ON e.turn_id = st.turn_id
+               JOIN question q ON q.question_id = st.question_id
+               WHERE a.course_id = %s::uuid AND es.status = 'completed'
+                 AND NOT es.is_preview""",
+            (course_id,),
+        )
+        raw = cur.fetchall()
+
+    rows = [(r[0], r[1], r[2], r[3]) for r in raw]            # module = assignment title
+    # Module labels in chronological order (by first-seen created_at).
+    first_seen: dict = {}
+    for _sid, _cids, _comp, title, created in raw:
+        if title not in first_seen or (created and created < first_seen[title]):
+            first_seen[title] = created
+    modules = [t for t, _ in sorted(first_seen.items(), key=lambda kv: (kv[1] is None, kv[1]))]
+    return {"subtopics": drill_subtopics(rows, label_of, bar=0.5), "modules": modules}
 
 
 def _withhold_unreleased(results: dict) -> dict:
