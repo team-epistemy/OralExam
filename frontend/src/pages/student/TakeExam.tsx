@@ -1,12 +1,14 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useMutation } from '@tanstack/react-query';
-import { Send, Loader2, CheckCircle, ChevronLeft, ChevronRight, Clock, Mic, Volume2, VolumeX, BookOpen } from 'lucide-react';
+import { Send, Loader2, CheckCircle, ChevronLeft, ChevronRight, Clock, Mic, Volume2, VolumeX, BookOpen, MessageSquare } from 'lucide-react';
 import { downloadTranscriptPdf, examTranscript } from '../../transcript';
 import { typeNoun, typeNounLower } from '../../assignmentType';
-import { startExamSession, submitAnswer, getSessionStatus, completeSession, getAssignmentCase, publishAssignment, discardDraft } from '../../api/exam';
+import { startExamSession, submitAnswer, getSessionStatus, completeSession, getAssignmentCase, publishAssignment, discardDraft, getAnswerAudioUrl, uploadAnswerAudio, recordIntegrityEvent, type IntegrityEvent } from '../../api/exam';
 import type { CaseMaterial } from '../../api/exam';
 import { demoMeta, demoCase, demoStart, demoAnswer, demoComplete, demoTts } from '../../api/demo';
+import type { DemoAnswerResponse } from '../../api/demo';
+import LiveKnowledgeGraph from '../../components/LiveKnowledgeGraph';
 import { get } from '../../api/client';
 import { API_BASE_URL } from '../../config';
 import DocumentViewerModal from '../../components/DocumentViewerModal';
@@ -25,8 +27,14 @@ interface QuestionState {
   attempts: number;
   attempted: boolean;
   done: boolean;
+  // The examiner offered to move on after the student couldn't answer. Surfaces a
+  // "move to next question" control; cleared when the student submits another answer.
+  offerMoveOn?: boolean;
   score: number;
   edsComponents: EDSComponents | null;
+  // Grader's per-answer assessment (AnswerResponse.feedback). Never shown mid-exam
+  // — surfaced only on the practice done-screen so students get formative feedback.
+  feedback: string;
 }
 
 type Phase = 'loading' | 'ready' | 'taking' | 'review' | 'done';
@@ -116,6 +124,48 @@ interface ConceptEdge {
   to: string;
 }
 
+// Greedy word-wrap a concept label into at most `maxLines` lines of ~`maxChars`,
+// appending an ellipsis when words are dropped. Labels render BELOW the node, so
+// they get real horizontal room instead of being crammed inside the circle.
+function wrapConceptLabel(label: string, maxChars = 12, maxLines = 2): string[] {
+  // De-slugify: kebab/snake concept ids ("seed-round-financing") become readable
+  // Title Case words that can actually WRAP ("Seed Round" / "Financing") instead of
+  // being hard-truncated as one unbreakable token ("seed-round-f…"). Existing caps
+  // are preserved (only the first letter of each word is upper-cased).
+  const pretty = (label || '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+  // Break any single word longer than a line into chunks so it wraps instead of clips.
+  const words: string[] = [];
+  for (const w of pretty.split(/\s+/).filter(Boolean)) {
+    if (w.length <= maxChars) words.push(w);
+    else for (let i = 0; i < w.length; i += maxChars) words.push(w.slice(i, i + maxChars));
+  }
+  if (!words.length) return [''];
+  const lines: string[] = [];
+  let cur = '';
+  let idx = 0;
+  while (idx < words.length && lines.length < maxLines) {
+    const w = words[idx];
+    const next = cur ? `${cur} ${w}` : w;
+    if (next.length <= maxChars || !cur) {
+      cur = next;
+      idx++;
+    } else {
+      lines.push(cur);
+      cur = '';
+    }
+  }
+  if (cur && lines.length < maxLines) lines.push(cur);
+  if (idx < words.length && lines.length) {
+    const last = lines[lines.length - 1];
+    lines[lines.length - 1] = (last.length > maxChars - 1 ? last.slice(0, maxChars - 1) : last) + '…';
+  }
+  return lines.map((l) => (l.length > maxChars + 1 ? l.slice(0, maxChars) + '…' : l));
+}
+
 function ConceptGraphSVG({
   questions,
   qData,
@@ -138,13 +188,18 @@ function ConceptGraphSVG({
     topicQuestionMap.get(topic)!.push(i);
   });
 
-  // Position nodes in a 3-column grid
+  // 3-column grid; labels render BELOW each node (not inside the circle) so full
+  // concept names stay legible. Geometry is tuned so the SVG scales up ~1:1 in the
+  // widened sidebar and label text lands near ~13px on screen.
   const COLS = 3;
-  const NODE_R = 24;
-  const COL_GAP = 84;
-  const ROW_GAP = 72;
-  const PAD_X = 46;
-  const PAD_Y = 40;
+  const NODE_R = 18;
+  const COL_GAP = 96;
+  const ROW_GAP = 100;      // room for the node plus a 2-line label beneath it
+  const PAD_X = 48;
+  const PAD_Y = 24;         // top padding
+  const LABEL_GAP = 12;     // node bottom → first label baseline
+  const LABEL_LH = 13;      // label line height
+  const LABEL_FS = 12.5;    // label font size (viewBox units)
 
   const nodes: ConceptNode[] = topicOrder.map((topic, i) => {
     const col = i % COLS;
@@ -175,10 +230,12 @@ function ConceptGraphSVG({
   // Current topic
   const currentTopic = questions[currentIndex]?.topic || `Q${currentIndex + 1}`;
 
-  // SVG dimensions based on grid
+  // SVG dimensions based on grid — H reserves space for the 2-line label under
+  // the bottom row so it never clips.
   const totalRows = Math.ceil(topicOrder.length / COLS);
   const W = PAD_X * 2 + (COLS - 1) * COL_GAP;
-  const H = PAD_Y * 2 + Math.max(0, totalRows - 1) * ROW_GAP;
+  const H = PAD_Y + Math.max(0, totalRows - 1) * ROW_GAP
+    + NODE_R + LABEL_GAP + 2 * LABEL_LH + 14;
 
   const coveredCount = traversed.size;
   const totalTopics = topicOrder.length;
@@ -194,10 +251,10 @@ function ConceptGraphSVG({
       >
         <defs>
           <marker id="edge-arrow" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
-            <path d="M0,0 L0,6 L6,3 z" fill="#a78bfa" />
+            <path d="M0,0 L0,6 L6,3 z" fill="#D4C9B0" />
           </marker>
           <marker id="edge-arrow-active" markerWidth="6" markerHeight="6" refX="5" refY="3" orient="auto">
-            <path d="M0,0 L0,6 L6,3 z" fill="#7c3aed" />
+            <path d="M0,0 L0,6 L6,3 z" fill="#9B7530" />
           </marker>
         </defs>
 
@@ -226,7 +283,7 @@ function ConceptGraphSVG({
               y1={y1}
               x2={x2}
               y2={y2}
-              stroke={active ? '#7c3aed' : '#d1d5db'}
+              stroke={active ? '#9B7530' : '#D4C9B0'}
               strokeWidth={active ? 2 : 1.5}
               markerEnd={active ? 'url(#edge-arrow-active)' : 'url(#edge-arrow)'}
               style={{ transition: 'stroke 0.4s' }}
@@ -239,30 +296,39 @@ function ConceptGraphSVG({
           const isTraversed = traversed.has(n.id);
           const isCurrent = n.id === currentTopic;
 
-          let fill = '#f3f4f6'; // gray-100
-          let stroke = '#d1d5db'; // gray-300
-          let textFill = '#6b7280'; // gray-500
+          let fill = '#F5F0E8'; // gray-100
+          let stroke = '#D4C9B0'; // gray-300
+          let textFill = '#6B6355'; // gray-500
           let strokeWidth = 1.5;
 
           if (isTraversed) {
-            fill = '#dbeafe'; // blue-100
-            stroke = '#2563eb'; // blue-600
-            textFill = '#1e40af'; // blue-800
+            fill = '#EDE5D0'; // blue-100
+            stroke = '#9B7530'; // blue-600
+            textFill = '#1B2A4A'; // blue-800
             strokeWidth = 2;
           }
           if (isCurrent) {
-            fill = isTraversed ? '#bfdbfe' : '#fef3c7'; // blue-200 or amber-100
-            stroke = isTraversed ? '#2563eb' : '#f59e0b'; // blue-600 or amber-500
+            fill = isTraversed ? '#EAD9AE' : '#F5E6C0'; // blue-200 or amber-100
+            stroke = isTraversed ? '#9B7530' : '#C4933F'; // blue-600 or amber-500
             strokeWidth = 2.5;
           }
 
-          // Truncate label for display
-          const displayLabel =
-            n.label.length > 14 ? n.label.slice(0, 12) + '...' : n.label;
-          const words = displayLabel.split(' ');
+          // Label sits BELOW the node, wrapped to ≤2 lines so full concept names read.
+          const labelLines = wrapConceptLabel(n.label);
 
           return (
             <g key={n.id}>
+              {isCurrent && (
+                <circle
+                  cx={n.x}
+                  cy={n.y}
+                  r={NODE_R + 4}
+                  fill="none"
+                  stroke={stroke}
+                  strokeWidth={1}
+                  opacity={0.4}
+                />
+              )}
               <circle
                 cx={n.x}
                 cy={n.y}
@@ -274,27 +340,18 @@ function ConceptGraphSVG({
               />
               <text
                 x={n.x}
-                y={n.y}
+                y={n.y + NODE_R + LABEL_GAP}
                 textAnchor="middle"
-                dominantBaseline="middle"
-                fontSize={9}
-                fontWeight={600}
+                fontSize={LABEL_FS}
+                fontWeight={isCurrent ? 700 : 600}
                 fill={textFill}
                 style={{ transition: 'fill 0.4s', userSelect: 'none' }}
               >
-                {words.length === 1 ? (
-                  words[0]
-                ) : (
-                  words.map((word, wi) => (
-                    <tspan
-                      key={wi}
-                      x={n.x}
-                      dy={wi === 0 ? -(words.length - 1) * 5 : 11}
-                    >
-                      {word}
-                    </tspan>
-                  ))
-                )}
+                {labelLines.map((ln, li) => (
+                  <tspan key={li} x={n.x} dy={li === 0 ? 0 : LABEL_LH}>
+                    {ln}
+                  </tspan>
+                ))}
               </text>
             </g>
           );
@@ -304,16 +361,16 @@ function ConceptGraphSVG({
       {/* Coverage progress bar */}
       <div className="px-1">
         <div className="flex justify-between text-xs mb-1">
-          <span className="text-gray-500 font-semibold uppercase tracking-wide text-[10px]">
+          <span className="text-muted font-semibold uppercase tracking-wide text-[10px]">
             Coverage
           </span>
-          <span className="text-gray-900 font-bold text-[10px]">
+          <span className="text-ink font-bold text-[10px]">
             {coveredCount}/{totalTopics} concepts
           </span>
         </div>
-        <div className="w-full bg-gray-100 rounded-full h-2 overflow-hidden">
+        <div className="w-full bg-parchment-dark rounded-full h-2 overflow-hidden">
           <div
-            className="h-full bg-gradient-to-r from-green-400 to-emerald-500 rounded-full transition-all duration-500"
+            className="h-full bg-gradient-to-r from-success to-success rounded-full transition-all duration-500"
             style={{ width: `${(coveredCount / Math.max(totalTopics, 1)) * 100}%` }}
           />
         </div>
@@ -369,6 +426,13 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
   const demoToken = props.demoToken;
   const isDemo = !!demoToken;
   const navigate = useNavigate();
+  // Leaving the exam. An embedded host (the professor's dry-run overlay) owns the
+  // exit: routing a professor to /student/* bounces them to /login and strands
+  // the dry-run draft, so hand control back via onExit whenever it's provided.
+  const leaveExam = () => {
+    if (props.onExit) props.onExit();
+    else navigate('/student/dashboard');
+  };
 
   // Session state
   const [phase, setPhase] = useState<Phase>('loading');
@@ -377,6 +441,13 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
   const [current, setCurrent] = useState(0);
   const [qData, setQData] = useState<QuestionState[]>([]);
   const [draft, setDraft] = useState('');
+  // Live knowledge graph (demo): accumulates the concept nodes + causal edges the
+  // answers are measured against, and which the student has demonstrated — the
+  // "watch it think" panel. Fed by each answer's `graph` payload.
+  const [graphNodes, setGraphNodes] = useState<string[]>([]);
+  const [graphEdges, setGraphEdges] = useState<{ src: string; dst: string }[]>([]);
+  const [litNodes, setLitNodes] = useState<string[]>([]);
+  const [litEdges, setLitEdges] = useState<string[]>([]);
   const [showTranscript, setShowTranscript] = useState(false);
   const [error, setError] = useState('');
 
@@ -400,6 +471,10 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
   // Voice: TTS (ElevenLabs proxy) speaks questions/probes; ASR (Web Speech API) dictates answers.
   const audioRef = useRef<HTMLAudioElement | null>(null);
   const recognitionRef = useRef<{ stop: () => void; start: () => void } | null>(null);
+  // Phase B — per-answer audio capture (authenticated exams only, never demo).
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
   const spokenRef = useRef<string>('');
   // Org "text-first render" flag (from assignment meta): true = show probe immediately +
   // play TTS async; false = reveal probe text together with the audio. Kept in a ref so
@@ -472,9 +547,46 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
   const stopMic = useCallback(() => {
     const rec = recognitionRef.current as any;
     recognitionRef.current = null;
-    if (rec) { try { rec.onend = null; rec.stop(); } catch { /* already stopped */ } }
+    // Detach ALL callbacks before stopping: the Web Speech API flushes a final
+    // onresult asynchronously after stop(), which would otherwise re-write the
+    // (already-cleared) draft with the just-submitted answer — the box "not
+    // refreshing" at end of turn. onerror is dropped for the same reason.
+    if (rec) { try { rec.onresult = null; rec.onerror = null; rec.onend = null; rec.stop(); } catch { /* already stopped */ } }
     setListening(false);
     setSpeaking(false);
+  }, []);
+
+  // Start capturing the answer audio alongside dictation (best-effort). Never in
+  // the demo (it states "nothing is saved"); silently no-ops if unsupported.
+  const startRecording = useCallback(async () => {
+    if (isDemo || typeof MediaRecorder === 'undefined' || !navigator.mediaDevices?.getUserMedia) return;
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      audioStreamRef.current = stream;
+      audioChunksRef.current = [];
+      const mr = new MediaRecorder(stream, { mimeType: 'audio/webm' });
+      mr.ondataavailable = (e) => { if (e.data && e.data.size > 0) audioChunksRef.current.push(e.data); };
+      mediaRecorderRef.current = mr;
+      mr.start();
+    } catch { /* mic denied / unsupported — answer still works via text */ }
+  }, [isDemo]);
+
+  // Stop the recorder and resolve the assembled clip (or null if none).
+  const stopRecordingAndGetBlob = useCallback((): Promise<Blob | null> => {
+    const mr = mediaRecorderRef.current;
+    mediaRecorderRef.current = null;
+    const stream = audioStreamRef.current;
+    audioStreamRef.current = null;
+    const cleanup = () => { try { stream?.getTracks().forEach((t) => t.stop()); } catch { /* noop */ } };
+    if (!mr || mr.state === 'inactive') { cleanup(); return Promise.resolve(null); }
+    return new Promise((resolve) => {
+      mr.onstop = () => {
+        const chunks = audioChunksRef.current; audioChunksRef.current = [];
+        cleanup();
+        resolve(chunks.length ? new Blob(chunks, { type: 'audio/webm' }) : null);
+      };
+      try { mr.stop(); } catch { cleanup(); resolve(null); }
+    });
   }, []);
 
   // Hard-stop the examiner's question audio (not paused — it won't resume).
@@ -496,6 +608,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
     // Student is taking the floor: cancel any question audio outright (not paused —
     // it won't resume), so the examiner's voice doesn't talk over the answer.
     if (audioRef.current) { audioRef.current.pause(); audioRef.current = null; }
+    void startRecording();   // capture the spoken answer (non-demo, best-effort)
     const rec: any = new Ctor();
     rec.lang = 'en-US'; rec.interimResults = true; rec.continuous = true;
     // Anchor dictation to whatever is in the box *now*; a fresh recognizer per
@@ -559,7 +672,9 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
   // On a graded item the in-app EDS and the evaluator's remarks are drafts, not a
   // mark: they stay hidden until the professor releases a grade, so this screen
   // matches the Results page. Practice is exempt, and a professor preview sees all.
-  const showDraftScores = isPractice || preview;
+  // Demo speaking tests are a pure spoken experience: no EDS numbers, no concept
+  // map, no text box (see the render gates below). Practice/preview keep them.
+  const showDraftScores = (isPractice || preview) && !isDemo;
 
   // Auto-speak the latest examiner line (question or probe) as it appears.
   useEffect(() => {
@@ -669,10 +784,12 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
         done: false,
         score: 0,
         edsComponents: null,
+        feedback: '',
       }));
       setSessionId(res.session_id);
       setQuestions(res.questions);
       setQData(initialQData);
+      setGraphNodes([]); setGraphEdges([]); setLitNodes([]); setLitEdges([]);
       setStartTime(now);
       setDurationMinutes(dur);
       setPhase('taking');
@@ -716,6 +833,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
     setSessionId(null);
     setQuestions([]);
     setQData([]);
+    setGraphNodes([]); setGraphEdges([]); setLitNodes([]); setLitEdges([]);
     setCurrent(0);
     setDraft('');
     setStartTime(null);
@@ -743,6 +861,42 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
     });
     if (!ok) setPersistWarning(true);
   }, [assignmentId, sessionId, questions, qData, current, phase, startTime, durationMinutes, preview]);
+
+  // ── Exam integrity logging (detect-and-flag) ───────────────────────────────
+  // Authenticated exams only, during the attempt: report tab switches, window
+  // blur, paste/copy, context-menu, and fullscreen-exit so the professor can see
+  // them in GradeView. Detection only — a browser can't block other apps — and
+  // non-punitive. Each event type is throttled so a flurry counts once.
+  useEffect(() => {
+    if (preview || isDemo || !sessionId || phase !== 'taking') return;
+    const last: Record<string, number> = {};
+    const report = (event: IntegrityEvent) => {
+      const now = Date.now();
+      if (last[event] && now - last[event] < 2000) return;   // throttle per type
+      last[event] = now;
+      void recordIntegrityEvent(sessionId, event).catch(() => {});
+    };
+    const onVis = () => { if (document.hidden) report('tab_hidden'); };
+    const onBlur = () => report('window_blur');
+    const onPaste = () => report('paste');
+    const onCopy = () => report('copy');
+    const onCtx = () => report('context_menu');
+    const onFs = () => { if (!document.fullscreenElement) report('fullscreen_exit'); };
+    document.addEventListener('visibilitychange', onVis);
+    window.addEventListener('blur', onBlur);
+    document.addEventListener('paste', onPaste);
+    document.addEventListener('copy', onCopy);
+    document.addEventListener('contextmenu', onCtx);
+    document.addEventListener('fullscreenchange', onFs);
+    return () => {
+      document.removeEventListener('visibilitychange', onVis);
+      window.removeEventListener('blur', onBlur);
+      document.removeEventListener('paste', onPaste);
+      document.removeEventListener('copy', onCopy);
+      document.removeEventListener('contextmenu', onCtx);
+      document.removeEventListener('fullscreenchange', onFs);
+    };
+  }, [preview, isDemo, sessionId, phase]);
 
   // ── Countdown timer ────────────────────────────────────────────────────────
 
@@ -809,22 +963,89 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
   // ── Submit answer mutation ─────────────────────────────────────────────────
 
   const answerMutation = useMutation({
-    mutationFn: async ({ questionIndex, text }: { questionIndex: number; text: string }) => {
+    mutationFn: async ({ questionIndex, text, audioKey }: { questionIndex: number; text: string; audioKey?: string }) => {
       if (!sessionId) throw new Error('No session');
       return isDemo ? demoAnswer(demoToken!, sessionId, questionIndex, text)
-                    : submitAnswer(sessionId, questionIndex, text);
+                    : submitAnswer(sessionId, questionIndex, text, audioKey);
     },
     onSuccess: (data: AnswerResponse, variables) => {
       const { questionIndex } = variables;
+
+      // ── Clarifying question: the student asked the examiner to clarify, not
+      //    answered. Show the clarification and keep the question OPEN — do not
+      //    score, do not consume an attempt, do not advance. The student answers
+      //    next. (`data.probe` carries the examiner's clarification.)
+      if (data.clarify) {
+        const reply = data.probe || "Sure — take it as asking you to reason through it in your own words.";
+        setQData((prev) => prev.map((q, i) => i === questionIndex
+          ? { ...q, turns: [...q.turns, { role: 'evaluator' as const, text: reply }] }
+          : q));
+        setDraft('');
+        spokenRef.current = '';   // narrate the clarification
+        scrollBottom();
+        return;
+      }
+
+      // ── Stress fallback: the backend swapped in an easier backup question for
+      //    this slot. Replace the question in place, reset its conversation, and
+      //    narrate the reassurance + new question. No score is committed here.
+      if (data.replacement_question) {
+        const rq = data.replacement_question;
+        const reassure = data.probe || "No problem — let's try a different question.";
+        setQuestions((prev) => prev.map((q, i) =>
+          i === questionIndex ? { ...q, text: rq.text, topic: rq.topic } : q));
+        setQData((prev) => prev.map((q, i) => i === questionIndex ? {
+          ...q,
+          turns: [...q.turns,
+            { role: 'evaluator' as const, text: reassure },
+            { role: 'evaluator' as const, text: `Question ${questionIndex + 1}. ${rq.text}` }],
+          attempts: 0, attempted: false, done: false, score: 0, edsComponents: null,
+        } : q));
+        setDraft('');
+        spokenRef.current = '';   // let the auto-speak narrate the new question
+        scrollBottom();
+        return;
+      }
+
+      // ── Can't-answer: the examiner probed once, the student still couldn't
+      //    answer, so it OFFERS to move on rather than drilling. Show the offer and
+      //    a "move to the next question" control, but keep the question open so the
+      //    student can still try once more. Not scored into advance unless the turn
+      //    cap is hit. (`data.probe` carries the spoken offer.)
+      if (data.offer_move_on) {
+        const attempt = (qData[questionIndex]?.attempts || 0) + 1;
+        const maxed = attempt >= MAX_TURNS;
+        const reply = data.probe || 'No pressure — would you like to move on to the next question, or give it another try?';
+        setQData((prev) => prev.map((q, i) => i === questionIndex ? {
+          ...q,
+          turns: [...q.turns, { role: 'evaluator' as const, text: reply }],
+          attempts: attempt,
+          attempted: true,
+          done: maxed,
+          offerMoveOn: !maxed,
+        } : q));
+        setDraft('');
+        spokenRef.current = '';   // narrate the offer
+        scrollBottom();
+        if (maxed && questionIndex < N - 1) setTimeout(() => goTo(questionIndex + 1), 1400);
+        return;
+      }
+
       const attempt = (qData[questionIndex]?.attempts || 0) + 1;
       const maxed = attempt >= MAX_TURNS;
-      const advance = maxed;
+      // Advance when: the answer is adequate (the examiner only sets adequate=true
+      // for clear mechanistic/causal reasoning, so a genuinely good answer stops the
+      // probe loop instead of being re-asked up to MAX_TURNS times), OR the turn cap
+      // is hit, OR the backend decides the student is stuck repeating and we move on.
+      const advance = maxed || data.adequate || !!data.move_on;
 
       // Show the student ONLY the examiner's spoken probe. `feedback` is an internal
       // grader assessment (used for scoring/professor review), never surfaced here.
       let bubble: string;
       if (advance) {
-        bubble = 'Answer recorded.';
+        // On a move-on, speak the examiner's actual move-on line; on the plain
+        // turn cap, the neutral "recorded" acknowledgement.
+        bubble = data.move_on ? (data.probe || 'Let’s move on.') : 'Answer recorded.';
       } else {
         bubble = data.probe || 'Could you say more about your reasoning?';
       }
@@ -841,10 +1062,31 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
               done: advance,
               score: data.eds_question ?? Math.min(1, q.score + data.eds_delta / 10),
               edsComponents: data.eds_components ?? null,
+              // Keep the latest non-empty assessment (the final answer's, once the
+              // question is done). Shown on the practice done-screen, not mid-exam.
+              feedback: (data.feedback || '').trim() || q.feedback,
             };
           }),
         );
+        // Merge this answer's graph slice into the live map (demo only): union the
+        // concept nodes/edges and mark the newly-demonstrated ones so they ignite.
+        const g = (data as DemoAnswerResponse).graph;
+        if (g) {
+          setGraphNodes((prev) => { const s = new Set(prev); (g.nodes || []).forEach((n) => s.add(n)); return Array.from(s); });
+          setGraphEdges((prev) => {
+            const seen = new Set(prev.map((e) => `${e.src}|${e.dst}`));
+            const add = (g.edges || []).filter((e) => !seen.has(`${e.src}|${e.dst}`));
+            return add.length ? [...prev, ...add] : prev;
+          });
+          setLitNodes((prev) => { const s = new Set(prev); (g.nodes_detected || []).forEach((n) => s.add(n)); return Array.from(s); });
+          setLitEdges((prev) => { const s = new Set(prev); (g.edges_detected || []).forEach((e) => s.add(`${e.src}|${e.dst}`)); return Array.from(s); });
+        }
         scrollBottom();
+        // On a stuck move-on, gently advance to the next question after the
+        // examiner's line has been shown (and had a beat to narrate).
+        if (data.move_on && questionIndex < N - 1) {
+          setTimeout(() => goTo(questionIndex + 1), 1400);
+        }
       };
 
       const canTts = ttsOn && ttsAvailable;
@@ -880,6 +1122,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
     if (!draft.trim() || answerMutation.isPending || timerExpired) return;
     const studentText = draft.trim();
     stopMic();          // end dictation so it can't spill into the next turn
+    const subTurn = qData[current]?.attempts || 0;
     setDraft('');
 
     // Append student message immediately
@@ -892,8 +1135,22 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
     );
     scrollBottom();
 
-    answerMutation.mutate({ questionIndex: current, text: studentText });
-  }, [draft, current, answerMutation, scrollBottom, timerExpired, stopMic]);
+    // Capture + upload the spoken answer (best-effort, never blocks grading),
+    // then submit with the audio key so the professor can re-listen.
+    void (async () => {
+      let audioKey: string | undefined;
+      try {
+        const blob = await stopRecordingAndGetBlob();
+        if (!isDemo && sessionId && blob && blob.size > 0) {
+          const { upload_url, audio_key } = await getAnswerAudioUrl(sessionId, current, subTurn);
+          void uploadAnswerAudio(upload_url, blob).catch(() => {}); // fire-and-forget
+          audioKey = audio_key;
+        }
+      } catch { /* audio is best-effort; answer must still submit */ }
+      answerMutation.mutate({ questionIndex: current, text: studentText, audioKey });
+    })();
+  }, [draft, current, answerMutation, scrollBottom, timerExpired, stopMic,
+      qData, isDemo, sessionId, stopRecordingAndGetBlob]);
 
   // ── Keyboard shortcut ──────────────────────────────────────────────────────
 
@@ -913,6 +1170,14 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
     setCurrent(i);
   };
 
+  // Student accepted the examiner's offer to move on: close this question and go to
+  // the next one (or to review, if this was the last).
+  const moveToNext = () => {
+    stopMic();
+    setQData((prev) => prev.map((q, i) => i === current ? { ...q, done: true, offerMoveOn: false } : q));
+    if (current < N - 1) goTo(current + 1); else submitExam();
+  };
+
   // ── Submit exam ────────────────────────────────────────────────────────────
 
   const submitExam = () => { stopSpeech(); stopMic(); setPhase('review'); };
@@ -923,6 +1188,9 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
     }
     if (assignmentId && !preview) clearExamState(assignmentId);
     if (timerRef.current) clearInterval(timerRef.current);
+    // Practice/preview: reveal the transcript (which now carries per-question
+    // feedback) by default, so formative feedback is seen without a hunt.
+    if (showDraftScores) setShowTranscript(true);
     setPhase('done');
   };
   const backToExam = () => {
@@ -939,11 +1207,11 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
           <div className="w-12 h-12 bg-red-100 rounded-full flex items-center justify-center mx-auto mb-4">
             <span className="text-red-600 text-xl font-bold">!</span>
           </div>
-          <h2 className="text-lg font-semibold text-gray-900 mb-2">Unable to Start {typeLabel}</h2>
-          <p className="text-sm text-gray-500 mb-4">{error}</p>
+          <h2 className="text-lg font-heading text-ink mb-2">Unable to Start {typeLabel}</h2>
+          <p className="text-sm text-muted mb-4">{error}</p>
           <button
-            onClick={() => navigate('/student/dashboard')}
-            className="px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700"
+            onClick={leaveExam}
+            className="px-4 py-2 bg-navy text-white rounded-lg text-sm font-medium hover:bg-navy-light"
           >
             Return to Dashboard
           </button>
@@ -958,9 +1226,9 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
     return (
       <div className="min-h-[80vh] flex items-center justify-center">
         <div className="text-center">
-          <Loader2 className="w-8 h-8 text-blue-600 animate-spin mx-auto mb-4" />
-          <h2 className="text-lg font-semibold text-gray-900 mb-1">Preparing your {typeLower}...</h2>
-          <p className="text-sm text-gray-500">Your questions will appear shortly</p>
+          <Loader2 className="w-8 h-8 text-gold animate-spin mx-auto mb-4" />
+          <h2 className="text-xl font-heading text-ink mb-1">Preparing your {typeLower}...</h2>
+          <p className="text-sm text-muted">Your questions will appear shortly</p>
         </div>
       </div>
     );
@@ -977,40 +1245,48 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
     return (
       <div className="min-h-[80vh] max-w-2xl mx-auto py-8 px-4">
         <div className="text-center mb-6">
-          <div className="inline-flex items-center justify-center w-14 h-14 bg-blue-100 rounded-full mb-3">
-            <BookOpen className="w-7 h-7 text-blue-600" />
+          <div className="inline-flex items-center justify-center w-14 h-14 bg-gold/15 rounded-full mb-3">
+            <BookOpen className="w-7 h-7 text-gold" />
           </div>
-          <p className="text-xs font-semibold uppercase tracking-wide text-blue-600 mb-1">{typeLabel}</p>
-          <h1 className="text-2xl font-bold text-gray-900">Before you begin</h1>
-          <p className="text-sm text-gray-500 mt-1">
-            The timer starts only when you press <span className="font-medium text-gray-700">Start {typeLabel}</span>.
+          <p className="text-xs font-semibold uppercase tracking-wide text-gold mb-1">{typeLabel}</p>
+          <h1 className="text-3xl font-heading text-ink">Before you begin</h1>
+          <p className="text-sm text-muted mt-1">
+            The timer starts only when you press <span className="font-medium text-ink-light">Start {typeLabel}</span>.
           </p>
+        </div>
+
+        {/* Follow-up explainer (U5) — sets the expectation that each question is a
+            short back-and-forth, not a one-shot answer. Brand-token styled to
+            match the reskinned exam UI. */}
+        <div className="flex items-start gap-2.5 bg-gold/10 border border-gold/30 rounded-xl px-4 py-3 mb-5 text-sm text-ink">
+          <MessageSquare className="w-4 h-4 mt-0.5 flex-shrink-0 text-gold" />
+          <span>Each question is a short conversation — the examiner may ask a few follow-up questions before moving on.</span>
         </div>
 
         {/* At a glance */}
         <div className="grid grid-cols-2 gap-3 mb-5">
-          <div className="bg-white rounded-xl border border-gray-200 p-4 flex items-center gap-3">
-            <CheckCircle className="w-5 h-5 text-blue-600 flex-shrink-0" />
+          <div className="bg-white rounded-xl border border-border p-4 flex items-center gap-3">
+            <CheckCircle className="w-5 h-5 text-gold flex-shrink-0" />
             <div>
-              <p className="text-lg font-bold text-gray-900">{qCount ?? '—'}</p>
-              <p className="text-xs text-gray-500">Question{qCount === 1 ? '' : 's'}</p>
+              <p className="text-lg font-bold text-ink">{qCount ?? '—'}</p>
+              <p className="text-xs text-muted">Question{qCount === 1 ? '' : 's'}</p>
             </div>
           </div>
-          <div className="bg-white rounded-xl border border-gray-200 p-4 flex items-center gap-3">
-            <Clock className="w-5 h-5 text-blue-600 flex-shrink-0" />
+          <div className="bg-white rounded-xl border border-border p-4 flex items-center gap-3">
+            <Clock className="w-5 h-5 text-gold flex-shrink-0" />
             <div>
-              <p className="text-lg font-bold text-gray-900">{mins ? `${mins} min` : 'Untimed'}</p>
-              <p className="text-xs text-gray-500">Time limit</p>
+              <p className="text-lg font-bold text-ink">{mins ? `${mins} min` : 'Untimed'}</p>
+              <p className="text-xs text-muted">Time limit</p>
             </div>
           </div>
         </div>
 
         {/* Timer is optional on practice tests */}
         {isPractice && (
-          <div className="bg-white rounded-xl border border-gray-200 p-4 mb-5 flex items-center justify-between gap-3">
+          <div className="bg-white rounded-xl border border-border p-4 mb-5 flex items-center justify-between gap-3">
             <div>
-              <p className="text-sm font-medium text-gray-900">Use a timer</p>
-              <p className="text-xs text-gray-500">
+              <p className="text-sm font-medium text-ink">Use a timer</p>
+              <p className="text-xs text-muted">
                 {configuredMins
                   ? `Optional for practice — count down from ${configuredMins} min. Off by default.`
                   : 'No time limit is set for this practice test.'}
@@ -1022,7 +1298,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
               aria-checked={practiceTimed}
               disabled={!configuredMins}
               onClick={() => setPracticeTimed((v) => !v)}
-              className={`relative inline-flex h-6 w-11 flex-shrink-0 items-center rounded-full transition-colors disabled:opacity-40 ${practiceTimed ? 'bg-blue-600' : 'bg-gray-300'}`}
+              className={`relative inline-flex h-6 w-11 flex-shrink-0 items-center rounded-full transition-colors disabled:opacity-40 ${practiceTimed ? 'bg-navy' : 'bg-border'}`}
             >
               <span className={`inline-block h-4 w-4 transform rounded-full bg-white transition-transform ${practiceTimed ? 'translate-x-6' : 'translate-x-1'}`} />
             </button>
@@ -1030,30 +1306,33 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
         )}
 
         {/* How it works */}
-        <div className="bg-white rounded-xl border border-gray-200 p-5 mb-5">
-          <h2 className="text-sm font-semibold text-gray-500 uppercase tracking-wide mb-3">How this works</h2>
-          <ul className="space-y-2 text-sm text-gray-700">
-            <li className="flex gap-2"><CheckCircle className="w-4 h-4 text-green-500 mt-0.5 flex-shrink-0" /> It's oral — each question is read aloud, and the examiner may ask follow-up probes before moving on.</li>
-            <li className="flex gap-2"><CheckCircle className="w-4 h-4 text-green-500 mt-0.5 flex-shrink-0" /> Answer by voice (microphone) or by typing — your choice, and you can switch anytime.</li>
-            <li className="flex gap-2"><CheckCircle className="w-4 h-4 text-green-500 mt-0.5 flex-shrink-0" /> Your progress auto-saves; if you refresh, you'll resume where you left off.</li>
-            <li className="flex gap-2"><CheckCircle className="w-4 h-4 text-green-500 mt-0.5 flex-shrink-0" /> Keep this {typeLower} open in a single browser tab.</li>
+        <div className="bg-white rounded-xl border border-border p-5 mb-5">
+          <h2 className="text-sm font-semibold text-muted uppercase tracking-wide mb-3">How this works</h2>
+          <ul className="space-y-2 text-sm text-ink-light">
+            <li className="flex gap-2"><CheckCircle className="w-4 h-4 text-success mt-0.5 flex-shrink-0" /> It's oral — each question is read aloud, and the examiner may ask follow-up probes before moving on.</li>
+            <li className="flex gap-2"><CheckCircle className="w-4 h-4 text-success mt-0.5 flex-shrink-0" /> Type your answer in the box, or tap the microphone to dictate it — and you can edit the text before you submit.</li>
+            <li className="flex gap-2"><CheckCircle className="w-4 h-4 text-success mt-0.5 flex-shrink-0" /> Your progress auto-saves; if you refresh, you'll resume where you left off.</li>
+            <li className="flex gap-2"><CheckCircle className="w-4 h-4 text-success mt-0.5 flex-shrink-0" /> Keep this {typeLower} open in a single browser tab.</li>
+            {!isDemo && (
+              <li className="flex gap-2"><CheckCircle className="w-4 h-4 text-success mt-0.5 flex-shrink-0" /> When you answer by voice, your spoken answers are recorded so your instructor can review them. Recordings are kept for 30 days.</li>
+            )}
           </ul>
         </div>
 
         {/* The case */}
         {caseMaterials.length > 0 && (
-          <div className="bg-white rounded-xl border border-gray-200 p-5 mb-5">
-            <h2 className="text-sm font-semibold text-gray-500 uppercase tracking-wide mb-3">The case — review before you start</h2>
+          <div className="bg-white rounded-xl border border-border p-5 mb-5">
+            <h2 className="text-sm font-semibold text-muted uppercase tracking-wide mb-3">The case — review before you start</h2>
             <div className="space-y-2">
               {caseMaterials.map((m, i) => (
                 <button
                   key={m.version_id}
                   onClick={() => setCaseViewIdx(i)}
-                  className="w-full flex items-center gap-3 px-3 py-2 border border-gray-200 rounded-lg text-left hover:bg-gray-50 transition-colors"
+                  className="w-full flex items-center gap-3 px-3 py-2 border border-border rounded-lg text-left hover:bg-parchment/60 transition-colors"
                 >
-                  <BookOpen className="w-4 h-4 text-gray-500 flex-shrink-0" />
-                  <span className="text-sm text-gray-800 flex-1 min-w-0 truncate">{m.file_name}</span>
-                  <span className="text-xs text-blue-600 flex-shrink-0">View</span>
+                  <BookOpen className="w-4 h-4 text-muted flex-shrink-0" />
+                  <span className="text-sm text-ink flex-1 min-w-0 truncate">{m.file_name}</span>
+                  <span className="text-xs text-gold flex-shrink-0">View</span>
                 </button>
               ))}
             </div>
@@ -1061,19 +1340,19 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
         )}
 
         {/* Audio check */}
-        <div className="bg-white rounded-xl border border-gray-200 p-5 mb-5">
-          <h2 className="text-sm font-semibold text-gray-500 uppercase tracking-wide mb-3">Audio check</h2>
+        <div className="bg-white rounded-xl border border-border p-5 mb-5">
+          <h2 className="text-sm font-semibold text-muted uppercase tracking-wide mb-3">Audio check</h2>
           <div className="flex flex-wrap items-center gap-3">
             <button
               onClick={checkMic}
               disabled={micStatus === 'checking'}
-              className="inline-flex items-center gap-2 px-3 py-2 border border-gray-300 rounded-lg text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-50 transition-colors"
+              className="inline-flex items-center gap-2 px-3 py-2 border border-border rounded-lg text-sm font-medium text-ink-light hover:bg-parchment/60 disabled:opacity-50 transition-colors"
             >
               {micStatus === 'checking' ? <Loader2 className="w-4 h-4 animate-spin" /> : <Mic className="w-4 h-4" />}
               Check microphone
             </button>
             {micStatus === 'ok' && (
-              <span className="text-sm text-green-600 inline-flex items-center gap-1"><CheckCircle className="w-4 h-4" /> Microphone ready</span>
+              <span className="text-sm text-success inline-flex items-center gap-1"><CheckCircle className="w-4 h-4" /> Microphone ready</span>
             )}
             {micStatus === 'denied' && (
               <span className="text-sm text-amber-600">Mic blocked — you can still answer by typing.</span>
@@ -1082,7 +1361,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
               <span className="text-sm text-amber-600">Mic isn't available here — you can type your answers.</span>
             )}
           </div>
-          <p className="text-xs text-gray-400 mt-2 inline-flex items-center gap-1">
+          <p className="text-xs text-muted mt-2 inline-flex items-center gap-1">
             <Volume2 className="w-3.5 h-3.5 flex-shrink-0" /> Questions are read aloud when audio is available; you can always read them on screen too.
           </p>
         </div>
@@ -1094,13 +1373,13 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
         <button
           onClick={beginExam}
           disabled={starting}
-          className="w-full flex items-center justify-center gap-2 py-3 bg-blue-600 text-white rounded-lg text-sm font-semibold hover:bg-blue-700 disabled:opacity-50 transition-colors"
+          className="w-full flex items-center justify-center gap-2 py-3 bg-navy text-white rounded-lg text-sm font-semibold hover:bg-navy-light disabled:opacity-50 transition-colors"
         >
           {starting ? <><Loader2 className="w-4 h-4 animate-spin" /> Starting…</> : `Start ${typeLabel} →`}
         </button>
         <button
-          onClick={() => navigate('/student/dashboard')}
-          className="w-full mt-2 py-2 text-sm text-gray-500 hover:text-gray-700 transition-colors"
+          onClick={leaveExam}
+          className="w-full mt-2 py-2 text-sm text-muted hover:text-ink-light transition-colors"
         >
           Back to dashboard
         </button>
@@ -1123,14 +1402,14 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
       {qData.map((q, i) => (
         <div
           key={i}
-          className="flex justify-between items-center gap-4 py-2 border-b border-gray-100 text-sm"
+          className="flex justify-between items-center gap-4 py-2 border-b border-border/60 text-sm"
         >
-          <span className="text-gray-700 truncate">
+          <span className="text-ink-light truncate">
             Q{i + 1}. {questions[i]?.topic || questions[i]?.text}
           </span>
           <span
             className={`font-bold flex-shrink-0 ${
-              q.attempted ? 'text-green-600' : 'text-gray-400'
+              q.attempted ? 'text-success' : 'text-muted'
             }`}
           >
             {q.attempted ? 'Answered' : 'Skipped'}
@@ -1145,11 +1424,11 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
   if (phase === 'review') {
     return (
       <div className="max-w-2xl mx-auto">
-        <div className="bg-white border border-gray-200 rounded-2xl p-10 text-center">
+        <div className="bg-white border border-border rounded-2xl p-10 text-center">
           <div className="text-4xl mb-2">&#128221;</div>
-          <p className="text-xs font-semibold uppercase tracking-wide text-blue-600 mb-1">{typeLabel}</p>
-          <h1 className="text-2xl font-bold text-gray-900 mb-1">Ready to Submit</h1>
-          <p className="text-gray-500 text-sm mb-5">
+          <p className="text-xs font-semibold uppercase tracking-wide text-gold mb-1">{typeLabel}</p>
+          <h1 className="text-3xl font-heading text-ink mb-1">Ready to Submit</h1>
+          <p className="text-muted text-sm mb-5">
             {attemptedCount} of {N} questions answered &middot; {N - attemptedCount} skipped.
           </p>
           {showDraftScores && (
@@ -1159,7 +1438,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
           )}
           {statusList}
 
-          <div className={`rounded-lg p-3 max-w-lg mx-auto mb-6 text-sm ${isPractice ? 'bg-blue-50 border border-blue-200 text-blue-800' : 'bg-amber-50 border border-amber-200 text-gray-700'}`}>
+          <div className={`rounded-lg p-3 max-w-lg mx-auto mb-6 text-sm ${isPractice ? 'bg-parchment-dark border border-border text-navy' : 'bg-amber-50 border border-amber-200 text-ink-light'}`}>
             {isPractice
               ? 'This is a practice test — ungraded, and you can retake it as many times as you like.'
               : 'Once you submit, your responses cannot be changed.'}
@@ -1169,7 +1448,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
             {!timerExpired && (
               <button
                 onClick={backToExam}
-                className="px-4 py-2 border border-gray-300 rounded-lg text-sm font-medium text-gray-700 hover:bg-gray-50"
+                className="px-4 py-2 border border-border rounded-lg text-sm font-medium text-ink-light hover:bg-parchment/60"
               >
                 <ChevronLeft className="w-4 h-4 inline -mt-0.5 mr-1" />
                 Back to {typeLower}
@@ -1177,7 +1456,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
             )}
             <button
               onClick={confirmSubmit}
-              className="px-5 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700"
+              className="px-5 py-2 bg-navy text-white rounded-lg text-sm font-medium hover:bg-navy-light"
             >
               Submit {typeLabel}
             </button>
@@ -1202,13 +1481,13 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
   if (phase === 'done') {
     return (
       <div className="max-w-2xl mx-auto">
-        <div className="bg-white border border-gray-200 rounded-2xl p-10 text-center">
-          <div className="w-14 h-14 bg-green-100 rounded-full flex items-center justify-center mx-auto mb-4">
-            <CheckCircle className="w-7 h-7 text-green-600" />
+        <div className="bg-white border border-border rounded-2xl p-10 text-center">
+          <div className="w-14 h-14 bg-success-bg rounded-full flex items-center justify-center mx-auto mb-4">
+            <CheckCircle className="w-7 h-7 text-success" />
           </div>
-          <p className="text-xs font-semibold uppercase tracking-wide text-green-600 mb-1">{typeLabel}</p>
-          <h1 className="text-2xl font-bold text-gray-900 mb-1">Submitted</h1>
-          <p className="text-gray-500 text-sm mb-5">
+          <p className="text-xs font-semibold uppercase tracking-wide text-success mb-1">{typeLabel}</p>
+          <h1 className="text-3xl font-heading text-ink mb-1">Submitted</h1>
+          <p className="text-muted text-sm mb-5">
             Your responses have been recorded. {attemptedCount} of {N} questions answered.
           </p>
           {/* Submitted graded work shows no number here either — same rule as Results. */}
@@ -1217,7 +1496,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
               <EDSGauge score={edsScore} />
             </div>
           ) : (
-            <p className="text-sm text-gray-500 mb-6">
+            <p className="text-sm text-muted mb-6">
               Your score appears under Results once your professor releases it.
             </p>
           )}
@@ -1226,41 +1505,49 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
           <div className="flex gap-3 justify-center flex-wrap mb-5">
             <button
               onClick={() => setShowTranscript((s) => !s)}
-              className="px-4 py-2 border border-gray-300 rounded-lg text-sm font-medium text-gray-700 hover:bg-gray-50"
+              className="px-4 py-2 border border-border rounded-lg text-sm font-medium text-ink-light hover:bg-parchment/60"
             >
-              {showTranscript ? 'Hide Transcript' : 'View Transcript'}
+              {showDraftScores
+                ? (showTranscript ? 'Hide Feedback & Transcript' : 'View Feedback & Transcript')
+                : (showTranscript ? 'Hide Transcript' : 'View Transcript')}
             </button>
             <button
               onClick={downloadTranscript}
-              className="px-4 py-2 border border-gray-300 rounded-lg text-sm font-medium text-gray-700 hover:bg-gray-50"
+              className="px-4 py-2 border border-border rounded-lg text-sm font-medium text-ink-light hover:bg-parchment/60"
             >
               Download Transcript
             </button>
           </div>
 
           {showTranscript && (
-            <div className="text-left max-w-xl mx-auto mb-6 max-h-[420px] overflow-y-auto border border-gray-200 rounded-xl p-4 bg-gray-50">
+            <div className="text-left max-w-xl mx-auto mb-6 max-h-[420px] overflow-y-auto border border-border rounded-xl p-4 bg-parchment/60">
               {transcript.map((t) => (
-                <div key={t.n} className="mb-4 pb-4 border-b border-gray-200 last:border-b-0 last:mb-0 last:pb-0">
-                  <div className="text-[10px] font-bold uppercase tracking-wide text-blue-600 mb-1">
+                <div key={t.n} className="mb-4 pb-4 border-b border-border last:border-b-0 last:mb-0 last:pb-0">
+                  <div className="text-[10px] font-bold uppercase tracking-wide text-gold mb-1">
                     Question {t.n} · {t.topic}
                   </div>
-                  <div className="text-sm font-semibold text-gray-900 mb-2 leading-relaxed">
+                  <div className="text-sm font-semibold text-ink mb-2 leading-relaxed">
                     {t.question}
                   </div>
                   {t.exchange.length === 0 ? (
-                    <div className="text-sm text-gray-400 italic">Skipped, no response.</div>
+                    <div className="text-sm text-muted italic">Skipped, no response.</div>
                   ) : (
                     t.exchange.map((e, ei) => (
                       <div key={ei} className="mb-1.5 text-sm leading-relaxed">
-                        <span className={`font-bold ${e.who === 'Student' ? 'text-blue-600' : 'text-gray-700'}`}>
+                        <span className={`font-bold ${e.who === 'Student' ? 'text-gold' : 'text-ink-light'}`}>
                           {e.who}:
                         </span>{' '}
-                        <span className="text-gray-800 whitespace-pre-wrap">{e.text}</span>
+                        <span className="text-ink whitespace-pre-wrap">{e.text}</span>
                       </div>
                     ))
                   )}
-                  <div className="text-xs text-gray-400 mt-2">
+                  {t.feedback && (
+                    <div className="mt-2 rounded-lg bg-amber-50 border border-amber-200 px-3 py-2">
+                      <span className="text-[10px] font-bold uppercase tracking-wide text-amber-700">Feedback</span>
+                      <p className="text-sm text-ink leading-relaxed mt-0.5 whitespace-pre-wrap">{t.feedback}</p>
+                    </div>
+                  )}
+                  <div className="text-xs text-muted mt-2">
                     {t.attempted ? 'Answered' : 'Skipped'}{t.score != null && ` · EDS +${t.score}`}
                   </div>
                 </div>
@@ -1272,13 +1559,13 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
             <div className="flex gap-3 justify-center mt-6">
               <button
                 onClick={async () => { try { await publishAssignment(assignmentId!); props.onExit?.(); } catch (err) { setError(err instanceof Error ? err.message : 'Failed to publish assignment'); } }}
-                className="px-5 py-2.5 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700"
+                className="px-5 py-2.5 bg-navy text-white rounded-lg text-sm font-medium hover:bg-navy-light"
               >
                 Publish to Students
               </button>
               <button
                 onClick={async () => { try { await discardDraft(assignmentId!); } finally { props.onExit?.(); } }}
-                className="px-5 py-2.5 border border-gray-300 text-gray-700 rounded-lg text-sm font-medium hover:bg-gray-50"
+                className="px-5 py-2.5 border border-border text-ink-light rounded-lg text-sm font-medium hover:bg-parchment/60"
               >
                 Discard preview
               </button>
@@ -1288,14 +1575,14 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
               {isPractice && (
                 <button
                   onClick={retake}
-                  className="px-5 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700"
+                  className="px-5 py-2 bg-navy text-white rounded-lg text-sm font-medium hover:bg-navy-light"
                 >
                   Retake practice test
                 </button>
               )}
               <button
-                onClick={() => navigate('/student/dashboard')}
-                className={`px-5 py-2 rounded-lg text-sm font-medium ${isPractice ? 'border border-gray-300 text-gray-700 hover:bg-gray-50' : 'bg-blue-600 text-white hover:bg-blue-700'}`}
+                onClick={leaveExam}
+                className={`px-5 py-2 rounded-lg text-sm font-medium ${isPractice ? 'border border-border text-ink-light hover:bg-parchment/60' : 'bg-navy text-white hover:bg-navy-light'}`}
               >
                 <ChevronLeft className="w-4 h-4 inline -mt-0.5 mr-1" />
                 Back to Dashboard
@@ -1310,7 +1597,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
   // ── Taking phase (core exam interface) ─────────────────────────────────────
 
   return (
-    <div className="max-w-5xl mx-auto flex flex-col min-h-[80vh]">
+    <div className="max-w-7xl mx-auto flex flex-col min-h-[80vh]">
       {preview && (
         <div className="flex items-center gap-2 bg-purple-50 border border-purple-200 text-purple-800 rounded-xl px-4 py-2.5 mb-3 text-sm">
           <span className="font-semibold">Preview</span>
@@ -1318,23 +1605,23 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
         </div>
       )}
       {/* Header bar */}
-      <div className="bg-blue-600 rounded-t-xl px-5 py-3 flex items-center justify-between">
-        <div>
-          <p className="text-blue-200 text-[11px] font-semibold uppercase tracking-wide">
+      <div className="bg-navy rounded-t-xl px-3 sm:px-5 py-3 flex items-center justify-between gap-2">
+        <div className="min-w-0">
+          <p className="text-white/60 text-[11px] font-semibold uppercase tracking-wide">
             {typeLabel}
           </p>
-          <p className="text-white font-semibold text-lg">
+          <p className="text-white font-semibold text-base sm:text-lg truncate">
             {questions[current]?.topic || 'Assessment'}
           </p>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-2 flex-wrap justify-end">
           {caseMaterials.length > 0 && (
             <button
               onClick={() => setCaseViewIdx(0)}
               className="flex items-center gap-1.5 px-3 py-1.5 bg-white/15 text-white rounded-lg text-sm font-medium hover:bg-white/25"
               title="View the case document"
             >
-              <BookOpen className="w-4 h-4" /> View Case
+              <BookOpen className="w-4 h-4" /> <span className="hidden sm:inline">View Case</span>
             </button>
           )}
           {secondsRemaining !== null && (
@@ -1353,16 +1640,16 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
             </div>
           )}
           <button
-            onClick={() => navigate('/student/dashboard')}
+            onClick={leaveExam}
             className="px-3 py-1.5 bg-white/10 text-white rounded-lg text-sm hover:bg-white/20"
           >
-            <ChevronLeft className="w-4 h-4 inline -mt-0.5" /> Back
+            <ChevronLeft className="w-4 h-4 inline -mt-0.5" /> <span className="hidden sm:inline">Back</span>
           </button>
           <button
             onClick={submitExam}
-            className="px-4 py-1.5 bg-white text-blue-700 rounded-lg text-sm font-semibold hover:bg-blue-50"
+            className="px-4 py-1.5 bg-white text-navy rounded-lg text-sm font-semibold hover:bg-parchment-dark whitespace-nowrap"
           >
-            Submit {typeLabel}
+            Submit <span className="hidden sm:inline">{typeLabel}</span>
           </button>
         </div>
       </div>
@@ -1382,16 +1669,25 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
       )}
 
       {/* Question navigation grid */}
-      <div className="bg-white border-x border-gray-200 px-5 py-3">
-        <div className="flex justify-between text-xs text-gray-400 mb-2">
-          <span>Question {current + 1} of {N}</span>
+      <div className="bg-white border-x border-border px-3 sm:px-5 py-3">
+        {/* U4 — two distinct progress counters, kept visually separate so they
+            aren't confused: the assignment-level question position (left) vs. the
+            follow-up turn within THIS question's conversation (middle). */}
+        <div className="flex items-center justify-between gap-2 text-xs text-muted mb-2">
+          <span className="font-medium text-ink-light">Question {current + 1} of {N}</span>
+          <span
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-gold/10 text-gold font-medium"
+            title="Follow-up turns within this question's conversation"
+          >
+            <MessageSquare className="w-3 h-3" /> Turn {Math.min((cur?.attempts || 0) + 1, MAX_TURNS)} of {MAX_TURNS}
+          </span>
           <span>{attemptedCount} answered &middot; {N - attemptedCount} remaining</span>
         </div>
         <div className="flex gap-1.5 flex-wrap">
           {qData.map((q, i) => {
             const isCur = i === current;
-            let bg = 'bg-gray-100 text-gray-600 border-gray-200';
-            if (q.attempted) bg = 'bg-green-500 text-white border-green-500';
+            let bg = 'bg-parchment-dark text-ink-light border-border';
+            if (q.attempted) bg = 'bg-success text-white border-success';
             else if (isCur) bg = 'bg-amber-400 text-white border-amber-400';
 
             return (
@@ -1400,7 +1696,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
                 onClick={() => goTo(i)}
                 title={`Question ${i + 1}${q.attempted ? ' (answered)' : ''}`}
                 className={`w-8 h-8 rounded-lg border text-xs font-bold cursor-pointer transition-colors ${bg} ${
-                  isCur ? 'ring-2 ring-blue-600 ring-offset-1' : ''
+                  isCur ? 'ring-2 ring-gold ring-offset-1' : ''
                 }`}
               >
                 {i + 1}
@@ -1411,13 +1707,13 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
       </div>
 
       {/* Two-column layout */}
-      <div className="flex-1 flex gap-5 bg-white border border-gray-200 border-t-0 rounded-b-xl p-5">
+      <div className="flex-1 flex gap-3 sm:gap-5 bg-white border border-border border-t-0 rounded-b-xl p-3 sm:p-5">
         {/* Left: Chat thread */}
         <div className="flex-1 min-w-0 flex flex-col">
           {/* Scrollable conversation */}
           <div
             ref={scrollRef}
-            className="flex-1 max-h-[400px] overflow-y-auto pr-2 mb-4 space-y-4"
+            className="flex-1 max-h-[50vh] sm:max-h-[400px] overflow-y-auto pr-2 mb-4 space-y-4"
           >
             {cur?.turns.map((t, i) => (
               <div
@@ -1426,7 +1722,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
               >
                 <span
                   className={`text-[10px] font-bold uppercase tracking-wide mb-1 ${
-                    t.role === 'student' ? 'text-blue-500' : 'text-blue-700'
+                    t.role === 'student' ? 'text-gold' : 'text-navy'
                   }`}
                 >
                   {t.role === 'student' ? 'You' : 'Evaluator'}
@@ -1434,8 +1730,8 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
                 <div
                   className={`max-w-[85%] px-4 py-3 text-sm leading-relaxed whitespace-pre-wrap rounded-xl ${
                     t.role === 'student'
-                      ? 'bg-blue-600 text-white rounded-br-sm'
-                      : 'bg-gray-50 border border-gray-200 text-gray-800 rounded-bl-sm'
+                      ? 'bg-navy text-white rounded-br-sm'
+                      : 'bg-parchment/60 border border-border text-ink rounded-bl-sm'
                   }`}
                 >
                   {t.text}
@@ -1448,60 +1744,68 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
                   {[0, 1, 2].map((i) => (
                     <div
                       key={i}
-                      className="w-2 h-2 rounded-full bg-blue-400 animate-bounce"
+                      className="w-2 h-2 rounded-full bg-gold-light animate-bounce"
                       style={{ animationDelay: `${i * 0.15}s` }}
                     />
                   ))}
                 </div>
-                <span className="text-xs text-gray-400">Evaluating...</span>
+                <span className="text-xs text-muted">Evaluating...</span>
               </div>
             )}
           </div>
 
           {/* Input area or done indicator */}
           {cur?.done ? (
-            <div className="bg-green-50 border border-green-200 rounded-xl px-4 py-3 text-sm text-green-700 font-medium mb-3">
+            <div className="bg-success-bg border border-success/30 rounded-xl px-4 py-3 text-sm text-success font-medium mb-3">
               <CheckCircle className="w-4 h-4 inline -mt-0.5 mr-2" />
               Answer recorded. Use the navigation to continue.
             </div>
           ) : (
             <div className="mb-3">
-              <textarea
-                ref={textareaRef}
-                value={draft}
-                onChange={(e) => setDraft(e.target.value)}
-                onKeyDown={handleKeyDown}
-                placeholder="Answer the question above... (Cmd+Enter to submit)"
-                disabled={answerMutation.isPending}
-                rows={3}
-                className="w-full px-4 py-3 border border-gray-300 rounded-xl text-sm leading-relaxed resize-none focus:outline-none focus:ring-2 focus:ring-blue-500 focus:border-transparent disabled:opacity-50 disabled:bg-gray-50"
-              />
+              {/* Demo speaking tests are voice-only — the typed-answer box is
+                  hidden; the mic dictates into the (unseen) draft and submits. */}
+              {!isDemo ? (
+                <textarea
+                  ref={textareaRef}
+                  value={draft}
+                  onChange={(e) => setDraft(e.target.value)}
+                  onKeyDown={handleKeyDown}
+                  placeholder="Answer the question above... (Cmd+Enter to submit)"
+                  disabled={answerMutation.isPending}
+                  rows={3}
+                  className="w-full px-4 py-3 border border-border rounded-xl text-sm leading-relaxed resize-none focus:outline-none focus:ring-2 focus:ring-gold focus:border-transparent disabled:opacity-50 disabled:bg-parchment/60"
+                />
+              ) : (
+                <div className="text-center text-sm text-muted py-2">
+                  {listening ? 'Listening — speak your answer…' : 'Tap the mic and speak your answer.'}
+                </div>
+              )}
               <div className="flex gap-2 mt-2">
                 <button
                   onClick={toggleMic}
                   title={listening ? 'Stop dictation' : 'Answer by voice'}
                   className={`relative flex items-center justify-center px-3 py-2.5 rounded-lg border text-sm font-medium transition-colors ${
                     listening
-                      ? `bg-green-50 border-green-400 text-green-600 ${speaking ? 'ring-2 ring-green-300 animate-pulse' : ''}`
-                      : 'border-gray-300 text-gray-700 hover:bg-gray-50'
+                      ? `bg-success-bg border-success text-success ${speaking ? 'ring-2 ring-success/40 animate-pulse' : ''}`
+                      : 'border-border text-ink-light hover:bg-parchment/60'
                   }`}
                 >
                   <Mic className="w-4 h-4" />
                   {listening && (
-                    <span className={`ml-1.5 inline-block w-2 h-2 rounded-full bg-green-500 ${speaking ? 'animate-ping' : 'opacity-60'}`} />
+                    <span className={`ml-1.5 inline-block w-2 h-2 rounded-full bg-success ${speaking ? 'animate-ping' : 'opacity-60'}`} />
                   )}
                 </button>
                 <button
                   onClick={() => { setTtsOn((v) => !v); if (ttsOn) audioRef.current?.pause(); }}
                   title={ttsOn ? 'Mute question audio' : 'Unmute question audio'}
-                  className="flex items-center justify-center px-3 py-2.5 rounded-lg border border-gray-300 text-gray-700 hover:bg-gray-50 text-sm font-medium transition-colors"
+                  className="flex items-center justify-center px-3 py-2.5 rounded-lg border border-border text-ink-light hover:bg-parchment/60 text-sm font-medium transition-colors"
                 >
                   {ttsOn ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
                 </button>
                 <button
                   onClick={handleAnswer}
                   disabled={!draft.trim() || answerMutation.isPending}
-                  className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                  className="flex-1 flex items-center justify-center gap-2 px-4 py-2.5 bg-navy text-white rounded-lg text-sm font-medium hover:bg-navy-light disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                 >
                   {answerMutation.isPending ? (
                     <>
@@ -1516,6 +1820,23 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
                   )}
                 </button>
               </div>
+              {cur?.offerMoveOn && (
+                <div className="mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-parchment/60 px-3 py-2 text-xs text-ink-light">
+                  <span className="flex-1">No pressure — give it one more try above, or move on.</span>
+                  <button
+                    onClick={moveToNext}
+                    className="inline-flex items-center gap-1 rounded-lg bg-navy px-3 py-1.5 text-xs font-medium text-white hover:bg-navy-light transition-colors"
+                  >
+                    Move to the next question <ChevronRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              )}
+              {listening && (
+                <div className="mt-2 flex items-center gap-2 text-xs text-muted">
+                  <Mic className="w-3.5 h-3.5 flex-shrink-0 text-success" />
+                  Dictation fills the box — check it reads right and edit any mishears before you submit.
+                </div>
+              )}
               {micNotice && (
                 <div className="mt-2 flex items-start gap-2 text-xs text-amber-700 bg-amber-50 border border-amber-200 rounded-lg px-3 py-2">
                   <Mic className="w-3.5 h-3.5 mt-0.5 flex-shrink-0" />
@@ -1524,7 +1845,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
                 </div>
               )}
               {!ttsAvailable && (
-                <div className="mt-2 flex items-center gap-2 text-xs text-gray-500">
+                <div className="mt-2 flex items-center gap-2 text-xs text-muted">
                   <VolumeX className="w-3.5 h-3.5 flex-shrink-0" />
                   Audio narration is unavailable right now — questions are shown on screen.
                 </div>
@@ -1537,7 +1858,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
             <button
               onClick={() => goTo(current - 1)}
               disabled={current === 0}
-              className="flex items-center gap-1 px-3 py-2 border border-gray-300 rounded-lg text-sm font-medium text-gray-700 hover:bg-gray-50 disabled:opacity-40 disabled:cursor-not-allowed"
+              className="flex items-center gap-1 px-3 py-2 border border-border rounded-lg text-sm font-medium text-ink-light hover:bg-parchment/60 disabled:opacity-40 disabled:cursor-not-allowed"
             >
               <ChevronLeft className="w-4 h-4" /> Previous
             </button>
@@ -1545,14 +1866,14 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
             {current < N - 1 ? (
               <button
                 onClick={() => goTo(current + 1)}
-                className="flex items-center gap-1 px-3 py-2 border border-gray-300 rounded-lg text-sm font-medium text-gray-700 hover:bg-gray-50"
+                className="flex items-center gap-1 px-3 py-2 border border-border rounded-lg text-sm font-medium text-ink-light hover:bg-parchment/60"
               >
                 {cur?.attempted ? 'Next' : 'Skip'} <ChevronRight className="w-4 h-4" />
               </button>
             ) : (
               <button
                 onClick={submitExam}
-                className="flex items-center gap-1 px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700"
+                className="flex items-center gap-1 px-4 py-2 bg-navy text-white rounded-lg text-sm font-medium hover:bg-navy-light"
               >
                 Submit {typeLabel} <ChevronRight className="w-4 h-4" />
               </button>
@@ -1561,13 +1882,13 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
         </div>
 
         {/* Right sidebar: progress, plus the live EDS on ungraded work only */}
-        <div className="w-64 flex-shrink-0 hidden lg:block">
-          <div className="border border-gray-200 rounded-xl overflow-hidden">
+        <div className="w-80 flex-shrink-0 hidden lg:block">
+          <div className="border border-border rounded-xl overflow-hidden">
             {/* Score display — hidden on assignments and exams: the mark is the
                 professor's to release, so no draft number appears mid-attempt. */}
             {showDraftScores && (
               <div className="p-5 text-center">
-                <p className="text-[10px] font-bold uppercase tracking-wide text-gray-400 mb-3">
+                <p className="text-[10px] font-bold uppercase tracking-wide text-muted mb-3">
                   Epistemic Depth Score
                 </p>
                 <EDSGauge score={edsScore} />
@@ -1577,49 +1898,63 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
             )}
 
             {/* Progress summary */}
-            <div className={`px-4 py-3 ${showDraftScores ? 'border-t border-gray-100' : ''}`}>
+            <div className={`px-4 py-3 ${showDraftScores ? 'border-t border-border/60' : ''}`}>
               <div className="flex justify-between text-xs mb-1.5">
-                <span className="text-gray-500 font-semibold uppercase tracking-wide">
+                <span className="text-muted font-semibold uppercase tracking-wide">
                   Progress
                 </span>
-                <span className="text-gray-900 font-bold">
+                <span className="text-ink font-bold">
                   {attemptedCount}/{N}
                 </span>
               </div>
-              <div className="w-full bg-gray-100 rounded-full h-2 overflow-hidden">
+              <div className="w-full bg-parchment-dark rounded-full h-2 overflow-hidden">
                 <div
-                  className="h-full bg-gradient-to-r from-blue-500 to-blue-600 rounded-full transition-all duration-500"
+                  className="h-full bg-gradient-to-r from-gold to-gold-light rounded-full transition-all duration-500"
                   style={{ width: `${(attemptedCount / Math.max(N, 1)) * 100}%` }}
                 />
               </div>
             </div>
 
             {/* Current question info */}
-            <div className="border-t border-gray-100 px-4 py-3">
-              <p className="text-[10px] font-bold uppercase tracking-wide text-gray-400 mb-1">
+            <div className="border-t border-border/60 px-4 py-3">
+              <p className="text-[10px] font-bold uppercase tracking-wide text-muted mb-1">
                 Current Question
               </p>
-              <p className="text-sm text-gray-700 font-medium">
+              <p className="text-sm text-ink-light font-medium">
                 {questions[current]?.topic || `Question ${current + 1}`}
               </p>
-              <p className="text-xs text-gray-400 mt-1">
-                {cur?.attempts || 0} / {MAX_TURNS} turns used
+              <p className="text-xs text-muted mt-1">
+                Turn {Math.min((cur?.attempts || 0) + 1, MAX_TURNS)} of {MAX_TURNS} in this conversation
               </p>
             </div>
           </div>
 
           {/* Concept Map — practice only; hidden during graded assignments/exams
-              so it can't be used as a scaffold on the real assessment. */}
-          {isPractice && (
-            <div className="border border-gray-200 rounded-xl mt-3 p-3">
-              <p className="text-[10px] font-bold uppercase tracking-wide text-gray-400 mb-2 text-center">
-                Concept Map
+              so it can't be used as a scaffold on the real assessment. Once the
+              answer flow is feeding the live graph (demo), show the "watch it think"
+              panel: concepts ignite and causal links draw as they're demonstrated.
+              Otherwise fall back to the static topic-coverage map.
+              Hidden entirely on demo speaking tests (voice-only, no scaffold). */}
+          {isPractice && !isDemo && (
+            <div className="border border-border rounded-xl mt-3 p-3">
+              <p className="text-[10px] font-bold uppercase tracking-wide text-muted mb-2 text-center">
+                {graphNodes.length > 0 ? 'Your understanding, live' : 'Concept Map'}
               </p>
-              <ConceptGraphSVG
-                questions={questions}
-                qData={qData}
-                currentIndex={current}
-              />
+              {graphNodes.length > 0 ? (
+                <LiveKnowledgeGraph
+                  nodes={graphNodes}
+                  edges={graphEdges}
+                  litNodes={litNodes}
+                  litEdges={litEdges}
+                  currentTopic={questions[current]?.topic || null}
+                />
+              ) : (
+                <ConceptGraphSVG
+                  questions={questions}
+                  qData={qData}
+                  currentIndex={current}
+                />
+              )}
             </div>
           )}
         </div>
