@@ -1,5 +1,5 @@
 """Unit tests for the anonymized practice-performance aggregation."""
-from backend.app.performance import aggregate_performance
+from backend.app.performance import aggregate_performance, per_student_view, drill_subtopics
 
 
 def _aspect(out, key):
@@ -97,3 +97,113 @@ def test_topic_band_and_evidence_flag():
     # with min_evidence=1, not low
     out2 = aggregate_performance(ROWS, LABELS, bar=0.5, min_evidence=1)
     assert _topic(out2, "Little's Law")["low_evidence"] is False
+
+
+# ── Gap ranking, class-even guard, participation (P-P-1.1 / 1.2 / 5.2) ──────
+_HIGH = {"node_score": 1.0, "edge_score": 1.0}   # eds = 1.0, mastered
+_LOW = {"node_score": 0.1, "edge_score": 0.0}    # eds = 0.04, not mastered
+
+
+def _mk(topic_mastery):
+    """Build rows from {topic_label: [per-student mastered bool]} over a shared pool."""
+    rows = []
+    for topic, flags in topic_mastery.items():
+        for i, mastered in enumerate(flags):
+            rows.append((f"s{i}", [topic], dict(_HIGH if mastered else _LOW)))
+    return rows
+
+
+def test_gaps_capped_at_three_weakest_first():  # P-P-1.1
+    rows = _mk({
+        "T_strong": [True, True, True, True],    # 1.0
+        "T_c":      [True, True, False, False],  # 0.5
+        "T_a":      [True, False, False, False], # 0.25
+        "T_b":      [True, False, False, False], # 0.25
+        "T_weak":   [False, False, False, False],# 0.0 (seeded weakness)
+    })
+    out = aggregate_performance(rows, {}, bar=0.5, min_evidence=1, min_participants=2)
+    gaps = out["gaps"]
+    assert len(gaps) == 3                         # capped at the top three
+    assert gaps[0]["label"] == "T_weak"           # weakest first; seeded weakness surfaces
+    labels = [g["label"] for g in gaps]
+    assert "T_weak" in labels and "T_c" not in labels  # the 0.5 topic is edged out
+    assert out["class_even"] is False
+
+
+def test_even_class_suppresses_gap_ranking():  # P-P-1.2
+    rows = _mk({
+        "T1": [True, True, False, False],   # all three topics at 0.5 → uniform
+        "T2": [True, True, False, False],
+        "T3": [True, True, False, False],
+    })
+    out = aggregate_performance(rows, {}, bar=0.5, min_evidence=1, min_participants=2)
+    assert out["class_even"] is True
+    assert out["gaps"] == []
+    assert out["spread"] == 0.0
+
+
+def test_participation_representativeness_flag():  # P-P-5.2
+    rows = _mk({"T1": [True, True, False, False]})   # 4 distinct students
+    low = aggregate_performance(rows, {}, bar=0.5, min_evidence=1)   # default floor 25
+    assert low["representative"] is False
+    assert low["min_participants"] == 25
+    ok = aggregate_performance(rows, {}, bar=0.5, min_evidence=1, min_participants=2)
+    assert ok["representative"] is True
+
+
+# ── Per-student view: lowest-first + concept-graph summary (P-P-3.1) ─────────
+def test_per_student_view_orders_lowest_first():
+    rows = [
+        ("high", ["t1"], {"node_score": 1.0, "edge_score": 1.0}),   # mastery 1.0
+        ("low", ["t1"], {"node_score": 0.1, "edge_score": 0.0}),    # mastery 0.04
+        ("mid", ["t1"], {"node_score": 0.6, "edge_score": 0.5}),    # mastery 0.54
+    ]
+    view = per_student_view(rows, {"t1": "Topic 1"})
+    assert [s["student_id"] for s in view] == ["low", "mid", "high"]  # lowest first
+    assert view[0]["band"] == "needs_revision"
+    assert view[2]["band"] == "well_understood"
+
+
+def test_per_student_view_summary_names_strong_and_weak_concepts():
+    rows = [
+        ("s1", ["strong-topic"], {"node_score": 1.0, "edge_score": 1.0}),  # eds 1.0 strong
+        ("s1", ["weak-topic"], {"node_score": 0.1, "edge_score": 0.0}),    # eds 0.04 weak
+    ]
+    view = per_student_view(rows, {"strong-topic": "Valuation", "weak-topic": "CAPM"})
+    assert len(view) == 1
+    s = view[0]
+    assert "Valuation" in s["strong"] and "CAPM" in s["weak"]
+    assert s["summary"] == "Strong on Valuation; needs work on CAPM."
+
+
+def test_per_student_view_handles_no_evidence():
+    assert per_student_view([], {}) == []
+    only_bad = per_student_view([("s1", ["t"], None)], {})
+    assert only_bad == []
+
+
+# ── Sub-topic drill tracked across modules (P-P-1.4) ─────────────────────────
+def test_drill_subtopics_tracks_mastery_across_modules():
+    rows = [
+        # sub-topic "npv": weak overall, but shows an upward trend across modules
+        ("s1", ["npv"], {"node_score": 0.1, "edge_score": 0.0}, "M1"),   # M1: 0/2 mastered
+        ("s2", ["npv"], {"node_score": 0.1, "edge_score": 0.0}, "M1"),
+        ("s1", ["npv"], {"node_score": 1.0, "edge_score": 1.0}, "M2"),   # M2: 1/2 mastered
+        ("s2", ["npv"], {"node_score": 0.1, "edge_score": 0.0}, "M2"),
+        # sub-topic "irr": strong throughout
+        ("s1", ["irr"], {"node_score": 1.0, "edge_score": 1.0}, "M1"),
+        ("s2", ["irr"], {"node_score": 1.0, "edge_score": 1.0}, "M1"),
+    ]
+    out = drill_subtopics(rows, {"npv": "NPV", "irr": "IRR"}, bar=0.5, min_evidence=1)
+    assert [t["label"] for t in out] == ["NPV", "IRR"]  # weakest overall first
+    npv = out[0]
+    series = {m["module"]: m["pct_mastered"] for m in npv["by_module"]}
+    assert series == {"M1": 0.0, "M2": 0.5}             # tracked across modules (upward)
+    assert [m["module"] for m in npv["by_module"]] == ["M1", "M2"]  # module order
+
+
+def test_drill_subtopics_marks_low_evidence():
+    rows = [("s1", ["x"], {"node_score": 0.9, "edge_score": 0.9}, "M1")]
+    out = drill_subtopics(rows, {"x": "X"}, bar=0.5, min_evidence=3)
+    assert out[0]["low_evidence"] is True
+    assert out[0]["by_module"][0]["low_evidence"] is True
