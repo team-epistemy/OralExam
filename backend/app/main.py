@@ -208,6 +208,18 @@ def migrate() -> None:
             print(f"applying {migration_029.name} ...")
             cur.execute(migration_029.read_text())
 
+        # Always apply migration_030 (topic_flag table, P-P-4.1; idempotent)
+        migration_030 = db_dir / "migration_030_topic_flag.sql"
+        if migration_030.exists():
+            print(f"applying {migration_030.name} ...")
+            cur.execute(migration_030.read_text())
+
+        # Always apply migration_031 (assignment deadline digest cols, P-P-4.2; idempotent)
+        migration_031 = db_dir / "migration_031_deadline_digest.sql"
+        if migration_031.exists():
+            print(f"applying {migration_031.name} ...")
+            cur.execute(migration_031.read_text())
+
     conn.commit()
     print("all schemas applied")
 
