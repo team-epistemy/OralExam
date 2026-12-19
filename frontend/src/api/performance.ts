@@ -9,6 +9,7 @@ export interface AspectStat {
 }
 
 export interface TopicStat {
+  concept_id?: string;  // raw id — used for flagging / drill (P-P-4.1)
   label: string;
   pct_students: number; // back-compat alias for pct_named
   avg_score: number;    // back-compat alias for avg_named

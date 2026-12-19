@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import { useParams, Link, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { FileText, Network, ClipboardList, Upload, Trash2, AlertTriangle, Eye, Loader2, Users, Copy, Check, Save, KeyRound, ChevronDown, ChevronRight, BarChart3, BookOpen, Pencil, XCircle } from 'lucide-react';
+import { FileText, Network, ClipboardList, Upload, Trash2, AlertTriangle, Eye, Loader2, Users, Copy, Check, Save, KeyRound, ChevronDown, ChevronRight, BarChart3, BookOpen, Pencil, XCircle, Flag } from 'lucide-react';
 import { get, post, put, del } from '../../api/client';
 import { Breadcrumbs } from '../../components/Breadcrumbs';
 import { OverflowMenu } from '../../components/OverflowMenu';
@@ -12,6 +12,7 @@ import { createStudentsBatch, dropCourseStudent, resetStudentPassword } from '..
 import { listStudents, deleteCourse, getSyllabus, type Syllabus } from '../../api/courses';
 import { DEFAULT_ORG, appPath } from '../../config';
 import { getCoursePerformance, getCourseDrill, summarizeClassView, orderDrillSeries, type TopicStat } from '../../api/performance';
+import { listFlags, createFlag } from '../../api/flags';
 import DocumentViewerModal from '../../components/DocumentViewerModal';
 import DocumentGraphModal from '../../components/DocumentGraphModal';
 
@@ -1078,6 +1079,26 @@ function PerformanceTab({ courseId }: { courseId: string }) {
     enabled: !!courseId && drillTopic !== null,
   });
 
+  // Topics flagged to revisit (P-P-4.1).
+  const queryClient = useQueryClient();
+  const toast = useToast();
+  const { data: flagData } = useQuery({
+    queryKey: ['course-flags', courseId],
+    queryFn: () => listFlags(courseId),
+    enabled: !!courseId,
+  });
+  const flags = flagData?.flags ?? [];
+  const flaggedIds = new Set(flags.map((f) => f.concept_id));
+  const flagMutation = useMutation({
+    mutationFn: (t: TopicStat) =>
+      createFlag(courseId, { concept_id: t.concept_id ?? t.label, label: t.label }),
+    onSuccess: (_res, t) => {
+      queryClient.invalidateQueries({ queryKey: ['course-flags', courseId] });
+      toast.success(`Flagged "${t.label}" to revisit`);
+    },
+    onError: () => toast.error('Could not flag this topic'),
+  });
+
   if (isLoading) {
     return <div className="bg-white rounded-xl border border-gray-200 p-8 text-center text-sm text-gray-500">Loading performance…</div>;
   }
@@ -1133,6 +1154,25 @@ function PerformanceTab({ courseId }: { courseId: string }) {
           </>
         );
       })()}
+
+      {/* Flagged to revisit (P-P-4.1) */}
+      {flags.length > 0 && (
+        <div className="bg-white rounded-xl border border-amber-200 p-5">
+          <h4 className="text-xs font-bold uppercase tracking-wide text-amber-600 mb-2 flex items-center gap-1.5">
+            <Flag className="w-3.5 h-3.5" fill="currentColor" /> Flagged to revisit
+          </h4>
+          <ul className="flex flex-wrap gap-2">
+            {flags.map((f) => (
+              <li key={f.flag_id} className="inline-flex items-center gap-1.5 rounded-full bg-amber-50 border border-amber-200 px-3 py-1 text-xs text-amber-800">
+                {f.label ?? f.concept_id}
+              </li>
+            ))}
+          </ul>
+          <p className="text-[11px] text-gray-400 mt-2">
+            These carry over to the GSI section view once that role ships.
+          </p>
+        </div>
+      )}
 
       {/* Cognitive aspects */}
       <div className="bg-white rounded-xl border border-gray-200 p-5">
@@ -1196,13 +1236,15 @@ function PerformanceTab({ courseId }: { courseId: string }) {
                   const b = bandOf(t);
                   const open = drillTopic === t.label;
                   const sub = drill?.subtopics.find((s) => s.label === t.label);
+                  const flagged = flaggedIds.has(t.concept_id ?? t.label);
                   return (
                     <div key={t.label}>
+                     <div className="flex items-center gap-1">
                       <button
                         type="button"
                         onClick={() => setDrillTopic(open ? null : t.label)}
                         title="Show mastery across modules"
-                        className="w-full flex items-center gap-3 text-left rounded px-1 py-0.5 hover:bg-gray-50"
+                        className="flex-1 min-w-0 flex items-center gap-3 text-left rounded px-1 py-0.5 hover:bg-gray-50"
                       >
                         <span className="text-sm text-gray-700 w-44 flex-shrink-0 truncate flex items-center gap-1">
                           {open ? <ChevronDown className="w-3 h-3 text-gray-400" /> : <ChevronRight className="w-3 h-3 text-gray-300" />}
@@ -1221,6 +1263,17 @@ function PerformanceTab({ courseId }: { courseId: string }) {
                           </span>
                         )}
                       </button>
+                      <button
+                        type="button"
+                        disabled={flagged || flagMutation.isPending}
+                        onClick={() => flagMutation.mutate(t)}
+                        title={flagged ? 'Already flagged to revisit' : 'Flag this topic to revisit'}
+                        aria-label={flagged ? `${t.label} flagged to revisit` : `Flag ${t.label} to revisit`}
+                        className={`flex-shrink-0 p-1 rounded hover:bg-gray-100 ${flagged ? 'text-amber-500 cursor-default' : 'text-gray-300 hover:text-amber-500'}`}
+                      >
+                        <Flag className="w-3.5 h-3.5" fill={flagged ? 'currentColor' : 'none'} />
+                      </button>
+                     </div>
                       {open && (
                         <div className="mt-1 ml-5 pl-3 border-l-2 border-gray-100">
                           {!drill ? (

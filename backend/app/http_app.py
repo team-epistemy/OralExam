@@ -1686,6 +1686,14 @@ class EnrollRequest(BaseModel):
     emails: List[str] = Field(default_factory=list)
 
 
+class FlagCreateRequest(BaseModel):
+    """POST body to flag a topic to revisit (P-P-4.1)."""
+    concept_id: str
+    label: Optional[str] = None
+    note: Optional[str] = None
+    assignment_id: Optional[str] = None
+
+
 class SessionRequest(BaseModel):
     """Body to create or update a class session; all fields optional."""
     session_date: Optional[date] = None
@@ -1944,6 +1952,62 @@ def _register_course_ops(app: FastAPI, deps) -> None:
             try:
                 caller = _pro(x_user_id, x_role, x_org_name, repo, d)
                 return _query_course_drill(repo, caller.org_id, course_id)
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
+    @app.post(R.COURSE_FLAGS)
+    def create_flag(course_id: str, req: FlagCreateRequest, x_org_name: str = Header(...),
+                    x_user_id: str = Header("operator"), x_role: str = Header("professor")):
+        """Flag a topic to revisit (P-P-4.1). Surfaced on the instructor view; the GSI
+        section view will pick it up once that role exists."""
+        def _do():
+            d = deps(); repo = _request_repo(d)
+            try:
+                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                with repo.conn.cursor() as cur:
+                    cur.execute("SELECT to_regclass('public.topic_flag')")
+                    if cur.fetchone()[0] is None:
+                        return {"status": "error", "message": "topic_flag table not present — run migration_030."}
+                    flag_id = str(_uuid.uuid4())
+                    cur.execute(
+                        """INSERT INTO topic_flag
+                           (flag_id, org_id, course_id, assignment_id, concept_id, label, note, flagged_by)
+                           VALUES (%s::uuid, %s::uuid, %s::uuid, %s, %s, %s, %s, %s)""",
+                        (flag_id, caller.org_id, course_id, req.assignment_id,
+                         req.concept_id, req.label, req.note, caller.user_id),
+                    )
+                repo.conn.commit()
+                return {"status": "ok", "flag_id": flag_id, "concept_id": req.concept_id,
+                        "label": req.label}
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
+    @app.get(R.COURSE_FLAGS)
+    def list_flags(course_id: str, x_org_name: str = Header(...),
+                   x_user_id: str = Header("operator"), x_role: str = Header("professor")):
+        """List open topic flags for a course (P-P-4.1)."""
+        def _do():
+            d = deps(); repo = _request_repo(d)
+            try:
+                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                with repo.conn.cursor() as cur:
+                    cur.execute("SELECT to_regclass('public.topic_flag')")
+                    if cur.fetchone()[0] is None:
+                        return {"flags": []}
+                    cur.execute(
+                        """SELECT flag_id, concept_id, label, note, flagged_by, created_at
+                           FROM topic_flag
+                           WHERE course_id = %s::uuid AND org_id = %s::uuid AND resolved_at IS NULL
+                           ORDER BY created_at DESC""",
+                        (course_id, caller.org_id),
+                    )
+                    flags = [{"flag_id": str(r[0]), "concept_id": r[1], "label": r[2],
+                              "note": r[3], "flagged_by": r[4],
+                              "created_at": r[5].isoformat() if r[5] else None}
+                             for r in cur.fetchall()]
+                return {"flags": flags}
             finally:
                 _release_repo(d, repo)
         return _guard(deps, _do)

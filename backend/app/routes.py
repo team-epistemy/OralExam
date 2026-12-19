@@ -25,6 +25,7 @@ COURSE_CREATE = "/api/professor/courses"          # POST creates a course
 COURSE_STUDENTS = "/api/courses/{course_id}/students"   # GET roster, POST enroll
 COURSE_PERFORMANCE = "/api/courses/{course_id}/performance"  # GET anonymized practice analytics
 COURSE_PERFORMANCE_DRILL = "/api/courses/{course_id}/performance/drill"  # GET sub-topic mastery across modules (P-P-1.4)
+COURSE_FLAGS = "/api/courses/{course_id}/flags"  # POST flag a topic to revisit, GET list (P-P-4.1)
 COURSE_SESSIONS = "/api/courses/{course_id}/sessions"                 # GET list, POST create
 COURSE_SESSION = "/api/courses/{course_id}/sessions/{session_id}"     # PUT update, DELETE, DELETE unenroll
 COURSE_SYLLABUS = "/api/courses/{course_id}/syllabus"   # GET syllabus, POST mark a material as syllabus

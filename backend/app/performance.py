@@ -237,6 +237,7 @@ def aggregate_performance(rows, label_of=None, bar: float = 0.5, min_evidence: i
                 if m >= bar:
                     mastered_demoed += 1
         topics.append({
+            "concept_id": t,                 # raw id, for flagging / drill (P-P-4.1)
             "label": label_of.get(t, t),
             # back-compat: pct_students / avg_score == NAMED (concept recall)
             "pct_students": round((named_demoed / n), 3) if n else 0.0,
