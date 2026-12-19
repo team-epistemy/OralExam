@@ -38,6 +38,7 @@ from backend.graph.layout import neighbors as graph_neighbors
 from backend.questions.exam_builder import build_variants, assemble_questions
 from backend.app import factory, routes as R
 from backend.app.emails import parse_emails as _parse_emails
+from backend.app.emails import build_deadline_digest as _build_deadline_digest
 from backend.app.syllabus_parser import parse_syllabus as _parse_syllabus, normalize_date as _normalize_date
 from backend.app.syllabus_mapper import map_pdf_bytes_to_sessions as _map_pdf_to_sessions
 from backend.app.exam_questions import (
@@ -2012,6 +2013,21 @@ def _register_course_ops(app: FastAPI, deps) -> None:
                 _release_repo(d, repo)
         return _guard(deps, _do)
 
+    @app.get(R.ASSIGNMENT_DEADLINE_DIGEST)
+    def assignment_deadline_digest(course_id: str, assignment_id: str, x_org_name: str = Header(...),
+                                   x_user_id: str = Header("operator"), x_role: str = Header("professor")):
+        """Preview the deadline digest for an assignment (P-P-4.2). The send path and
+        scheduler are infra wired in a deploy PR; this lets instructors see the exact
+        completion / average / weakest-topic summary now."""
+        def _do():
+            d = deps(); repo = _request_repo(d)
+            try:
+                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                return _query_assignment_digest(repo, caller.org_id, course_id, assignment_id)
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
     # ── Class sessions (a course maps to N sessions) ──────────────────────────
     @app.get(R.COURSE_SESSIONS)
     def list_sessions(course_id: str, x_org_name: str = Header(...),
@@ -3115,6 +3131,67 @@ def _query_course_drill(repo, org_id: str, course_id: str) -> dict:
             first_seen[title] = created
     modules = [t for t, _ in sorted(first_seen.items(), key=lambda kv: (kv[1] is None, kv[1]))]
     return {"subtopics": drill_subtopics(rows, label_of, bar=0.5), "modules": modules}
+
+
+def _query_assignment_digest(repo, org_id: str, course_id: str, assignment_id: str) -> dict:
+    """Build the deadline digest for one assignment from live data (P-P-4.2).
+
+    Completion = distinct students with a completed (non-preview) session for this
+    assignment, over the course's enrolled roster; figures from aggregate_performance
+    scoped to this assignment. Returns the pure digest dict plus the raw counts so the
+    preview UI can show them. The actual send (SES) + scheduler land in a deploy PR.
+    """
+    graph = _query_graph_version(repo, org_id, course_id)
+    label_of: dict = {}
+    for c in (graph.get("concepts") or []):
+        lbl = c.get("label")
+        if lbl:
+            if c.get("id"):
+                label_of[str(c["id"])] = lbl
+            label_of[str(lbl)] = lbl
+
+    with repo.conn.cursor() as cur:
+        cur.execute(
+            "SELECT title FROM assignment WHERE assignment_id = %s::uuid AND course_id = %s::uuid",
+            (assignment_id, course_id),
+        )
+        trow = cur.fetchone()
+        if not trow:
+            raise AuthorizationError("assignment not found")
+        title = trow[0]
+
+        cur.execute(
+            """SELECT es.student_id, q.concept_ids, e.eds_components
+               FROM exam_session es
+               JOIN session_turn st ON st.session_id = es.session_id
+               JOIN evaluation e ON e.turn_id = st.turn_id
+               JOIN question q ON q.question_id = st.question_id
+               WHERE es.assignment_id = %s::uuid AND es.status = 'completed'
+                 AND NOT es.is_preview""",
+            (assignment_id,),
+        )
+        rows = cur.fetchall()
+
+        cur.execute(
+            """SELECT COUNT(DISTINCT es.student_id) FROM exam_session es
+               WHERE es.assignment_id = %s::uuid AND es.status = 'completed' AND NOT es.is_preview""",
+            (assignment_id,),
+        )
+        completed = cur.fetchone()[0] or 0
+
+        enrolled = 0
+        cur.execute("SELECT to_regclass('public.enrollment')")
+        if cur.fetchone()[0] is not None:
+            cur.execute(
+                "SELECT COUNT(*) FROM enrollment WHERE course_id = %s::uuid AND org_id = %s::uuid",
+                (course_id, org_id),
+            )
+            enrolled = cur.fetchone()[0] or 0
+
+    agg = aggregate_performance(rows, label_of, bar=0.5)
+    digest = _build_deadline_digest(title, completed=completed, enrolled=enrolled, agg=agg)
+    return {**digest, "assignment_id": assignment_id, "title": title,
+            "completed": completed, "enrolled": enrolled}
 
 
 def _withhold_unreleased(results: dict) -> dict:

@@ -1,8 +1,9 @@
 import { useState, useEffect } from 'react';
 import { useParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Users, BarChart3, CheckCircle2, ChevronDown, ChevronUp, X, Save, Loader2, AlertTriangle } from 'lucide-react';
+import { Users, BarChart3, CheckCircle2, ChevronDown, ChevronUp, X, Save, Loader2, AlertTriangle, Mail } from 'lucide-react';
 import { get, post } from '../../api/client';
+import { getDeadlineDigest } from '../../api/deadlineDigest';
 import { getTurnAudio } from '../../api/exam';
 import { orderSessionsLowestFirst } from '../../lib/roster';
 import { Breadcrumbs } from '../../components/Breadcrumbs';
@@ -180,6 +181,7 @@ export default function GradeView() {
   const toast = useToast();
   const [expandedSession, setExpandedSession] = useState<string | null>(null);
   const [showReleasePreview, setShowReleasePreview] = useState(false);
+  const [showDigest, setShowDigest] = useState(false);
 
   const { data: assignment, isLoading: loadingAssignment } = useQuery({
     queryKey: ['assignment', assignmentId],
@@ -198,6 +200,13 @@ export default function GradeView() {
     queryKey: ['assignment-sessions', assignmentId],
     queryFn: () => get<SessionSummary[]>(`/api/assignments/${assignmentId}/sessions`),
     enabled: !!assignmentId,
+  });
+
+  // Deadline-digest preview (P-P-4.2) — fetched lazily when the professor opens it.
+  const { data: digest, isLoading: loadingDigest } = useQuery({
+    queryKey: ['deadline-digest', assignment?.course_id, assignmentId],
+    queryFn: () => getDeadlineDigest(assignment!.course_id, assignmentId!),
+    enabled: showDigest && !!assignment?.course_id && !!assignmentId,
   });
 
   const releaseMutation = useMutation({
@@ -244,14 +253,24 @@ export default function GradeView() {
           <h1 className="text-xl font-bold text-gray-900">{assignment?.title || 'Assignment Grades'}</h1>
           <p className="text-sm text-gray-500 mt-1">Review responses, adjust grades &amp; comments, then release.</p>
         </div>
-        <button
-          onClick={() => setShowReleasePreview(true)}
-          disabled={completedSessions.length === 0}
-          className="inline-flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-        >
-          <CheckCircle2 className="w-4 h-4" />
-          Release Grades
-        </button>
+        <div className="flex items-center gap-2">
+          <button
+            onClick={() => setShowDigest(true)}
+            className="inline-flex items-center gap-2 px-4 py-2 border border-gray-300 text-gray-700 rounded-lg text-sm font-medium hover:bg-gray-50 transition-colors"
+            title="Preview the deadline summary emailed to instructors"
+          >
+            <Mail className="w-4 h-4" />
+            Preview deadline email
+          </button>
+          <button
+            onClick={() => setShowReleasePreview(true)}
+            disabled={completedSessions.length === 0}
+            className="inline-flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            <CheckCircle2 className="w-4 h-4" />
+            Release Grades
+          </button>
+        </div>
       </div>
 
       {releaseMutation.isSuccess && (
@@ -325,6 +344,36 @@ export default function GradeView() {
           onConfirm={() => releaseMutation.mutate()}
           releasing={releaseMutation.isPending}
         />
+      )}
+
+      {showDigest && (
+        <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4" onClick={() => setShowDigest(false)}>
+          <div className="bg-white rounded-xl shadow-xl max-w-lg w-full" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between px-5 py-4 border-b border-gray-100">
+              <h3 className="text-sm font-semibold text-gray-900 flex items-center gap-2">
+                <Mail className="w-4 h-4 text-gray-500" /> Deadline email preview
+              </h3>
+              <button onClick={() => setShowDigest(false)} className="text-gray-400 hover:text-gray-600"><X className="w-4 h-4" /></button>
+            </div>
+            <div className="p-5">
+              {loadingDigest || !digest ? (
+                <div className="flex items-center gap-2 text-sm text-gray-500 py-6 justify-center">
+                  <Loader2 className="w-4 h-4 animate-spin" /> Building preview…
+                </div>
+              ) : (
+                <>
+                  <p className="text-xs text-gray-400 mb-1">Subject</p>
+                  <p className="text-sm font-medium text-gray-900 mb-4">{digest.subject}</p>
+                  <p className="text-xs text-gray-400 mb-1">Body</p>
+                  <pre className="text-sm text-gray-700 whitespace-pre-wrap font-sans bg-gray-50 rounded-lg p-3 border border-gray-100">{digest.body}</pre>
+                  <p className="text-[11px] text-gray-400 mt-3">
+                    This is what instructors receive within an hour of the deadline. Scheduled sending ships with the email infra.
+                  </p>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
