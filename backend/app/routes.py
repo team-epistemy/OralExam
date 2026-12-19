@@ -27,6 +27,7 @@ COURSE_PERFORMANCE = "/api/courses/{course_id}/performance"  # GET anonymized pr
 COURSE_PERFORMANCE_DRILL = "/api/courses/{course_id}/performance/drill"  # GET sub-topic mastery across modules (P-P-1.4)
 COURSE_FLAGS = "/api/courses/{course_id}/flags"  # POST flag a topic to revisit, GET list (P-P-4.1)
 ASSIGNMENT_DEADLINE_DIGEST = "/api/courses/{course_id}/assignments/{assignment_id}/deadline-digest"  # GET preview the deadline digest (P-P-4.2)
+TOPIC_GAP_NOTE = "/api/courses/{course_id}/topics/{concept_id}/gap-note"  # GET cause+evidence gap note for a weak sub-topic (P-P-2.1)
 COURSE_SESSIONS = "/api/courses/{course_id}/sessions"                 # GET list, POST create
 COURSE_SESSION = "/api/courses/{course_id}/sessions/{session_id}"     # PUT update, DELETE, DELETE unenroll
 COURSE_SYLLABUS = "/api/courses/{course_id}/syllabus"   # GET syllabus, POST mark a material as syllabus

@@ -31,6 +31,17 @@ tested backend logic in `backend/app/performance.py` (`tests/test_performance.py
 - **Leverage:** this subsystem also unblocks reminders (S-C-3.3) and the flag notifications — build once.
 - **Cannot reach "green" in-session:** needs SES setup + a deploy; land the pure digest builder + schema first, wire infra in a deploy PR.
 
+> **Status update (shipped):**
+> - **P-P-4.1** — flag CRUD + instructor surfacing shipped (`migration_030`, `topic_flag`,
+>   `POST/GET …/flags`, Flag control + list in PerformanceTab). GSI-view surfacing still rides the GSI epic.
+> - **P-P-4.2** — pure `build_deadline_digest` + `should_send_deadline_digest` + `migration_031`
+>   (`deadline_at`/`deadline_notified_at`) + live **preview** endpoint & GradeView modal shipped.
+>   Remaining for green: SES send path + deadline scheduler (deploy PR).
+> - **P-P-2.1** — deterministic core shipped: `prereq_trace` + `cluster_errors` + `compose_gap_note`
+>   (`gap_notes.py`, 10 tests), `GET …/topics/{concept_id}/gap-note` with a guarded LLM categorizer
+>   (degrades to the prereq trace), and the GapNotePanel in PerformanceTab. Remaining: an **eval set**
+>   for the LLM error-categorization quality (not a unit assertion).
+
 ## Item 8 — P-P-2.1 · Gap notes with cause + evidence  (cost: L, highest; analysis feature)
 **Requirement:** for a sub-topic below the 60% target, a gap note names the likely cause, traced through prerequisites and repeated reasoning errors, with counts and transcript excerpts.
 - **Backend:** new analysis over the cohort's transcripts for a weak sub-topic:

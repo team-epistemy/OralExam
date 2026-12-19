@@ -53,6 +53,7 @@ from backend.app.concept_graph import (
 )
 from backend.app.graph_curation import apply_curation
 from backend.app.performance import aggregate_performance, session_summary, drill_subtopics
+from backend.app.gap_notes import prereq_trace as _prereq_trace, cluster_errors as _cluster_errors, compose_gap_note as _compose_gap_note, GAP_TARGET as _GAP_TARGET
 from backend.db.postgres import PostgresRepository
 
 logger = logging.getLogger(__name__)
@@ -2028,6 +2029,20 @@ def _register_course_ops(app: FastAPI, deps) -> None:
                 _release_repo(d, repo)
         return _guard(deps, _do)
 
+    @app.get(R.TOPIC_GAP_NOTE)
+    def topic_gap_note(course_id: str, concept_id: str, x_org_name: str = Header(...),
+                       x_user_id: str = Header("operator"), x_role: str = Header("professor")):
+        """Gap note for a weak sub-topic (P-P-2.1): likely cause traced through weak
+        prerequisites + recurring reasoning errors, with counts and transcript evidence."""
+        def _do():
+            d = deps(); repo = _request_repo(d)
+            try:
+                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                return _query_topic_gap_note(repo, d["settings"], caller.org_id, course_id, concept_id)
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
     # ── Class sessions (a course maps to N sessions) ──────────────────────────
     @app.get(R.COURSE_SESSIONS)
     def list_sessions(course_id: str, x_org_name: str = Header(...),
@@ -3192,6 +3207,129 @@ def _query_assignment_digest(repo, org_id: str, course_id: str, assignment_id: s
     digest = _build_deadline_digest(title, completed=completed, enrolled=enrolled, agg=agg)
     return {**digest, "assignment_id": assignment_id, "title": title,
             "completed": completed, "enrolled": enrolled}
+
+
+# How many weak-answer excerpts to feed the categorizer, and how long each may be.
+_GAP_NOTE_MAX_EXCERPTS = 40
+_GAP_NOTE_EXCERPT_CHARS = 600
+
+
+def _categorize_concept_errors(settings, label: str, answers: list) -> list:
+    """LLM seam for P-P-2.1: bucket free-text weak answers into reasoning-error causes.
+
+    ``answers``: list of ``{student_id, excerpt}``. Returns rows of
+    ``{cause, excerpt, student_id}`` for cluster_errors to aggregate. Best-effort:
+    any failure (no client, bad JSON, timeout) returns ``[]`` so the gap note still
+    renders its deterministic prerequisite trace. The categorization quality is tuned
+    against an eval set, not asserted in unit tests.
+    """
+    if not answers:
+        return []
+    import json as _json
+    try:
+        from backend.bedrock_helper import _get_anthropic_client
+        client = _get_anthropic_client(settings)
+        numbered = "\n".join(
+            f"[{i}] {a['excerpt'][:_GAP_NOTE_EXCERPT_CHARS]}" for i, a in enumerate(answers))
+        system = (
+            "You analyze student exam answers about one concept and label the SINGLE most "
+            "salient reasoning error in each, if any. Use a SHORT shared cause label (3-6 words) "
+            "and reuse the exact same label across answers that share the error, so they cluster. "
+            "Answers that show no clear error get cause null. Return ONLY a JSON array of "
+            '{"i": <index>, "cause": <string|null>}, one per answer.')
+        user = f"Concept: {label}\n\nAnswers:\n{numbered}"
+        resp = client.with_options(timeout=30).messages.create(
+            model=HYBRID_PROBE_MODEL, max_tokens=1500,
+            system=system, messages=[{"role": "user", "content": user}])
+        text = "".join(getattr(b, "text", "") for b in resp.content).strip()
+        start, end = text.find("["), text.rfind("]")
+        if start == -1 or end == -1:
+            return []
+        labels = _json.loads(text[start:end + 1])
+        out = []
+        for item in labels:
+            cause = item.get("cause")
+            idx = item.get("i")
+            if cause and isinstance(idx, int) and 0 <= idx < len(answers):
+                out.append({"cause": str(cause).strip(), "excerpt": answers[idx]["excerpt"],
+                            "student_id": answers[idx]["student_id"]})
+        return out
+    except Exception as exc:  # noqa: BLE001 — degrade to the deterministic note
+        logger.warning("gap-note error categorization failed: %s", exc)
+        return []
+
+
+def _query_topic_gap_note(repo, settings, org_id: str, course_id: str, concept_id: str) -> dict:
+    """Assemble the gap note for one sub-topic (P-P-2.1): deterministic prerequisite
+    trace + mastery, plus LLM-clustered reasoning errors with transcript evidence."""
+    import json as _json
+    graph = _query_graph_version(repo, org_id, course_id)
+    label_of: dict = {}
+    for c in (graph.get("concepts") or []):
+        lbl = c.get("label")
+        if lbl:
+            if c.get("id"):
+                label_of[str(c["id"])] = lbl
+            label_of[str(lbl)] = lbl
+    relations = graph.get("relations") or graph.get("edges") or []
+
+    # Per-concept mastery (pct_mastered) across the course's completed tests.
+    with repo.conn.cursor() as cur:
+        cur.execute(
+            """SELECT es.student_id, q.concept_ids, e.eds_components
+               FROM exam_session es
+               JOIN assignment a ON a.assignment_id = es.assignment_id
+               JOIN session_turn st ON st.session_id = es.session_id
+               JOIN evaluation e ON e.turn_id = st.turn_id
+               JOIN question q ON q.question_id = st.question_id
+               WHERE a.course_id = %s::uuid AND es.status = 'completed' AND NOT es.is_preview""",
+            (course_id,),
+        )
+        perf_rows = cur.fetchall()
+
+    agg = aggregate_performance(perf_rows, label_of, bar=0.5)
+    mastery_of = {t["concept_id"]: t["pct_mastered"] for t in agg["topics"] if t.get("concept_id")}
+    # The clicked topic's mastery (0.0 if it has no graded evidence yet).
+    this_mastery = mastery_of.get(str(concept_id), 0.0)
+    label = label_of.get(str(concept_id), str(concept_id))
+
+    weak_prereqs = _prereq_trace(str(concept_id), relations, mastery_of, target=_GAP_TARGET)
+
+    # Weak transcript excerpts for THIS concept, to categorize reasoning errors.
+    with repo.conn.cursor() as cur:
+        cur.execute(
+            """SELECT es.student_id, st.student_answer, e.eds_components
+               FROM exam_session es
+               JOIN assignment a ON a.assignment_id = es.assignment_id
+               JOIN session_turn st ON st.session_id = es.session_id
+               JOIN evaluation e ON e.turn_id = st.turn_id
+               JOIN question q ON q.question_id = st.question_id
+               WHERE a.course_id = %s::uuid AND es.status = 'completed' AND NOT es.is_preview
+                 AND q.concept_ids::jsonb @> %s::jsonb
+                 AND st.student_answer IS NOT NULL AND length(trim(st.student_answer)) > 0""",
+            (course_id, _json.dumps([str(concept_id)])),
+        )
+        raw_answers = cur.fetchall()
+
+    # Keep the weaker answers (where errors live): node_score below the bar.
+    answers = []
+    for sid, ans, comp in raw_answers:
+        node = float((comp or {}).get("node_score") or 0) if isinstance(comp, dict) else 0.0
+        if node < 0.5:
+            answers.append({"student_id": sid, "excerpt": ans.strip()})
+    answers = answers[:_GAP_NOTE_MAX_EXCERPTS]
+
+    categorized = _categorize_concept_errors(settings, label, answers)
+    clusters = _cluster_errors(categorized)
+
+    note = _compose_gap_note(label, this_mastery, weak_prereqs, clusters,
+                             target=_GAP_TARGET, label_of=label_of)
+    note["concept_id"] = str(concept_id)
+    note["evidence_count"] = len(answers)
+    # True when weak answers existed but the categorizer returned nothing (LLM down /
+    # unconfigured) — so the UI can distinguish "no errors" from "couldn't analyze".
+    note["clustering_unavailable"] = bool(answers) and not categorized
+    return note
 
 
 def _withhold_unreleased(results: dict) -> dict:

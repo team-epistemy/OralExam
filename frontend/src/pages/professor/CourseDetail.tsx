@@ -13,6 +13,7 @@ import { listStudents, deleteCourse, getSyllabus, type Syllabus } from '../../ap
 import { DEFAULT_ORG, appPath } from '../../config';
 import { getCoursePerformance, getCourseDrill, summarizeClassView, orderDrillSeries, type TopicStat } from '../../api/performance';
 import { listFlags, createFlag } from '../../api/flags';
+import { getGapNote } from '../../api/gapNote';
 import DocumentViewerModal from '../../components/DocumentViewerModal';
 import DocumentGraphModal from '../../components/DocumentGraphModal';
 
@@ -1065,6 +1066,67 @@ const ASPECT_COLOR: Record<string, string> = {
   recall: 'bg-blue-500', application: 'bg-purple-500', depth: 'bg-amber-500', authenticity: 'bg-green-500',
 };
 
+// Gap note for a weak sub-topic (P-P-2.1): likely cause + evidence, fetched lazily
+// when the topic's drill is open. Isolated so each weak topic fetches its own note.
+function GapNotePanel({ courseId, conceptId }: { courseId: string; conceptId: string }) {
+  const { data: note, isLoading } = useQuery({
+    queryKey: ['gap-note', courseId, conceptId],
+    queryFn: () => getGapNote(courseId, conceptId),
+    enabled: !!courseId && !!conceptId,
+    staleTime: 5 * 60 * 1000,
+  });
+
+  if (isLoading) {
+    return <p className="text-xs text-gray-400 py-2 mt-2 border-t border-gray-100">Analyzing the gap…</p>;
+  }
+  if (!note) return null;
+
+  return (
+    <div className="mt-3 pt-3 border-t border-gray-100">
+      <p className="text-[11px] uppercase tracking-wide text-rose-400 mb-1">Gap note — likely cause</p>
+      <p className="text-sm text-gray-800 font-medium mb-2">{note.headline}</p>
+
+      {note.prereq_causes.length > 0 && (
+        <div className="mb-2">
+          <p className="text-[11px] text-gray-400 mb-1">Weak prerequisites</p>
+          <ul className="flex flex-wrap gap-1.5">
+            {note.prereq_causes.map((p) => (
+              <li key={p.label} className="inline-flex items-center gap-1 rounded-full bg-rose-50 border border-rose-100 px-2 py-0.5 text-[11px] text-rose-700">
+                {p.label} <span className="text-rose-400">{_pct(p.mastery)}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {note.error_clusters.length > 0 ? (
+        <div className="space-y-2">
+          <p className="text-[11px] text-gray-400">Recurring reasoning errors</p>
+          {note.error_clusters.slice(0, 3).map((c) => (
+            <div key={c.cause} className="rounded-lg bg-gray-50 border border-gray-100 px-3 py-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-gray-800">{c.cause}</span>
+                <span className="text-[11px] text-gray-500 tabular-nums">{c.students} student{c.students === 1 ? '' : 's'}</span>
+              </div>
+              {c.evidence.length > 0 && (
+                <ul className="mt-1 space-y-1">
+                  {c.evidence.map((ex, i) => (
+                    <li key={i} className="text-[11px] text-gray-500 italic border-l-2 border-gray-200 pl-2">“{ex}”</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          ))}
+        </div>
+      ) : note.clustering_unavailable ? (
+        <p className="text-[11px] text-gray-400 italic">Error analysis unavailable right now — prerequisite trace shown above.</p>
+      ) : note.prereq_causes.length === 0 ? (
+        <p className="text-[11px] text-gray-400 italic">No single cause stands out yet ({note.evidence_count} weak response{note.evidence_count === 1 ? '' : 's'} examined).</p>
+      ) : null}
+    </div>
+  );
+}
+
 function PerformanceTab({ courseId }: { courseId: string }) {
   const { data, isLoading } = useQuery({
     queryKey: ['course-performance', courseId],
@@ -1298,6 +1360,9 @@ function PerformanceTab({ courseId }: { courseId: string }) {
                                 })}
                               </div>
                             </div>
+                          )}
+                          {b === 'needs_revision' && !t.low_evidence && (
+                            <GapNotePanel courseId={courseId} conceptId={t.concept_id ?? t.label} />
                           )}
                         </div>
                       )}
