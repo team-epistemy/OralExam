@@ -99,6 +99,21 @@ def build_deadline_digest(assignment_title: str, completed: int, enrolled: int, 
     }
 
 
+_REMINDER_LEAD = {"24h": "in about 24 hours", "2h": "in about 2 hours"}
+
+
+def build_reminder(assignment_title: str, offset_key: str) -> dict:
+    """Subject + body for a pre-deadline student reminder (S-C-3.3). Pure. The lead
+    phrasing comes from the offset key ('24h' / '2h'); unknown keys fall back to a
+    generic 'soon'."""
+    lead = _REMINDER_LEAD.get(offset_key, "soon")
+    subject = f"Reminder: \"{assignment_title}\" is due {lead}"
+    body = (f"Your check \"{assignment_title}\" is due {lead}.\n\n"
+            "If you've started, you can resume where you left off; unsubmitted answers "
+            "are saved automatically at the deadline. Open the course to finish.")
+    return {"subject": subject, "body": body}
+
+
 def should_send_deadline_digest(deadline_at, now, notified_at) -> bool:
     """Idempotency + timing guard for the deadline digest (P-P-4.2).
 

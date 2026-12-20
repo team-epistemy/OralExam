@@ -28,6 +28,7 @@ COURSE_PERFORMANCE_DRILL = "/api/courses/{course_id}/performance/drill"  # GET s
 COURSE_FLAGS = "/api/courses/{course_id}/flags"  # POST flag a topic to revisit, GET list (P-P-4.1)
 ASSIGNMENT_DEADLINE_DIGEST = "/api/courses/{course_id}/assignments/{assignment_id}/deadline-digest"  # GET preview the deadline digest (P-P-4.2)
 TOPIC_GAP_NOTE = "/api/courses/{course_id}/topics/{concept_id}/gap-note"  # GET cause+evidence gap note for a weak sub-topic (P-P-2.1)
+SCHEDULER_TICK = "/internal/scheduler/tick"  # POST: deadline scheduler tick (shared-secret; Cloud Scheduler) — P-P-4.2 / S-C-3.2 / S-C-3.3
 COURSE_SESSIONS = "/api/courses/{course_id}/sessions"                 # GET list, POST create
 COURSE_SESSION = "/api/courses/{course_id}/sessions/{session_id}"     # PUT update, DELETE, DELETE unenroll
 COURSE_SYLLABUS = "/api/courses/{course_id}/syllabus"   # GET syllabus, POST mark a material as syllabus

@@ -5,7 +5,15 @@ pure, unit-testable core: the digest subject/body and when it is allowed to send
 """
 from datetime import datetime, timedelta, timezone
 
-from backend.app.emails import build_deadline_digest, should_send_deadline_digest
+from backend.app.emails import build_deadline_digest, should_send_deadline_digest, build_reminder
+
+
+def test_reminder_lead_phrasing_by_offset():
+    assert "24 hours" in build_reminder("Midterm", "24h")["subject"]
+    assert "2 hours" in build_reminder("Midterm", "2h")["subject"]
+    assert "Midterm" in build_reminder("Midterm", "2h")["body"]
+    # unknown offset degrades to a generic 'soon', never crashes
+    assert "soon" in build_reminder("X", "weird")["subject"]
 
 
 def _agg(topics, gaps=None, class_even=False):
