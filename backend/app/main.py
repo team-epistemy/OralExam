@@ -220,6 +220,12 @@ def migrate() -> None:
             print(f"applying {migration_031.name} ...")
             cur.execute(migration_031.read_text())
 
+        # Always apply migration_032 (scheduled_notice reminder ledger, S-C-3.3; idempotent)
+        migration_032 = db_dir / "migration_032_scheduled_notice.sql"
+        if migration_032.exists():
+            print(f"applying {migration_032.name} ...")
+            cur.execute(migration_032.read_text())
+
     conn.commit()
     print("all schemas applied")
 

@@ -34,6 +34,13 @@ class Settings:
     # Secrets Manager id holding the Anthropic API key; fetched at runtime by the
     # task role (never placed in the task definition or image).
     anthropic_secret: str = os.getenv("EPISTEMY_ANTHROPIC_SECRET", "")
+    # Outbound email (deadline digests + reminders, Sprint 3). Provider-API adapter;
+    # key fetched at runtime from Secrets Manager (never in the image). from-address
+    # and provider are plain env. scheduler_secret guards the internal /scheduler/tick.
+    email_secret: str = os.getenv("EPISTEMY_EMAIL_SECRET", "")
+    email_from: str = os.getenv("EPISTEMY_EMAIL_FROM", "")
+    email_provider: str = os.getenv("EPISTEMY_EMAIL_PROVIDER", "resend")
+    scheduler_secret: str = os.getenv("EPISTEMY_SCHEDULER_SECRET", "")
     # ElevenLabs TTS: Secrets Manager id for the API key, voice, and model.
     elevenlabs_secret: str = os.getenv("EPISTEMY_ELEVENLABS_SECRET", "")
     elevenlabs_voice_id: str = os.getenv("EPISTEMY_ELEVENLABS_VOICE_ID", "21m00Tcm4TlvDq8ikWAM")
@@ -82,6 +89,11 @@ class Settings:
     def anthropic_secret_name(self) -> str:
         """Secrets Manager id for the Anthropic API key (override via env, else default)."""
         return self.anthropic_secret or f"epistemy/anthropic-api-key-{self.env}"
+
+    @property
+    def email_secret_name(self) -> str:
+        """Secrets Manager id for the outbound-email provider API key."""
+        return self.email_secret or f"epistemy/email-api-key-{self.env}"
 
     @property
     def elevenlabs_secret_name(self) -> str:

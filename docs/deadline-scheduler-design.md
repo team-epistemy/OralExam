@@ -13,10 +13,24 @@ One scheduler unblocks three yellow items at once:
 | `assignment.deadline_at`, `deadline_notified_at` | `migration_031` | applied (dev) |
 | Digest content builder `build_deadline_digest(agg)` | `emails.py` | shipped + tested |
 | Idempotency rule `should_send_deadline_digest()` | `emails.py` | shipped + tested |
-| **Planner** `plan_deadline_actions(now, …)` | `scheduler.py` | **shipped + tested (this PR)** |
+| **Planner** `plan_deadline_actions(now, …)` | `scheduler.py` | **shipped + tested** |
+| **Reminder ledger** `scheduled_notice` | `migration_032` | **shipped (migrate-registered)** |
+| **Email send adapter** `send_email()` (Resend) | `email_send.py` | **shipped + tested** (no-op until key provisioned) |
+| Email/scheduler config (`email_*`, `scheduler_secret`) | `config.py` | **shipped** |
 | Async worker pattern (SQS consumer) | `main.py worker`, `factory.build_worker` | exists (ingest/eval/questions) |
-| **Email send path** | — | **does not exist** (open decision) |
-| **Periodic trigger (cron)** | — | **does not exist** (open decision) |
+| **Decisions made** | — | provider-API adapter (Resend) · GCP Cloud Scheduler trigger |
+
+## Remaining: the tick endpoint (apply loop) + Phase C
+
+`POST /internal/scheduler/tick` (shared-secret) iterates orgs (the `org` table is
+not RLS-scoped), and per org reads due assignments + active sessions + the ledger,
+calls the planner, and applies. Not built yet, and **gated on a real dependency**:
+no assignment has a `deadline_at` today — the "set deadline window" UI is **P-S-4.1**
+(a separate yellow item, not in Sprints 1–3), so the tick is a strict no-op until
+deadlines can be set. Instructor-digest recipients also need professor-email
+resolution for the course. Build the tick behind the (manually callable) endpoint,
+verify with a seeded near-deadline assignment, then Phase C provisions the Resend
+key (AWS SM + GCP SM) + the Cloud Scheduler job.
 
 ## Architecture
 
