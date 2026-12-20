@@ -53,7 +53,7 @@ from backend.app.concept_graph import (
 )
 from backend.app.graph_curation import apply_curation
 from backend.app.performance import aggregate_performance, session_summary, drill_subtopics
-from backend.app.gap_notes import prereq_trace as _prereq_trace, cluster_errors as _cluster_errors, compose_gap_note as _compose_gap_note, GAP_TARGET as _GAP_TARGET
+from backend.app.gap_notes import prereq_trace as _prereq_trace, cluster_errors as _cluster_errors, compose_gap_note as _compose_gap_note, GAP_TARGET as _GAP_TARGET, upstream_concepts as _upstream_concepts
 from backend.db.postgres import PostgresRepository
 
 logger = logging.getLogger(__name__)
@@ -4325,6 +4325,8 @@ def _register_questions(app: FastAPI, deps) -> None:
                 if not concepts:
                     return {"status": "error",
                             "message": "No concept graph found. Build the graph first."}
+                all_concepts = concepts
+                relations = graph.get("relations") or graph.get("edges") or []
 
                 if req.concept_ids:
                     sel = set(req.concept_ids)
@@ -4349,7 +4351,27 @@ def _register_questions(app: FastAPI, deps) -> None:
                 variant["title"] = variant["title"].split(" · ")[0]
                 variant["angle_label"] = None
                 variant["questions"] = assemble_questions(variant["distribution"], banks)
+
+                # S-R-1.2: when this check is scoped to a module, fold in one or two
+                # prerequisite prompts from earlier material (upstream in the concept
+                # graph) so retention of foundations is re-tested each module.
+                prereq_count = 0
+                if req.concept_ids:
+                    scope_ids = [c.get("id") or c.get("label", "") for c in concepts]
+                    prereq_ids = set(_upstream_concepts(scope_ids, relations, max_n=2))
+                    prereq_concepts = [c for c in all_concepts
+                                       if (c.get("id") in prereq_ids or c.get("label") in prereq_ids)]
+                    if prereq_concepts:
+                        pbanks = _concept_banks(prereq_concepts, req.difficulty)
+                        pdist = [{"id": c.get("id") or c.get("label", ""),
+                                  "label": c.get("label", ""), "count": 1} for c in prereq_concepts]
+                        prereq_qs = assemble_questions(pdist, pbanks)
+                        for q in prereq_qs:
+                            q["is_prerequisite"] = True
+                        variant["questions"] = variant["questions"] + prereq_qs
+                        prereq_count = len(prereq_qs)
                 return {"status": "completed", "concept_count": len(simple),
+                        "prerequisite_count": prereq_count,
                         "variants": [variant], "needs_rebuild": needs_rebuild}
             finally:
                 _release_repo(d, repo)

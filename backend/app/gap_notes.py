@@ -59,6 +59,49 @@ def prereq_trace(concept_id, relations, mastery_of, target: float = GAP_TARGET,
     return weak
 
 
+def upstream_concepts(scope_ids, relations, max_n: int = 2, max_depth: int = 3,
+                      edge_types: set | None = None) -> list:
+    """Prerequisite concepts upstream of a set of in-scope concepts (S-R-1.2).
+
+    Given the concepts a check covers (``scope_ids``) and the graph ``relations``
+    (``{src, dst}`` where src is a prerequisite of dst), walk upstream to find the
+    prerequisite concepts from earlier material that feed this check — nearest first,
+    excluding anything already in scope. Cycle-safe, depth-bounded. Returns up to
+    ``max_n`` concept ids, for seeding "prerequisite review" prompts.
+    """
+    # Preserve input order for determinism (a set would make BFS order arbitrary).
+    ordered_scope, scope = [], set()
+    for s in (scope_ids or []):
+        s = str(s)
+        if s not in scope:
+            scope.add(s)
+            ordered_scope.append(s)
+    incoming: dict = defaultdict(list)
+    for r in relations or []:
+        src, dst = r.get("src"), r.get("dst")
+        if src is None or dst is None:
+            continue
+        if edge_types is not None and (r.get("edge_type") or r.get("link_type")) not in edge_types:
+            continue
+        incoming[str(dst)].append(str(src))
+
+    out, seen = [], set(scope)
+    frontier = [(s, 0) for s in ordered_scope]
+    while frontier and len(out) < max_n:
+        node, depth = frontier.pop(0)
+        if depth >= max_depth:
+            continue
+        for pre in incoming.get(node, []):
+            if pre in seen:
+                continue
+            seen.add(pre)
+            out.append(pre)
+            frontier.append((pre, depth + 1))
+            if len(out) >= max_n:
+                break
+    return out[:max_n]
+
+
 def cluster_errors(categorized: Iterable[dict], max_evidence: int = 2) -> list:
     """Group categorized reasoning errors into clusters with counts + evidence.
 

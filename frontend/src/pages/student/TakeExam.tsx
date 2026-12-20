@@ -786,9 +786,29 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
         edsComponents: null,
         feedback: '',
       }));
+      // Cross-device resume (S-C-3.1): the backend returns the SAME active session
+      // if one is already in progress. Rehydrate answered turns from the server so a
+      // student resuming on another device picks up at the last prompt with nothing
+      // lost — localStorage (per-device) is no longer the only resume path.
+      let qd = initialQData;
+      let startCurrent = 0;
+      if (!preview && !isDemo) {
+        try {
+          const status = await getSessionStatus(res.session_id);
+          const answered = new Set(status.turns.filter((t) => t.answered).map((t) => t.index));
+          if (answered.size > 0) {
+            qd = initialQData.map((d, i) => answered.has(i)
+              ? { ...d, attempts: 1, attempted: true, done: true,
+                  feedback: 'Answered earlier — your response was saved.' }
+              : d);
+            startCurrent = Math.min(status.current_turn ?? 0, initialQData.length - 1);
+          }
+        } catch { /* no prior progress reachable — start fresh */ }
+      }
       setSessionId(res.session_id);
       setQuestions(res.questions);
-      setQData(initialQData);
+      setQData(qd);
+      setCurrent(startCurrent);
       setGraphNodes([]); setGraphEdges([]); setLitNodes([]); setLitEdges([]);
       setStartTime(now);
       setDurationMinutes(dur);
@@ -797,8 +817,8 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
         version: EXAM_STATE_VERSION,
         sessionId: res.session_id,
         questions: res.questions,
-        qData: initialQData,
-        current: 0,
+        qData: qd,
+        current: startCurrent,
         startTime: now,
         durationMinutes: dur,
       });
@@ -866,6 +886,9 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
   // a notice until they acknowledge (S-C-4.1). awayCountRef tracks how many times.
   const [showAwayNotice, setShowAwayNotice] = useState(false);
   const awayCountRef = useRef(0);
+  // Recording-consent gate on the first screen (S-E-2.1): the student must
+  // acknowledge the disclosure before the check can start.
+  const [consented, setConsented] = useState(false);
 
   // ── Exam integrity logging (detect-and-flag) ───────────────────────────────
   // Authenticated exams only, during the attempt: report tab switches, window
@@ -1395,14 +1418,34 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
           </p>
         </div>
 
+        {/* What to expect + privacy disclosure and recording consent (S-E-2.1).
+            Skipped for a professor preview / demo dry-run. */}
+        {!preview && !isDemo && (
+        <div className="bg-white rounded-xl border border-border p-4 mb-4 text-sm text-ink-light">
+          <p className="text-xs font-semibold uppercase tracking-wide text-muted mb-2">What to expect</p>
+          <ul className="space-y-1.5 list-disc pl-5">
+            <li>This {typeNounLower(meta?.assignment_type)} is {isPractice ? 'practice — it is not graded' : 'part of your coursework'}; answer in your own words.</li>
+            <li>It takes about {mins ? `${mins} minute${mins === 1 ? '' : 's'}` : 'as long as you need (untimed)'}, across {qCount ?? 'a few'} question{qCount === 1 ? '' : 's'}.</li>
+            <li>Your instructor can see your responses, a transcript, and a mastery summary of your results (not shared with other students).</li>
+            <li>If you answer by voice, your audio is recorded and transcribed. Recordings and transcripts are stored securely for your instructor to review and retained for the course; you can always type instead.</li>
+          </ul>
+          <label className="flex items-start gap-2 mt-3 pt-3 border-t border-border cursor-pointer">
+            <input type="checkbox" checked={consented} onChange={(e) => setConsented(e.target.checked)}
+                   className="mt-0.5 h-4 w-4 rounded border-border text-navy focus:ring-navy" />
+            <span className="text-sm text-ink">I understand, and I consent to my voice answers being recorded and transcribed for this {typeNounLower(meta?.assignment_type)}.</span>
+          </label>
+        </div>
+        )}
+
         {error && (
           <div className="p-3 mb-4 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700">{error}</div>
         )}
 
         <button
           onClick={beginExam}
-          disabled={starting}
-          className="w-full flex items-center justify-center gap-2 py-3 bg-navy text-white rounded-lg text-sm font-semibold hover:bg-navy-light disabled:opacity-50 transition-colors"
+          disabled={starting || (!consented && !preview && !isDemo)}
+          title={!consented && !preview && !isDemo ? 'Please acknowledge the notice above to begin' : undefined}
+          className="w-full flex items-center justify-center gap-2 py-3 bg-navy text-white rounded-lg text-sm font-semibold hover:bg-navy-light disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
         >
           {starting ? <><Loader2 className="w-4 h-4 animate-spin" /> Starting…</> : `Start ${typeLabel} →`}
         </button>

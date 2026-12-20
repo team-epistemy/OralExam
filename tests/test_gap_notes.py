@@ -4,7 +4,7 @@ Covers the deterministic halves — the prerequisite graph walk and the error
 counting/aggregation + composition. The LLM categorization that feeds
 cluster_errors is evaluated separately (eval set), not asserted here.
 """
-from backend.app.gap_notes import prereq_trace, cluster_errors, compose_gap_note
+from backend.app.gap_notes import prereq_trace, cluster_errors, compose_gap_note, upstream_concepts
 
 
 # ── prereq_trace ────────────────────────────────────────────────────────────
@@ -40,6 +40,26 @@ def test_prereq_trace_is_cycle_safe():
     cyclic = [{"src": "a", "dst": "b"}, {"src": "b", "dst": "a"}]
     out = prereq_trace("a", cyclic, {"a": 0.1, "b": 0.1}, target=0.6)
     assert [w["concept_id"] for w in out] == ["b"]  # 'a' is the start, not revisited
+
+
+# ── upstream_concepts (S-R-1.2 prerequisite prompts) ─────────────────────────
+def test_upstream_concepts_finds_prereqs_outside_scope_nearest_first():
+    # tvm -> npv -> irr ; capm -> irr. Scope = {irr}. Prereqs: npv (d1), capm (d1), tvm (d2).
+    out = upstream_concepts(["irr"], REL, max_n=2)
+    assert out == ["npv", "capm"]            # nearest first, capped at 2
+
+
+def test_upstream_concepts_excludes_in_scope():
+    # Scope already includes npv → it must not be returned as its own prerequisite.
+    out = upstream_concepts(["irr", "npv"], REL, max_n=3)
+    assert "npv" not in out and "irr" not in out
+    assert out == ["capm", "tvm"]
+
+
+def test_upstream_concepts_cap_and_cycle_safe():
+    cyclic = [{"src": "a", "dst": "b"}, {"src": "b", "dst": "a"}]
+    assert upstream_concepts(["a"], cyclic, max_n=5) == ["b"]
+    assert upstream_concepts(["irr"], REL, max_n=0) == []
 
 
 # ── cluster_errors ──────────────────────────────────────────────────────────

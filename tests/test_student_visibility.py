@@ -96,8 +96,11 @@ def test_unknown_student_email_matches_nothing():
 def _results_rows(grade_row, assignment_type):
     """Row queue for _query_exam_results: session, turns, grade, type probes."""
     turn = ("q1", "Explain X", "because Y", 0.8, {"feedback": "good"},
-            {"node_score": 0.8, "edge_score": 0.0, "r_gate": 1.0, "gen_score": 0.5})
-    return [("s1", "completed", None), [turn], grade_row, ("1",), (assignment_type,)]
+            {"node_score": 0.8, "edge_score": 0.0, "r_gate": 1.0, "gen_score": 0.5},
+            ["concept-x"])   # 7th col: q.concept_ids (focus_areas / S-C-5.3)
+    # trailing None → the course_id/org_id lookup for focus_areas finds no row,
+    # so it falls back to raw concept ids without needing a graph.
+    return [("s1", "completed", None), [turn], grade_row, ("1",), (assignment_type,), None]
 
 
 def test_student_sees_no_score_until_the_professor_releases_it():
