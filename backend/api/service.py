@@ -153,9 +153,15 @@ class MaterialsApi:
         return Caller(user_id=user_id, org_id=org_id, role=Role(role))
 
     def resolve_course_id(self, org_id: str, course_name: str) -> str:
-        """Return the course UUID for a course name within the caller's org."""
-        self.repo.set_tenant(org_id)  # RLS is FORCEd: bind tenant before course create
-        course = self.repo.get_or_create_course(org_id, course_name)
+        """Return the course UUID for a course name within the caller's org.
+
+        Read-only: an unknown name is an AuthorizationError (403), never a create —
+        a lookup used to mint a member-less course that then locked out whoever
+        later tried to create a course with that name."""
+        self.repo.set_tenant(org_id)  # RLS is FORCEd: bind tenant before the lookup
+        course = self.repo.find_course(org_id, course_name)
+        if course is None:
+            raise AuthorizationError("course not found or not accessible")
         return course.course_id
 
     def _authorized_version(self, caller, version_id) -> MaterialVersion:

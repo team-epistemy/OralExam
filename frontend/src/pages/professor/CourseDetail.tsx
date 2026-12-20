@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import { useParams, Link, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { FileText, Network, ClipboardList, Upload, Trash2, AlertTriangle, Eye, Loader2, Users, Copy, Check, Save, KeyRound, ChevronDown, ChevronRight, BarChart3, BookOpen, Pencil, XCircle } from 'lucide-react';
+import { FileText, Network, ClipboardList, Upload, Trash2, AlertTriangle, Eye, Loader2, Users, Copy, Check, Save, KeyRound, ChevronDown, ChevronRight, BarChart3, BookOpen, Pencil, XCircle, UserCog } from 'lucide-react';
 import { get, post, put, del } from '../../api/client';
 import { Breadcrumbs } from '../../components/Breadcrumbs';
 import { OverflowMenu } from '../../components/OverflowMenu';
@@ -14,6 +14,7 @@ import { DEFAULT_ORG, appPath } from '../../config';
 import { getCoursePerformance, type TopicStat } from '../../api/performance';
 import DocumentViewerModal from '../../components/DocumentViewerModal';
 import DocumentGraphModal from '../../components/DocumentGraphModal';
+import CoursePeople from './CoursePeople';
 
 // Cytoscape is heavy — load it only when a graph is actually rendered.
 const ConceptGraphCanvas = lazy(() => import('../../components/ConceptGraphCanvas'));
@@ -31,10 +32,10 @@ interface Course {
   join_code?: string;
 }
 
-type Tab = 'graph' | 'assignments' | 'students' | 'performance';
+type Tab = 'graph' | 'assignments' | 'students' | 'people' | 'performance';
 
 // Materials no longer has its own tab — it's Step 1 inside the Assignments tab.
-const TABS: Tab[] = ['assignments', 'students', 'performance', 'graph'];
+const TABS: Tab[] = ['assignments', 'students', 'people', 'performance', 'graph'];
 
 export default function CourseDetail() {
   const { courseId } = useParams<{ courseId: string }>();
@@ -111,6 +112,7 @@ export default function CourseDetail() {
   const tabs = [
     { id: 'assignments' as Tab, label: 'Assignments', icon: ClipboardList },
     { id: 'students' as Tab, label: 'Students', icon: Users },
+    { id: 'people' as Tab, label: 'People', icon: UserCog },
     { id: 'performance' as Tab, label: 'Performance', icon: BarChart3 },
     { id: 'graph' as Tab, label: 'Concept Graph', icon: Network },
   ];
@@ -176,6 +178,7 @@ export default function CourseDetail() {
           materials={materials} syllabus={syllabus} queryClient={queryClient} />
       )}
       {activeTab === 'students' && <StudentsTab courseId={courseId!} />}
+      {activeTab === 'people' && <CoursePeople courseId={courseId!} />}
       {activeTab === 'performance' && <PerformanceTab courseId={courseId!} />}
     </div>
   );

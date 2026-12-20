@@ -208,6 +208,12 @@ def migrate() -> None:
             print(f"applying {migration_029.name} ...")
             cur.execute(migration_029.read_text())
 
+        # Always apply migration_030 (course_member + creator backfill; idempotent)
+        migration_030 = db_dir / "migration_030_course_member.sql"
+        if migration_030.exists():
+            print(f"applying {migration_030.name} ...")
+            cur.execute(migration_030.read_text())
+
     conn.commit()
     print("all schemas applied")
 

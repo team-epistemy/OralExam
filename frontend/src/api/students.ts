@@ -4,7 +4,10 @@ export interface Student {
   id: string;
   email: string;
   role: string;
-  password: string; // temp password, returned once to share with the student
+  // Temp password, returned once to share — null when the account already existed
+  // (its password is never overwritten; use reset-password to recover it).
+  password: string | null;
+  created?: boolean;
 }
 
 // professor/admin provisions a student (Cognito user + enrollment in the course).

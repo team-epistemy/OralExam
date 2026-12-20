@@ -28,6 +28,8 @@ COURSE_SESSIONS = "/api/courses/{course_id}/sessions"                 # GET list
 COURSE_SESSION = "/api/courses/{course_id}/sessions/{session_id}"     # PUT update, DELETE, DELETE unenroll
 COURSE_SYLLABUS = "/api/courses/{course_id}/syllabus"   # GET syllabus, POST mark a material as syllabus
 COURSE_SYLLABUS_PROCESS = "/api/courses/{course_id}/syllabus/process"  # POST: parse syllabus -> sessions
+COURSE_MEMBERS = "/api/courses/{course_id}/members"                  # GET list staff, POST add (instructor|gsi)
+COURSE_MEMBER = "/api/courses/{course_id}/members/{app_user_id}"     # DELETE remove a staff member
 
 # ── Dashboard routes ─────────────────────────────────────────────────────────
 PROFESSOR_DASHBOARD = "/api/professor/dashboard"
@@ -149,6 +151,8 @@ def frontend_config() -> dict:
             "courseCreate": COURSE_CREATE,
             "courseStudents": COURSE_STUDENTS,
             "courseSyllabus": COURSE_SYLLABUS,
+            "courseMembers": COURSE_MEMBERS,
+            "courseMember": COURSE_MEMBER,
             "graphGet": GRAPH_GET,
             "graphRebuild": GRAPH_REBUILD,
             "graphNeighbors": GRAPH_NEIGHBORS,

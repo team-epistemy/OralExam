@@ -115,10 +115,21 @@ def build_identity_resolver(settings: Settings, pool):
 
 def build_api(settings: Settings, repo, storage, queue) -> MaterialsApi:
     """Wire the presign/register API. A professor may only act on (upload to) a
-    course they own — intra-org isolation via course.created_by."""
+    course they are a member of (instructor or GSI) — intra-org isolation via
+    course_member (course.created_by is attribution only)."""
+    from backend.app import course_access
+
     def _owns_course(caller, course_id) -> bool:
-        c = repo.get_course(course_id)
-        return c is not None and c.created_by == caller.user_id
+        if not course_id:
+            return False
+        if isinstance(repo, PostgresRepository):
+            # MaterialsApi.presign authorizes BEFORE binding the tenant, and
+            # course_member is FORCE RLS, so bind it here (idempotent).
+            repo.set_tenant(caller.org_id)
+            with repo.conn.cursor() as cur:
+                role = course_access.course_role(cur, course_id, caller.user_id)
+            return role in course_access.FULL_ACCESS_ROLES
+        return repo.is_course_member(course_id, caller.user_id)
     return MaterialsApi(repo, storage, queue, _owns_course)
 
 
