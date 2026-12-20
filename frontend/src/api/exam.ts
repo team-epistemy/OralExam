@@ -155,6 +155,9 @@ export interface ExamResult {
   questions_answered: number;
   feedback: string;
   components?: EDSComponents | null;
+  // Weakest sub-topics, named specifically (S-C-5.3); empty until a grade is released
+  // on graded items. Lowest-first, at most two.
+  focus_areas?: string[];
   question_results: {
     question_id: string;
     question_text: string;

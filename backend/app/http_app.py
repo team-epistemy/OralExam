@@ -3343,6 +3343,7 @@ def _withhold_unreleased(results: dict) -> dict:
         "grade_released": False,
         "score": None,
         "components": None,
+        "focus_areas": [],   # derived from the withheld scores — hide until released
         "feedback": "Your professor hasn't released your grade yet.",
         "question_results": [
             {k: v for k, v in q.items() if k not in ("score", "components", "feedback")}
@@ -3385,7 +3386,8 @@ def _query_exam_results(repo, assignment_id: str, student_id: str,
     with repo.conn.cursor() as cur:
         cur.execute(
             """SELECT st.question_id, q.text, st.student_answer,
-                      COALESCE(e.eds_score, 0), e.raw_llm_output, e.eds_components
+                      COALESCE(e.eds_score, 0), e.raw_llm_output, e.eds_components,
+                      q.concept_ids
                FROM session_turn st
                JOIN question q ON q.question_id = st.question_id
                LEFT JOIN evaluation e ON e.turn_id = st.turn_id
@@ -3399,6 +3401,7 @@ def _query_exam_results(repo, assignment_id: str, student_id: str,
     comp_keys = ("node_score", "edge_score", "gen_score")
     comp_sums = {k: 0.0 for k in comp_keys}
     comp_n = 0
+    summary_turns = []   # (concept_ids, eds_components) → weakest sub-topics (S-C-5.3)
     for r in rows:
         if r[2]:
             answered += 1
@@ -3409,6 +3412,7 @@ def _query_exam_results(repo, assignment_id: str, student_id: str,
             comp_n += 1
             for k in comp_keys:
                 comp_sums[k] += float(comp.get(k) or 0)
+            summary_turns.append((r[6], comp))
         q_results.append({"question_id": str(r[0]), "question_text": r[1],
                           "answer": r[2] or "", "score": round(eds * 100),
                           "feedback": _extract_feedback(r[4]), "components": comp})
@@ -3434,12 +3438,36 @@ def _query_exam_results(repo, assignment_id: str, student_id: str,
         if comment:
             feedback = comment
 
+    # Weakest sub-topics named specifically (S-C-5.3) — from the session's per-concept
+    # EDS, mapped to the concept graph's labels so they read as sub-topics (e.g.
+    # "Bond Valuation") rather than a broad module name. Lowest-first, at most two.
+    focus_areas: list = []
+    if summary_turns:
+        label_of: dict = {}
+        try:
+            with repo.conn.cursor() as cur:
+                cur.execute("SELECT course_id, org_id FROM assignment WHERE assignment_id = %s::uuid",
+                            (assignment_id,))
+                arow = cur.fetchone()
+            if arow:
+                graph = _query_graph_version(repo, str(arow[1]), str(arow[0]))
+                for c in (graph.get("concepts") or []):
+                    lbl = c.get("label")
+                    if lbl:
+                        if c.get("id"):
+                            label_of[str(c["id"])] = lbl
+                        label_of[str(lbl)] = lbl
+        except Exception:
+            repo.conn.rollback()  # graph unavailable → fall back to raw concept ids
+        focus_areas = session_summary(summary_turns, label_of, bar=0.5).get("weak", [])
+
     out = {
         "session_id": session_id, "assignment_id": assignment_id, "status": srow[1],
         "score": overall, "total_questions": total, "questions_answered": answered,
         "feedback": feedback,
         "components": components,
         "question_results": q_results,
+        "focus_areas": focus_areas,
         "completed_at": srow[2].isoformat() if srow[2] else None,
         "grade_released": released or is_practice,
     }
