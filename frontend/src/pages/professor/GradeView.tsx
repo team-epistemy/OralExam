@@ -1,9 +1,10 @@
 import { useState, useEffect } from 'react';
 import { useParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Users, BarChart3, CheckCircle2, ChevronDown, ChevronUp, X, Save, Loader2, AlertTriangle, Mail } from 'lucide-react';
+import { Users, BarChart3, CheckCircle2, ChevronDown, ChevronUp, X, Save, Loader2, AlertTriangle, Mail, CalendarClock } from 'lucide-react';
 import { get, post } from '../../api/client';
 import { getDeadlineDigest } from '../../api/deadlineDigest';
+import { updateAssignmentSettings } from '../../api/assignments';
 import { getTurnAudio } from '../../api/exam';
 import { orderSessionsLowestFirst } from '../../lib/roster';
 import { Breadcrumbs } from '../../components/Breadcrumbs';
@@ -79,6 +80,7 @@ interface AssignmentDetail {
   config: Record<string, unknown>;
   status: string;
   created_at: string | null;
+  deadline_at: string | null;
 }
 
 interface SessionGrade {
@@ -190,6 +192,7 @@ export default function GradeView() {
   const [expandedSession, setExpandedSession] = useState<string | null>(null);
   const [showReleasePreview, setShowReleasePreview] = useState(false);
   const [showDigest, setShowDigest] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
 
   const { data: assignment, isLoading: loadingAssignment } = useQuery({
     queryKey: ['assignment', assignmentId],
@@ -215,6 +218,18 @@ export default function GradeView() {
     queryKey: ['deadline-digest', assignment?.course_id, assignmentId],
     queryFn: () => getDeadlineDigest(assignment!.course_id, assignmentId!),
     enabled: showDigest && !!assignment?.course_id && !!assignmentId,
+  });
+
+  // Deadline / time-limit / attempts settings (P-S-4.1).
+  const settingsMutation = useMutation({
+    mutationFn: (body: { deadline_at?: string | null; time_limit_minutes?: number | null; max_attempts?: number | null }) =>
+      updateAssignmentSettings(assignmentId!, body),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['assignment', assignmentId] });
+      toast.success('Settings saved');
+      setShowSettings(false);
+    },
+    onError: () => toast.error('Could not save settings'),
   });
 
   const releaseMutation = useMutation({
@@ -262,6 +277,14 @@ export default function GradeView() {
           <p className="text-sm text-gray-500 mt-1">Review responses, adjust grades &amp; comments, then release.</p>
         </div>
         <div className="flex items-center gap-2">
+          <button
+            onClick={() => setShowSettings(true)}
+            className="inline-flex items-center gap-2 px-4 py-2 border border-gray-300 text-gray-700 rounded-lg text-sm font-medium hover:bg-gray-50 transition-colors"
+            title="Set the deadline, time limit, and attempts"
+          >
+            <CalendarClock className="w-4 h-4" />
+            Deadline &amp; settings
+          </button>
           <button
             onClick={() => setShowDigest(true)}
             className="inline-flex items-center gap-2 px-4 py-2 border border-gray-300 text-gray-700 rounded-lg text-sm font-medium hover:bg-gray-50 transition-colors"
@@ -354,6 +377,17 @@ export default function GradeView() {
         />
       )}
 
+      {showSettings && (
+        <SettingsModal
+          deadlineAt={assignment?.deadline_at ?? null}
+          timeLimit={(assignment?.config?.['time_limit_minutes'] as number | undefined) ?? null}
+          maxAttempts={(assignment?.config?.['max_attempts'] as number | undefined) ?? null}
+          saving={settingsMutation.isPending}
+          onClose={() => setShowSettings(false)}
+          onSave={(body) => settingsMutation.mutate(body)}
+        />
+      )}
+
       {showDigest && (
         <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4" onClick={() => setShowDigest(false)}>
           <div className="bg-white rounded-xl shadow-xl max-w-lg w-full" onClick={(e) => e.stopPropagation()}>
@@ -383,6 +417,73 @@ export default function GradeView() {
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+// ISO (UTC) → value for a <input type="datetime-local"> in the viewer's local tz.
+function toLocalInput(iso: string | null): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '';
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function SettingsModal({ deadlineAt, timeLimit, maxAttempts, saving, onClose, onSave }: {
+  deadlineAt: string | null;
+  timeLimit: number | null;
+  maxAttempts: number | null;
+  saving: boolean;
+  onClose: () => void;
+  onSave: (body: { deadline_at: string | null; time_limit_minutes: number | null; max_attempts: number | null }) => void;
+}) {
+  const [deadline, setDeadline] = useState(toLocalInput(deadlineAt));
+  const [limit, setLimit] = useState(timeLimit != null ? String(timeLimit) : '');
+  const [attempts, setAttempts] = useState(maxAttempts != null ? String(maxAttempts) : '');
+
+  const save = () => onSave({
+    // local datetime → UTC ISO; empty clears the deadline
+    deadline_at: deadline ? new Date(deadline).toISOString() : null,
+    time_limit_minutes: limit ? Number(limit) : null,
+    max_attempts: attempts ? Number(attempts) : null,
+  });
+
+  return (
+    <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4" onClick={onClose}>
+      <div className="bg-white rounded-xl shadow-xl max-w-md w-full" onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-center justify-between px-5 py-4 border-b border-gray-100">
+          <h3 className="text-sm font-semibold text-gray-900">Deadline &amp; settings</h3>
+          <button onClick={onClose} className="text-gray-400 hover:text-gray-600"><X className="w-4 h-4" /></button>
+        </div>
+        <div className="p-5 space-y-4">
+          <label className="block">
+            <span className="text-xs font-medium text-gray-600">Deadline</span>
+            <input type="datetime-local" value={deadline} onChange={(e) => setDeadline(e.target.value)}
+                   className="mt-1 w-full border border-gray-300 rounded-lg px-3 py-2 text-sm" />
+            <span className="text-[11px] text-gray-400">In your local time. Clear it to remove the deadline. Drives reminders + auto-submit once the scheduler is live.</span>
+          </label>
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block">
+              <span className="text-xs font-medium text-gray-600">Time limit (min)</span>
+              <input type="number" min={1} value={limit} onChange={(e) => setLimit(e.target.value)} placeholder="untimed"
+                     className="mt-1 w-full border border-gray-300 rounded-lg px-3 py-2 text-sm" />
+            </label>
+            <label className="block">
+              <span className="text-xs font-medium text-gray-600">Attempts</span>
+              <input type="number" min={1} value={attempts} onChange={(e) => setAttempts(e.target.value)} placeholder="default"
+                     className="mt-1 w-full border border-gray-300 rounded-lg px-3 py-2 text-sm" />
+            </label>
+          </div>
+        </div>
+        <div className="flex justify-end gap-2 px-5 py-4 border-t border-gray-100">
+          <button onClick={onClose} className="px-4 py-2 text-sm text-gray-600 hover:text-gray-900">Cancel</button>
+          <button onClick={save} disabled={saving}
+                  className="inline-flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 disabled:opacity-50">
+            {saving ? <><Loader2 className="w-4 h-4 animate-spin" /> Saving…</> : 'Save settings'}
+          </button>
+        </div>
+      </div>
     </div>
   );
 }

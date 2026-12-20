@@ -71,6 +71,7 @@ ASSIGNMENT_DELETE = "/api/assignments/{assignment_id}"
 ASSIGNMENT_PUBLISH = "/api/assignments/{assignment_id}/publish"   # POST: draft -> active (professor)
 ASSIGNMENT_DISCARD = "/api/assignments/{assignment_id}/discard"   # POST: delete a draft (professor)
 ASSIGNMENT_UPDATE = "/api/assignments/{assignment_id}/update"     # POST: edit questions+meta in place, preserving the id (professor)
+ASSIGNMENT_SETTINGS = "/api/assignments/{assignment_id}/settings"  # POST: set deadline window / time limit / attempts (P-S-4.1)
 MATERIAL_DELETE = "/api/materials/{material_id}"
 ASSIGNMENT_START = "/api/assignments/{assignment_id}/start"
 ASSIGNMENT_RESULTS = "/api/assignments/{assignment_id}/results"

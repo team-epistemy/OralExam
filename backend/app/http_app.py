@@ -5136,6 +5136,16 @@ _INTEGRITY_EVENTS = frozenset({
 _NAVIGATE_DEST_CAP = 20
 
 
+class AssignmentSettingsRequest(BaseModel):
+    """POST body to set a check's deadline window, time limit, and attempts (P-S-4.1).
+
+    All optional — an omitted field is left unchanged. deadline_at is an ISO-8601
+    string, or null/"" to clear it (distinguished from omitted via model_fields_set)."""
+    deadline_at: Optional[str] = Field(default=None, max_length=64)
+    time_limit_minutes: Optional[int] = Field(default=None, ge=1, le=100000)
+    max_attempts: Optional[int] = Field(default=None, ge=1, le=500)
+
+
 class IntegrityEventRequest(BaseModel):
     """POST body to record one client-side integrity event for a session."""
     event: str = Field(..., max_length=32)
@@ -5321,9 +5331,12 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     cur.execute("""SELECT 1 FROM information_schema.columns
                                    WHERE table_name='assignment' AND column_name='assignment_type'""")
                     type_col = "assignment_type" if cur.fetchone() is not None else "'assignment'"
+                    cur.execute("""SELECT 1 FROM information_schema.columns
+                                   WHERE table_name='assignment' AND column_name='deadline_at'""")
+                    dl_col = "deadline_at" if cur.fetchone() is not None else "NULL::timestamptz"
                     cur.execute(
                         f"""SELECT assignment_id, course_id, title, question_set_id,
-                                  config, status, created_by, created_at, {type_col}
+                                  config, status, created_by, created_at, {type_col}, {dl_col}
                            FROM assignment WHERE assignment_id = %s::uuid""",
                         (assignment_id,),
                     )
@@ -5351,9 +5364,80 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     "created_by": row[6],
                     "created_at": row[7].isoformat() if row[7] else None,
                     "assignment_type": row[8] or "assignment",
+                    "deadline_at": row[9].isoformat() if row[9] else None,
                     # Org UI flag: does the student exam render the probe before TTS audio.
                     "text_first": get_text_first(repo, caller.org_id),
                 }
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
+    @app.post(R.ASSIGNMENT_SETTINGS)
+    def update_assignment_settings(
+        assignment_id: str,
+        req: "AssignmentSettingsRequest",
+        x_org_name: str = Header(...),
+        x_user_id: str = Header("operator"),
+        x_role: str = Header("professor"),
+    ):
+        """Set a check's deadline window, time limit, and attempts (P-S-4.1).
+
+        Persists to the assignment (survives logout) and applies to students: the
+        deadline drives the scheduler (digest / auto-submit / reminders) and the time
+        limit + attempts live in config. deadline_at accepts an ISO-8601 string or
+        null to clear it."""
+        import json as _json
+        from datetime import datetime as _dt
+
+        def _do():
+            d = deps(); repo = _request_repo(d)
+            try:
+                api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
+                caller = api.caller_for_org(x_user_id, x_role, x_org_name)
+                if caller.role != Role.PROFESSOR:
+                    raise AuthorizationError("professor role required")
+                repo.set_tenant(caller.org_id)
+
+                with repo.conn.cursor() as cur:
+                    cur.execute("SELECT config FROM assignment WHERE assignment_id = %s::uuid",
+                                (assignment_id,))
+                    crow = cur.fetchone()
+                    if not crow:
+                        raise AuthorizationError("assignment not found")
+                    config = crow[0] if isinstance(crow[0], dict) else _json.loads(crow[0] or "{}")
+
+                    # Merge the config knobs that were provided (None = leave as-is).
+                    if req.time_limit_minutes is not None:
+                        config["time_limit_minutes"] = req.time_limit_minutes
+                    if req.max_attempts is not None:
+                        config["max_attempts"] = req.max_attempts
+
+                    # Parse / clear the deadline. "" or null clears it.
+                    set_deadline = "deadline_at" in req.model_fields_set
+                    deadline_val = None
+                    if set_deadline and req.deadline_at:
+                        try:
+                            deadline_val = _dt.fromisoformat(req.deadline_at.replace("Z", "+00:00"))
+                        except ValueError:
+                            return {"status": "error", "message": "deadline_at must be ISO-8601"}
+
+                    try:
+                        if set_deadline:
+                            cur.execute(
+                                "UPDATE assignment SET config = %s::jsonb, deadline_at = %s WHERE assignment_id = %s::uuid",
+                                (_json.dumps(config), deadline_val, assignment_id))
+                        else:
+                            cur.execute(
+                                "UPDATE assignment SET config = %s::jsonb WHERE assignment_id = %s::uuid",
+                                (_json.dumps(config), assignment_id))
+                    except Exception:
+                        repo.conn.rollback()
+                        return {"status": "error", "message": "deadline_at column not present — run migration_031."}
+                repo.conn.commit()
+                return {"status": "ok",
+                        "deadline_at": deadline_val.isoformat() if deadline_val else None,
+                        "time_limit_minutes": config.get("time_limit_minutes"),
+                        "max_attempts": config.get("max_attempts")}
             finally:
                 _release_repo(d, repo)
         return _guard(deps, _do)
