@@ -51,6 +51,7 @@ from backend.app.concept_graph import (
     snapshot_course_graph, syllabus_version_ids,
 )
 from backend.app.graph_curation import apply_curation
+from backend.app import question_sources as _qsrc
 from backend.app.performance import aggregate_performance
 from backend.db.postgres import PostgresRepository
 from backend.app import course_access as _ca
@@ -1890,6 +1891,11 @@ class CourseMemberAddRequest(BaseModel):
     role: str = Field(default="instructor", pattern="^(instructor|gsi)$")
 
 
+class MaterialOrderRequest(BaseModel):
+    """PUT body: the course's material ids in the desired display order (UX only)."""
+    material_ids: List[str] = Field(..., min_length=1, max_length=1000)
+
+
 class EnrollRequest(BaseModel):
     """POST body to enroll students by email (single or CSV-parsed list)."""
     emails: List[str] = Field(default_factory=list)
@@ -2131,6 +2137,36 @@ def _register_course_ops(app: FastAPI, deps) -> None:
                     _ca.remove_member(cur, caller, course_id, app_user_id)
                 repo.conn.commit()
                 return {"removed": app_user_id}
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
+    # ── Materials display order (professor UX only; never read by graph code) ──
+    @app.put(R.COURSE_MATERIALS_ORDER)
+    def set_course_materials_order(course_id: str, req: MaterialOrderRequest,
+                                   x_org_name: str = Header(...),
+                                   x_user_id: str = Header("operator"),
+                                   x_role: str = Header("professor")):
+        """Persist the professor's order for the uploaded-materials list. Every id
+        must be a UUID of a material in THIS course and appear once (400 otherwise);
+        sort_order = index, written in one statement. Returns the stored order."""
+        import uuid as _uuid
+
+        def _do():
+            d = deps(); repo = _request_repo(d)
+            try:
+                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id)
+                ids = []
+                for raw in req.material_ids:
+                    ids.append(str(_uuid.UUID(str(raw))))  # malformed -> ValueError -> 400
+                if len(set(ids)) != len(ids):
+                    raise ValueError("duplicate material id")
+                owned = {str(m.material_id) for m in repo.list_materials(course_id)}
+                if any(mid not in owned for mid in ids):
+                    raise ValueError("material does not belong to this course")
+                repo.set_material_display_order(course_id, ids)
+                return {"material_ids": ids}
             finally:
                 _release_repo(d, repo)
         return _guard(deps, _do)
@@ -3936,7 +3972,8 @@ class UpdateAssignmentRequest(BaseModel):
     scope_concepts: Optional[List[str]] = None
 
 
-def _build_question_dicts(settings, *, concepts, chunks, difficulty, domain, count):
+def _build_question_dicts(settings, *, concepts, chunks, difficulty, domain, count,
+                          chunk_ids=None):
     """Author `count` oral-exam questions for the given concepts + chunks via
     Bedrock and parse them into question dicts — NO DB writes.
 
@@ -3945,8 +3982,13 @@ def _build_question_dicts(settings, *, concepts, chunks, difficulty, domain, cou
     from the per-concept banks (see exam_questions/assemble_questions). The QG test
     bench now grades that bank path, not this prompt.
 
+    `chunk_ids` (optional, parallel to `chunks`): when given, each excerpt is
+    tagged [S1], [S2]... in the prompt and the model cites the ones it used; the
+    cited chunk ids come back as `source_chunks` (professor-only provenance).
+
     Returns a list of dicts:
-      {question_id, topic, question, difficulty, concept_ids, expected_path}
+      {question_id, topic, question, difficulty, concept_ids, expected_path,
+       source_chunks}
     """
     import json as _json, uuid as _uuid  # noqa: F401  (uuid used for ids)
 
@@ -3958,7 +4000,14 @@ def _build_question_dicts(settings, *, concepts, chunks, difficulty, domain, cou
             for c in concepts
         )
 
-    combined_chunks = "\n\n---\n\n".join(chunks[:MAX_CHUNKS_FOR_GENERATION])
+    used_chunks = list(chunks[:MAX_CHUNKS_FOR_GENERATION])
+    cite = bool(chunk_ids) and len(chunk_ids) >= len(used_chunks)
+    used_ids = list(chunk_ids[:len(used_chunks)]) if cite else []
+    if cite:
+        combined_chunks = "\n\n---\n\n".join(
+            f"[S{i + 1}]\n{t}" for i, t in enumerate(used_chunks))
+    else:
+        combined_chunks = "\n\n---\n\n".join(used_chunks)
 
     difficulty_guidance = {
         "recall": (
@@ -4026,8 +4075,10 @@ def _build_question_dicts(settings, *, concepts, chunks, difficulty, domain, cou
         '"explanation": "1 sentence explaining the causal mechanism"}] '
         "-- the causal links between concepts that must be ARTICULATED,\n"
         '  "extensions": [{"label": "concept", "connection": "how this extends beyond the base expected path"}] '
-        "-- 1-3 bonus concepts for students who go deeper}\n\n"
-        'Return format: {"questions": [...]}'
+        "-- 1-3 bonus concepts for students who go deeper}\n"
+        + ('- "sources": the excerpt tags (e.g. ["S2", "S5"]) the question is drawn from\n'
+           if cite else "")
+        + '\nReturn format: {"questions": [...]}'
     )
 
     data = call_bedrock(
@@ -4048,8 +4099,27 @@ def _build_question_dicts(settings, *, concepts, chunks, difficulty, domain, cou
             "difficulty": q.get("difficulty", difficulty),
             "concept_ids": q.get("concept_ids", [topic]),
             "expected_path": q.get("expected_path", {}),
+            "source_chunks": _qsrc.map_cited_sources(q.get("sources"), used_ids) if cite else [],
         })
     return out
+
+
+def _attach_question_sources(repo, course_id, items, **kw):
+    """Set item["sources"] (file name + slide/page) on each question dict, in one
+    batched lookup. STAFF-ONLY: call only on professor/admin payloads. Best
+    effort — provenance never fails the request (falls back to [])."""
+    try:
+        with repo.conn.cursor() as cur:
+            _qsrc.attach_sources(cur, course_id, items, **kw)
+    except Exception as exc:  # noqa: BLE001 - display-only metadata
+        logger.warning("question source lookup failed: %s", exc)
+        try:
+            repo.conn.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        for it in items:
+            it.setdefault("sources", [])
+    return items
 
 
 def _read_session_overrides(repo, session_id):
@@ -4205,16 +4275,20 @@ def _register_questions(app: FastAPI, deps) -> None:
                     if req.material_version_ids:
                         # Cast the array: the ids arrive as strings and the column is uuid.
                         cur.execute(
-                            "SELECT text FROM chunk WHERE course_id = %s "
+                            "SELECT text, chunk_id::text FROM chunk WHERE course_id = %s "
                             "AND material_version_id = ANY(%s::uuid[]) ORDER BY chunk_index",
                             (course_id, [str(v) for v in req.material_version_ids]),
                         )
                     else:
                         cur.execute(
-                            "SELECT text FROM chunk WHERE course_id = %s ORDER BY chunk_index",
+                            "SELECT text, chunk_id::text FROM chunk WHERE course_id = %s ORDER BY chunk_index",
                             (course_id,),
                         )
-                    chunks = [row[0] for row in cur.fetchall()]
+                    chunk_rows = cur.fetchall()
+                    chunks = [row[0] for row in chunk_rows]
+                    # Parallel ids so the model can cite excerpts -> source_chunks
+                    # (professor-only provenance: file + slide/page).
+                    chunk_ids = [row[1] if len(row) > 1 else None for row in chunk_rows]
 
                 if not chunks and not concepts:
                     return {"status": "error",
@@ -4225,6 +4299,7 @@ def _register_questions(app: FastAPI, deps) -> None:
                 stored_questions = _build_question_dicts(
                     settings, concepts=concepts, chunks=chunks,
                     difficulty=req.difficulty, domain=req.domain, count=req.count,
+                    chunk_ids=chunk_ids,
                 )
 
                 insert_params = []
@@ -4238,6 +4313,7 @@ def _register_questions(app: FastAPI, deps) -> None:
                         sq["question_id"], course_id, caller.org_id,
                         _json.dumps(sq["concept_ids"]), sq["question"],
                         "oral", difficulty_json, caller.user_id,
+                        _json.dumps(sq.get("source_chunks") or []),
                         _json.dumps(sq["expected_path"]),
                     ))
 
@@ -4251,7 +4327,7 @@ def _register_questions(app: FastAPI, deps) -> None:
                                     question_type, difficulty, status, created_by, source_chunks,
                                     expected_path)
                                    VALUES (%s::uuid, %s::uuid, %s::uuid, %s::jsonb, %s,
-                                           %s, %s::jsonb, 'draft', %s, '[]'::jsonb,
+                                           %s, %s::jsonb, 'draft', %s, %s::jsonb,
                                            %s::jsonb)""",
                                 insert_params,
                             )
@@ -4265,7 +4341,7 @@ def _register_questions(app: FastAPI, deps) -> None:
                                        (question_id, course_id, org_id, concept_ids, text,
                                         question_type, difficulty, status, created_by, source_chunks)
                                        VALUES (%s::uuid, %s::uuid, %s::uuid, %s::jsonb, %s,
-                                               %s, %s::jsonb, 'draft', %s, '[]'::jsonb)""",
+                                               %s, %s::jsonb, 'draft', %s, %s::jsonb)""",
                                     fallback_params,
                                 )
 
@@ -4330,6 +4406,7 @@ def _register_questions(app: FastAPI, deps) -> None:
                 variant["title"] = variant["title"].split(" · ")[0]
                 variant["angle_label"] = None
                 variant["questions"] = assemble_questions(variant["distribution"], banks)
+                _attach_question_sources(repo, course_id, variant["questions"])
                 return {"status": "completed", "concept_count": len(simple),
                         "variants": [variant], "needs_rebuild": needs_rebuild}
             finally:
@@ -4387,6 +4464,7 @@ def _register_questions(app: FastAPI, deps) -> None:
                 variant["title"] = variant["title"].split(" · ")[0]
                 variant["angle_label"] = None
                 variant["questions"] = assemble_questions(variant["distribution"], banks)
+                _attach_question_sources(repo, course_id, variant["questions"])
                 return {"status": "completed", "concept_count": len(simple),
                         "variants": [variant], "regenerated": True}
             finally:
@@ -4761,7 +4839,8 @@ def _register_questions(app: FastAPI, deps) -> None:
 
                 points_col = ", points" if has_points else ""
                 sql = f"""SELECT question_id, course_id, concept_ids, text,
-                                question_type, difficulty, status, created_by, created_at{points_col}
+                                question_type, difficulty, status, created_by, created_at{points_col},
+                                source_chunks
                          FROM question
                          WHERE course_id = %s"""
                 params = [course_id]
@@ -4791,7 +4870,14 @@ def _register_questions(app: FastAPI, deps) -> None:
                         "created_at": r[8].isoformat() if r[8] else None,
                         "points": r[9] if has_points and len(r) > 9 else 1,
                     }
+                    q_data["_source_chunks"] = r[-1] if len(r) > (10 if has_points else 9) else []
                     questions.append(q_data)
+
+                # Staff-only route (_require_course_reader above): where each
+                # question came from (file + slide/page). One batched lookup.
+                _attach_question_sources(repo, course_id, questions, chunks_key="_source_chunks")
+                for q_data in questions:
+                    q_data.pop("_source_chunks", None)
 
                 return {"questions": questions, "total": len(questions)}
             finally:
@@ -4830,7 +4916,8 @@ def _register_questions(app: FastAPI, deps) -> None:
                 with repo.conn.cursor() as cur:
                     cur.execute(
                         """SELECT question_id, course_id, concept_ids, text,
-                                  question_type, difficulty, status, created_by, created_at
+                                  question_type, difficulty, status, created_by, created_at,
+                                  source_chunks
                            FROM question WHERE question_id = %s""",
                         (question_id,),
                     )
@@ -4840,7 +4927,7 @@ def _register_questions(app: FastAPI, deps) -> None:
                     raise AuthorizationError("question not found")
 
                 diff_data = row[5] if isinstance(row[5], dict) else _json.loads(row[5]) if row[5] else {}
-                return {
+                out = {
                     "question_id": str(row[0]),
                     "course_id": str(row[1]),
                     "concept_ids": row[2] if isinstance(row[2], list) else _json.loads(row[2]) if row[2] else [],
@@ -4850,7 +4937,12 @@ def _register_questions(app: FastAPI, deps) -> None:
                     "status": row[6],
                     "created_by": row[7],
                     "created_at": row[8].isoformat() if row[8] else None,
+                    "_source_chunks": row[9] if len(row) > 9 else [],
                 }
+                # Staff-only (students denied above): file + slide/page provenance.
+                _attach_question_sources(repo, out["course_id"], [out], chunks_key="_source_chunks")
+                out.pop("_source_chunks", None)
+                return out
             finally:
                 _release_repo(d, repo)
         return _guard(deps, _do)
@@ -5378,7 +5470,8 @@ def _register_delivery(app: FastAPI, deps) -> None:
 
                 with repo.conn.cursor() as cur:
                     cur.execute(
-                        """SELECT q.question_id, q.text, q.concept_ids, qsm.position
+                        """SELECT q.question_id, q.text, q.concept_ids, qsm.position,
+                                  q.source_chunks
                            FROM question_set_membership qsm
                            JOIN question q ON q.question_id = qsm.question_id
                            WHERE qsm.question_set_id = %s::uuid
@@ -5388,6 +5481,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     qrows = cur.fetchall()
 
                 questions = []
+                prov = []
                 for qr in qrows:
                     concept_ids = qr[2] if isinstance(qr[2], list) else []
                     questions.append({
@@ -5396,6 +5490,13 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         "text": qr[1],
                         "index": qr[3],
                     })
+                    prov.append({"concept_ids": concept_ids,
+                                 "source_chunks": qr[4] if len(qr) > 4 else []})
+                # Professor-only route (role checked above). Feeds the builder's
+                # continue-draft view; the student-view preview page ignores it.
+                _attach_question_sources(repo, str(arow[0]), prov)
+                for q, p in zip(questions, prov):
+                    q["sources"] = p["sources"]
 
                 # Case materials — mirror ASSIGNMENT_CASE (only when case-based).
                 case_materials = []
@@ -7011,7 +7112,8 @@ def _register_evaluation(app: FastAPI, deps) -> None:
                         """SELECT e.turn_id, e.eds_score, e.eds_bucket,
                                   e.raw_llm_output, e.eds_components,
                                   st.turn_index, st.sub_turn_index,
-                                  st.student_answer, q.text
+                                  st.student_answer, q.text,
+                                  q.concept_ids, q.source_chunks
                            FROM evaluation e
                            JOIN session_turn st ON st.turn_id = e.turn_id
                            LEFT JOIN question q ON q.question_id = st.question_id
@@ -7052,6 +7154,16 @@ def _register_evaluation(app: FastAPI, deps) -> None:
                         "rationale": _threshold_rationale(score, er[2], comp, fb),
                         "has_audio": False,
                     })
+
+                # Question provenance (file + slide/page) — PROFESSOR view only;
+                # a student reading their own released grade never gets it.
+                if caller.role == Role.PROFESSOR:
+                    prov = [{"concept_ids": er[9] if len(er) > 9 else [],
+                             "source_chunks": er[10] if len(er) > 10 else []}
+                            for er in eval_rows]
+                    _attach_question_sources(repo, str(srow[3]), prov)
+                    for e, p in zip(evaluations, prov):
+                        e["question_sources"] = p["sources"]
 
                 # Mark turns that have a stored audio clip (guarded: audio_key is
                 # migration_028; absent on an un-migrated DB → no audio).

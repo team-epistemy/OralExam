@@ -5,6 +5,7 @@ import { Loader2, CheckCircle, GraduationCap, Copy, Check, Pencil, Trash2, Refre
 import { get, post } from '../../api/client';
 import { buildExam, regenerateExam, assignExam, updateAssignment, publishAssignment, discardDraft, getAssignmentPreview, type ExamVariantQuestion, type AssignmentType } from '../../api/exam';
 import { Breadcrumbs } from '../../components/Breadcrumbs';
+import QuestionSourceLine from '../../components/QuestionSourceLine';
 import { useToast } from '../../components/Toast';
 import { listMaterials } from '../../api/materials';
 import { getSyllabus } from '../../api/courses';
@@ -122,7 +123,7 @@ export default function CreateAssignment() {
     setAssignmentType(draftData.assignment_type || 'assignment');
     setIncludeCase(!!draftData.include_case);
     setPreviewQuestions(
-      (draftData.questions || []).map((q) => ({ topic: q.topic || 'General', concept_id: '', q: q.text })),
+      (draftData.questions || []).map((q) => ({ topic: q.topic || 'General', concept_id: '', q: q.text, sources: q.sources })),
     );
     setEditingDraftId(draftParam);
     setInPreview(true);
@@ -641,7 +642,10 @@ export default function CreateAssignment() {
                         autoFocus
                       />
                     ) : (
-                      <p className="text-sm text-gray-800">{q.q}</p>
+                      <>
+                        <p className="text-sm text-gray-800">{q.q}</p>
+                        <QuestionSourceLine sources={q.sources} />
+                      </>
                     )}
                   </div>
                 </div>

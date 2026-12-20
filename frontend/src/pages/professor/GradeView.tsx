@@ -3,7 +3,8 @@ import { useParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
 import { Users, BarChart3, CheckCircle2, ChevronDown, ChevronUp, X, Save, Loader2, AlertTriangle } from 'lucide-react';
 import { get, post } from '../../api/client';
-import { getTurnAudio } from '../../api/exam';
+import { getTurnAudio, type QuestionSource } from '../../api/exam';
+import QuestionSourceLine from '../../components/QuestionSourceLine';
 import { Breadcrumbs } from '../../components/Breadcrumbs';
 import { useToast } from '../../components/Toast';
 import { Volume2 } from 'lucide-react';
@@ -86,6 +87,7 @@ interface TurnEvaluation {
   turn_index: number;
   sub_turn_index?: number;
   question_text?: string;
+  question_sources?: QuestionSource[];   // professor-only provenance
   student_answer?: string;
   eds_score: number;
   eds_bucket: string;
@@ -151,6 +153,7 @@ function groupByQuestion(evals: TurnEvaluation[]) {
       return {
         turn_index,
         question_text: attempts.find((a) => a.question_text)?.question_text || '',
+        question_sources: attempts.find((a) => a.question_sources?.length)?.question_sources,
         eds_score: best.eds_score,
         eds_bucket: best.eds_bucket,
         // Any attempt the examiner flagged as a likely speech-to-text error.
@@ -416,7 +419,10 @@ function SessionDetail({
             {groupByQuestion(sessionGrade.evaluations).map((group) => (
               <div key={group.turn_index} className="bg-white rounded-lg border border-gray-100 p-4">
                 <div className="flex items-start justify-between gap-3 mb-2">
-                  <p className="text-sm font-medium text-gray-900">Q{group.turn_index + 1}. {group.question_text || 'Question'}</p>
+                  <div className="min-w-0">
+                    <p className="text-sm font-medium text-gray-900">Q{group.turn_index + 1}. {group.question_text || 'Question'}</p>
+                    <QuestionSourceLine sources={group.question_sources} />
+                  </div>
                   <div className="flex items-center gap-2 flex-shrink-0">
                     {group.transcription_suspect && (
                       <span className="inline-flex items-center gap-1 text-xs font-medium whitespace-nowrap px-2 py-0.5 rounded bg-amber-50 text-amber-700 border border-amber-200"

@@ -118,6 +118,19 @@ class InMemoryRepository:
         return [m for m in self._materials.values()
                 if m.course_id == course_id and self._visible(m.org_id)]
 
+    def material_display_order(self, course_id: str) -> List[str]:
+        mats = self.list_materials(course_id)
+        mats.sort(key=lambda m: (m.sort_order is None, m.sort_order or 0,
+                                 m.created_at, m.material_id))
+        return [m.material_id for m in mats]
+
+    def set_material_display_order(self, course_id: str, material_ids: List[str]) -> None:
+        for i, mid in enumerate(material_ids):
+            mat = self._materials.get(mid)
+            if mat and mat.course_id == course_id:
+                self._guard(mat.org_id)
+                mat.sort_order = i
+
     def _visible(self, org_id: str) -> bool:
         return self._org is None or org_id == self._org
 

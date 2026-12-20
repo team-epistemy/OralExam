@@ -149,6 +149,29 @@ class PostgresRepository:
             " current_version_id FROM material WHERE course_id=%s", (course_id,))
         return [self._material_from_row(r) for r in rows]
 
+    def material_display_order(self, course_id: str) -> List[str]:
+        """Material ids in professor-chosen display order: sort_order first
+        (never-reordered rows last), then oldest first. UX only — list_materials
+        (used by graph/ingest code) is deliberately left unordered/unchanged."""
+        rows = self._all(
+            "SELECT material_id FROM material WHERE course_id=%s"
+            " ORDER BY sort_order NULLS LAST, created_at, material_id", (course_id,))
+        return [str(r[0]) for r in rows]
+
+    def set_material_display_order(self, course_id: str, material_ids: List[str]) -> None:
+        """sort_order = position in `material_ids`, in one statement/transaction."""
+        try:
+            with self.conn.cursor() as cur:
+                cur.execute(
+                    "UPDATE material m SET sort_order = v.ord - 1, updated_at = NOW()"
+                    " FROM unnest(%s::uuid[]) WITH ORDINALITY AS v(id, ord)"
+                    " WHERE m.material_id = v.id AND m.course_id = %s",
+                    (list(material_ids), course_id))
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+
     def set_current_version(self, material_id: str, version_id: str) -> None:
         with self.conn.cursor() as cur:
             cur.execute("UPDATE material SET current_version_id=%s, updated_at=NOW()"

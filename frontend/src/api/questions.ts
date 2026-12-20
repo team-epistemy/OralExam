@@ -1,4 +1,5 @@
 import { get, post, put } from './client';
+import type { QuestionSource } from './exam';
 
 export interface Question {
   question_id: string;
@@ -11,6 +12,7 @@ export interface Question {
   question_type: string;
   created_by: string;
   created_at: string;
+  sources?: QuestionSource[];   // professor-only provenance (file + slide/page)
   // Legacy aliases
   id?: string;
   topic?: string;

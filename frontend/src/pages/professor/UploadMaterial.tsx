@@ -30,7 +30,7 @@ export default function UploadMaterial() {
   // view shows only the upload progress, not the pipeline status.
   const uploadedIdsRef = useRef<string[]>([]);
 
-  const MAX_BATCH = 10; // upload up to 10 files at once; each becomes its own material
+  const MAX_BATCH = 25; // upload up to 25 files at once; each becomes its own material
 
   const handleFilesSelected = async (files: File[]) => {
     if (files.length === 0 || !courseName.trim()) return;
