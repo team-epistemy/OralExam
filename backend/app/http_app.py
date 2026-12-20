@@ -5079,12 +5079,19 @@ class AnswerAudioUrlRequest(BaseModel):
 # with arbitrary keys; a browser can only DETECT these, never block them.
 _INTEGRITY_EVENTS = frozenset({
     "tab_hidden", "window_blur", "paste", "copy", "context_menu", "fullscreen_exit",
+    "navigate_away",   # left the portal to another site (S-C-4.2)
 })
+
+# How many distinct off-portal destinations to retain per session (most recent).
+_NAVIGATE_DEST_CAP = 20
 
 
 class IntegrityEventRequest(BaseModel):
     """POST body to record one client-side integrity event for a session."""
     event: str = Field(..., max_length=32)
+    # Optional context — e.g. the destination URL for a navigate_away event, where
+    # the browser exposes it. Stored (capped, de-duped) for professor review.
+    detail: Optional[str] = Field(default=None, max_length=512)
 
 
 def _register_delivery(app: FastAPI, deps) -> None:
@@ -6638,17 +6645,38 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     raise AuthorizationError("session not found")
                 if srow[0] != caller.user_id:
                     raise AuthorizationError("not your session")
-                # Atomic jsonb counter increment; guarded for an un-migrated DB.
+                import json as _json
                 try:
-                    with repo.conn.cursor() as cur:
-                        cur.execute(
-                            """UPDATE exam_session
-                               SET integrity_flags = jsonb_set(
-                                   COALESCE(integrity_flags, '{}'::jsonb),
-                                   %s::text[],
-                                   to_jsonb(COALESCE((integrity_flags->>%s)::int, 0) + 1))
-                               WHERE session_id = %s::uuid""",
-                            ([event], event, session_id))
+                    if event == "navigate_away":
+                        # Count + remember the destination (where the browser exposed
+                        # it). Read-modify-write so the capped, de-duped list stays
+                        # most-recent-last; per-session, so no contention in practice.
+                        dest = (req.detail or "").strip()[:500]
+                        with repo.conn.cursor() as cur:
+                            cur.execute(
+                                "SELECT COALESCE(integrity_flags, '{}'::jsonb) FROM exam_session WHERE session_id = %s::uuid",
+                                (session_id,))
+                            raw = cur.fetchone()[0]
+                            flags = raw if isinstance(raw, dict) else _json.loads(raw or "{}")
+                            flags["navigate_away"] = int(flags.get("navigate_away", 0) or 0) + 1
+                            if dest:
+                                dl = [d for d in (flags.get("navigate_destinations") or []) if d != dest]
+                                dl.append(dest)
+                                flags["navigate_destinations"] = dl[-_NAVIGATE_DEST_CAP:]
+                            cur.execute(
+                                "UPDATE exam_session SET integrity_flags = %s::jsonb WHERE session_id = %s::uuid",
+                                (_json.dumps(flags), session_id))
+                    else:
+                        # Atomic jsonb counter increment for the simple event types.
+                        with repo.conn.cursor() as cur:
+                            cur.execute(
+                                """UPDATE exam_session
+                                   SET integrity_flags = jsonb_set(
+                                       COALESCE(integrity_flags, '{}'::jsonb),
+                                       %s::text[],
+                                       to_jsonb(COALESCE((integrity_flags->>%s)::int, 0) + 1))
+                                   WHERE session_id = %s::uuid""",
+                                ([event], event, session_id))
                     repo.conn.commit()
                 except Exception:
                     repo.conn.rollback()  # column missing (pre-migration_029)

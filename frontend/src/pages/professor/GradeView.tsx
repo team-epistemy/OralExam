@@ -43,7 +43,7 @@ interface SessionSummary {
   overall_eds: number | null;
   completed_at: string | null;
   anonymized?: boolean;
-  integrity_flags?: Record<string, number>;
+  integrity_flags?: Record<string, number | string[]>;
   concept_summary?: string;                 // P-P-3.1: "Strong on X; needs work on Y."
   mastery_band?: string;
   weak_topics?: string[];
@@ -53,14 +53,22 @@ interface SessionSummary {
 const INTEGRITY_LABELS: Record<string, string> = {
   tab_hidden: 'tab-switch', window_blur: 'left window', paste: 'paste',
   copy: 'copy', context_menu: 'right-click', fullscreen_exit: 'left fullscreen',
+  navigate_away: 'left the portal',
 };
-function integritySummary(flags?: Record<string, number>): string {
+// integrity_flags holds numeric counters plus navigate_destinations (a string[]).
+type IntegrityFlags = Record<string, number | string[]>;
+function integritySummary(flags?: IntegrityFlags): string {
   if (!flags) return '';
   const parts = Object.entries(flags)
-    .filter(([, n]) => n > 0)
+    .filter((e): e is [string, number] => typeof e[1] === 'number' && e[1] > 0)
     .sort((a, b) => b[1] - a[1])
     .map(([k, n]) => `${n} ${INTEGRITY_LABELS[k] || k}${n > 1 && !/s$/.test(INTEGRITY_LABELS[k] || k) ? 's' : ''}`);
   return parts.join(' · ');
+}
+// Off-portal destinations logged during the exam (S-C-4.2), for professor review.
+function navigateDestinations(flags?: IntegrityFlags): string[] {
+  const d = flags?.['navigate_destinations'];
+  return Array.isArray(d) ? d : [];
 }
 
 interface AssignmentDetail {
@@ -411,6 +419,12 @@ function SessionRow({
                   title="Client-side integrity signals during the exam — detection only, review in context.">
               <AlertTriangle className="w-3 h-3" /> {integritySummary(session.integrity_flags)}
             </span>
+          )}
+          {navigateDestinations(session.integrity_flags).length > 0 && (
+            <p className="mt-0.5 text-[11px] text-amber-700/80 break-all"
+               title="Off-portal destinations logged during the exam (where the browser exposed them).">
+              left to: {navigateDestinations(session.integrity_flags).join(', ')}
+            </p>
           )}
         </td>
         <td className="px-5 py-3">{statusBadge(session.status)}</td>

@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useMutation } from '@tanstack/react-query';
-import { Send, Loader2, CheckCircle, ChevronLeft, ChevronRight, Clock, Mic, Volume2, VolumeX, BookOpen, MessageSquare } from 'lucide-react';
+import { Send, Loader2, CheckCircle, ChevronLeft, ChevronRight, Clock, Mic, Volume2, VolumeX, BookOpen, MessageSquare, AlertTriangle } from 'lucide-react';
 import { downloadTranscriptPdf, examTranscript } from '../../transcript';
 import { typeNoun, typeNounLower } from '../../assignmentType';
 import { startExamSession, submitAnswer, getSessionStatus, completeSession, getAssignmentCase, publishAssignment, discardDraft, getAnswerAudioUrl, uploadAnswerAudio, recordIntegrityEvent, type IntegrityEvent } from '../../api/exam';
@@ -862,32 +862,60 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
     if (!ok) setPersistWarning(true);
   }, [assignmentId, sessionId, questions, qData, current, phase, startTime, durationMinutes, preview]);
 
+  // When the student leaves the exam tab and comes back, we block the exam behind
+  // a notice until they acknowledge (S-C-4.1). awayCountRef tracks how many times.
+  const [showAwayNotice, setShowAwayNotice] = useState(false);
+  const awayCountRef = useRef(0);
+
   // ── Exam integrity logging (detect-and-flag) ───────────────────────────────
   // Authenticated exams only, during the attempt: report tab switches, window
-  // blur, paste/copy, context-menu, and fullscreen-exit so the professor can see
-  // them in GradeView. Detection only — a browser can't block other apps — and
-  // non-punitive. Each event type is throttled so a flurry counts once.
+  // blur, paste/copy, context-menu, fullscreen-exit, and off-portal navigation so
+  // the professor can see them in GradeView. Detection only — a browser can't stop
+  // other apps — and non-punitive. Each event type is throttled so a flurry counts
+  // once. On returning from a tab-switch we also notify the student and block the
+  // exam behind an overlay until they acknowledge (S-C-4.1).
   useEffect(() => {
     if (preview || isDemo || !sessionId || phase !== 'taking') return;
     const last: Record<string, number> = {};
-    const report = (event: IntegrityEvent) => {
+    const report = (event: IntegrityEvent, detail?: string) => {
       const now = Date.now();
       if (last[event] && now - last[event] < 2000) return;   // throttle per type
       last[event] = now;
-      void recordIntegrityEvent(sessionId, event).catch(() => {});
+      void recordIntegrityEvent(sessionId, event, detail).catch(() => {});
     };
-    const onVis = () => { if (document.hidden) report('tab_hidden'); };
+    let wasHidden = false;
+    const onVis = () => {
+      if (document.hidden) {
+        wasHidden = true;
+        report('tab_hidden');
+      } else if (wasHidden) {
+        wasHidden = false;
+        awayCountRef.current += 1;
+        setShowAwayNotice(true);   // block the exam on return until acknowledged
+      }
+    };
     const onBlur = () => report('window_blur');
     const onPaste = () => report('paste');
     const onCopy = () => report('copy');
     const onCtx = () => report('context_menu');
     const onFs = () => { if (!document.fullscreenElement) report('fullscreen_exit'); };
+    // Off-portal navigation: capture clicks on links that leave this origin and log
+    // the destination where the browser exposes it (S-C-4.2).
+    const onClick = (e: MouseEvent) => {
+      const a = (e.target as HTMLElement | null)?.closest?.('a[href]') as HTMLAnchorElement | null;
+      if (!a) return;
+      try {
+        const url = new URL(a.href, window.location.href);
+        if (url.origin !== window.location.origin) report('navigate_away', url.href);
+      } catch { /* non-URL href — ignore */ }
+    };
     document.addEventListener('visibilitychange', onVis);
     window.addEventListener('blur', onBlur);
     document.addEventListener('paste', onPaste);
     document.addEventListener('copy', onCopy);
     document.addEventListener('contextmenu', onCtx);
     document.addEventListener('fullscreenchange', onFs);
+    document.addEventListener('click', onClick, true);
     return () => {
       document.removeEventListener('visibilitychange', onVis);
       window.removeEventListener('blur', onBlur);
@@ -895,6 +923,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
       document.removeEventListener('copy', onCopy);
       document.removeEventListener('contextmenu', onCtx);
       document.removeEventListener('fullscreenchange', onFs);
+      document.removeEventListener('click', onClick, true);
     };
   }, [preview, isDemo, sessionId, phase]);
 
@@ -1598,6 +1627,29 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
 
   return (
     <div className="max-w-7xl mx-auto flex flex-col min-h-[80vh]">
+      {/* Left-the-exam notice (S-C-4.1): on returning from a tab/app switch, block
+          the exam until the student acknowledges. Detection only — non-punitive. */}
+      {showAwayNotice && !preview && !isDemo && (
+        <div className="fixed inset-0 z-50 bg-navy/80 backdrop-blur-sm flex items-center justify-center p-4"
+             role="alertdialog" aria-modal="true" aria-labelledby="away-title">
+          <div className="bg-white rounded-xl shadow-xl max-w-md w-full p-6 text-center">
+            <AlertTriangle className="w-10 h-10 text-amber-500 mx-auto mb-3" />
+            <h2 id="away-title" className="text-lg font-bold text-gray-900 mb-2">You left the exam</h2>
+            <p className="text-sm text-gray-600 mb-1">
+              Switching away from this tab during a check is recorded for your instructor.
+              Your answers are safe — please stay on this page until you finish.
+            </p>
+            {awayCountRef.current > 1 && (
+              <p className="text-xs text-amber-700 mb-1">This has happened {awayCountRef.current} times.</p>
+            )}
+            <button
+              onClick={() => setShowAwayNotice(false)}
+              className="mt-4 inline-flex items-center justify-center px-5 py-2 bg-navy text-white rounded-lg text-sm font-medium hover:bg-navy/90">
+              Return to exam
+            </button>
+          </div>
+        </div>
+      )}
       {preview && (
         <div className="flex items-center gap-2 bg-purple-50 border border-purple-200 text-purple-800 rounded-xl px-4 py-2.5 mb-3 text-sm">
           <span className="font-semibold">Preview</span>
