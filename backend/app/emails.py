@@ -34,13 +34,19 @@ def build_deadline_digest(assignment_title: str, completed: int, enrolled: int, 
     weakest topic — straight off ``aggregate_performance`` output (``agg``). Pure:
     returns ``{subject, body, completion_rate, class_average, weakest}`` with no I/O.
 
-    completion = completed / enrolled. class_average = mean of per-topic
-    ``avg_mastered`` over topics with enough evidence (None when none qualify).
-    weakest = ``agg['gaps'][0]`` when there are gaps, else the lowest-mastery topic;
-    None when the class is even or there are no graded topics.
+    completion = completed / enrolled, but ONLY when the roster is known and at least
+    as large as the completions; otherwise the count stands alone (no "26 of 0 (0%)").
+    class_average = mean of per-topic ``avg_mastered`` over topics with enough evidence
+    (None when none qualify). weakest = ``agg['gaps'][0]`` when there are gaps, else the
+    lowest-mastery topic; None when the class is even or there are no graded topics.
     """
     topics = agg.get("topics") or []
-    completion_rate = (completed / enrolled) if enrolled else 0.0
+
+    # A percentage only makes sense with a configured roster that covers the
+    # completions. With no roster (0) — e.g. anonymous/demo takers — or more
+    # completions than enrolled, report the count alone rather than a broken ratio.
+    roster_known = bool(enrolled) and enrolled >= completed
+    completion_rate = (completed / enrolled) if roster_known else None
 
     scored = [t for t in topics if not t.get("low_evidence")]
     avgs = [float(t.get("avg_mastered") or 0.0) for t in scored]
@@ -57,12 +63,23 @@ def build_deadline_digest(assignment_title: str, completed: int, enrolled: int, 
         weakest = None
     weakest_label = weakest.get("label") if weakest else None
 
-    subject = f"[{assignment_title}] deadline reached — {completed}/{enrolled} completed"
+    s = "" if completed == 1 else "s"
+    if roster_known:
+        subject = f"[{assignment_title}] deadline reached — {completed}/{enrolled} completed"
+        completion_line = f"  • Completion: {completed} of {enrolled} students ({_pct(completion_rate)})"
+    elif enrolled:
+        # More completions than the roster (e.g. unenrolled/demo takers counted).
+        subject = f"[{assignment_title}] deadline reached — {completed} completed"
+        completion_line = f"  • Completion: {completed} student{s} completed ({enrolled} on the roster)"
+    else:
+        # No roster configured for the course yet.
+        subject = f"[{assignment_title}] deadline reached — {completed} completed"
+        completion_line = f"  • Completion: {completed} student{s} completed (class roster not set up yet)"
 
     lines = [
         f"Your check \"{assignment_title}\" has reached its deadline. Quick summary:",
         "",
-        f"  • Completion: {completed} of {enrolled} students ({_pct(completion_rate)})",
+        completion_line,
         f"  • Class average: {_pct(class_average) if class_average is not None else 'not enough responses yet'}",
     ]
     if weakest_label:
@@ -76,7 +93,7 @@ def build_deadline_digest(assignment_title: str, completed: int, enrolled: int, 
     return {
         "subject": subject,
         "body": "\n".join(lines),
-        "completion_rate": round(completion_rate, 3),
+        "completion_rate": round(completion_rate, 3) if completion_rate is not None else None,
         "class_average": round(class_average, 3) if class_average is not None else None,
         "weakest": weakest_label,
     }

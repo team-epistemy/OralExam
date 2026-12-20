@@ -49,9 +49,25 @@ def test_digest_even_class_has_no_weakest():
 
 def test_digest_handles_zero_enrolled():
     d = build_deadline_digest("Check", completed=0, enrolled=0, agg=_agg([]))
-    assert d["completion_rate"] == 0.0
+    assert d["completion_rate"] is None
     assert d["class_average"] is None
-    assert "0 of 0" in d["body"]
+    assert "0 of 0" not in d["body"]
+    assert "roster not set up" in d["body"]
+
+
+def test_digest_completed_exceeds_roster_shows_count_not_broken_ratio():
+    # The live demo case: 26 completions, roster count 0 → never "26 of 0 (0%)".
+    topics = [{"label": "Bond Valuation", "pct_mastered": 0.27, "avg_mastered": 0.36, "low_evidence": False}]
+    d = build_deadline_digest("FinanceBasicConcepts", completed=26, enrolled=0,
+                              agg=_agg(topics, gaps=[topics[0]]))
+    assert d["completion_rate"] is None
+    assert "of 0" not in d["body"] and "0%" not in d["body"]
+    assert "26 students completed" in d["body"]
+    assert "26/0" not in d["subject"]
+    # A real-but-smaller roster: report the count plus the roster size, no bad %.
+    d2 = build_deadline_digest("FinanceBasicConcepts", completed=26, enrolled=20, agg=_agg(topics))
+    assert d2["completion_rate"] is None
+    assert "26 students completed (20 on the roster)" in d2["body"]
 
 
 def test_digest_falls_back_to_lowest_topic_when_no_gaps():
