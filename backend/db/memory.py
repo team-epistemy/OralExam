@@ -27,6 +27,8 @@ class InMemoryRepository:
         self._chunks: Dict[str, Chunk] = {}
         self._jobs: Dict[str, AsyncJob] = {}
         self._sessions: Dict[str, dict] = {}
+        # course_id -> {lowercased email: role}; mirrors the course_member table.
+        self._members: Dict[str, Dict[str, str]] = {}
         self._org: Optional[str] = None
 
     def set_tenant(self, org_id: str) -> None:
@@ -46,6 +48,13 @@ class InMemoryRepository:
         self._orgs[org.org_id] = org
         return org
 
+    def find_course(self, org_id: str, course_name: str) -> Optional[Course]:
+        """Look a course up by name WITHOUT creating it."""
+        for c in self._courses.values():
+            if c.org_id == org_id and c.course_name == course_name:
+                return c
+        return None
+
     def get_or_create_course(self, org_id: str, course_name: str,
                              created_by: Optional[str] = None) -> Course:
         for c in self._courses.values():
@@ -53,10 +62,22 @@ class InMemoryRepository:
                 return c
         course = Course(org_id=org_id, course_name=course_name, created_by=created_by)
         self._courses[course.course_id] = course
+        if created_by:
+            self.add_course_member(course.course_id, created_by, "instructor")
         return course
 
     def get_course(self, course_id: str) -> Optional[Course]:
         return self._courses.get(course_id)
+
+    def add_course_member(self, course_id: str, email: str, role: str = "instructor") -> None:
+        """Add (or re-role) a course member by email."""
+        self._members.setdefault(course_id, {})[email.strip().lower()] = role
+
+    def is_course_member(self, course_id: str, email: Optional[str]) -> bool:
+        """True if `email` (case-insensitive) is a member of the course."""
+        if not course_id or not email:
+            return False
+        return email.strip().lower() in self._members.get(course_id, {})
 
     def get_or_create_session(self, org_id: str, course_id: str,
                               session_id: Optional[str] = None,
@@ -96,6 +117,19 @@ class InMemoryRepository:
     def list_materials(self, course_id: str) -> List[Material]:
         return [m for m in self._materials.values()
                 if m.course_id == course_id and self._visible(m.org_id)]
+
+    def material_display_order(self, course_id: str) -> List[str]:
+        mats = self.list_materials(course_id)
+        mats.sort(key=lambda m: (m.sort_order is None, m.sort_order or 0,
+                                 m.created_at, m.material_id))
+        return [m.material_id for m in mats]
+
+    def set_material_display_order(self, course_id: str, material_ids: List[str]) -> None:
+        for i, mid in enumerate(material_ids):
+            mat = self._materials.get(mid)
+            if mat and mat.course_id == course_id:
+                self._guard(mat.org_id)
+                mat.sort_order = i
 
     def _visible(self, org_id: str) -> bool:
         return self._org is None or org_id == self._org

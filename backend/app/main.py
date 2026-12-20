@@ -208,9 +208,20 @@ def migrate() -> None:
             print(f"applying {migration_029.name} ...")
             cur.execute(migration_029.read_text())
 
-        # migrations 030/031 (course_member, material_sort_order) come from the
-        # co-instructors line and are added here when that merges; our payoff/
-        # scheduler migrations were renumbered to 032–034 to avoid the clash.
+        # Always apply migration_030 (course_member + creator backfill; idempotent)
+        migration_030 = db_dir / "migration_030_course_member.sql"
+        if migration_030.exists():
+            print(f"applying {migration_030.name} ...")
+            cur.execute(migration_030.read_text())
+
+        # Always apply migration_031 (material.sort_order for display order; idempotent)
+        migration_031 = db_dir / "migration_031_material_sort_order.sql"
+        if migration_031.exists():
+            print(f"applying {migration_031.name} ...")
+            cur.execute(migration_031.read_text())
+
+        # Our payoff/scheduler migrations, renumbered to 032–034 to sit after the
+        # co-instructors line's 030/031 (avoids the filename clash).
 
         # Always apply migration_032 (topic_flag table, P-P-4.1; idempotent)
         migration_032 = db_dir / "migration_032_topic_flag.sql"

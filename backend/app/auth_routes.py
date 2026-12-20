@@ -60,6 +60,66 @@ def _require(role: str, *allowed: str) -> None:
         raise HTTPException(status_code=403, detail="insufficient role")
 
 
+def _require_course_staff(pool, role: str, org_id: str, email: str,
+                          course_id: str | None) -> None:
+    """A professor may only enroll into / mint codes for a course they're staff on
+    (course_member). Platform admins keep org-wide reach. Runs BEFORE any Cognito
+    side effect so a denied call provisions nothing."""
+    if not course_id or role != Role.PROFESSOR.value:
+        return
+    import uuid
+    from backend.app import course_access
+    try:
+        uuid.UUID(str(course_id))
+    except ValueError:
+        raise HTTPException(status_code=403, detail="course not found or not accessible")
+    conn = pool.getconn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT set_config('app.org_id', %s, false)", (org_id,))
+            ok = course_access.course_role(cur, course_id, email) in course_access.FULL_ACCESS_ROLES
+        conn.rollback()
+    finally:
+        factory.return_connection_to_pool(pool, conn)
+    if not ok:
+        raise HTTPException(status_code=403, detail="course not found or not accessible")
+
+
+def _require_resettable_student(pool, role: str, org_id: str, caller_email: str,
+                                target_email: str) -> None:
+    """Gate 'reset & reveal' BEFORE touching Cognito. The target must be a STUDENT
+    account in the caller's org (never a professor/admin — that would be account
+    takeover), and a professor may only reset students enrolled in a course they're
+    staff on. Platform admins may reset any student in their org. 404 for every
+    denial so the route can't be used to probe which emails exist."""
+    deny = HTTPException(status_code=404, detail="no student account found for that email")
+    conn = pool.getconn()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SELECT set_config('app.org_id', %s, false)", (org_id,))
+            cur.execute("""SELECT 1 FROM auth.app_user
+                            WHERE lower(email) = lower(%s) AND org_id = %s::uuid
+                              AND role = 'student' LIMIT 1""", (target_email, org_id))
+            if not cur.fetchone():
+                raise deny
+            if role == Role.PROFESSOR.value:
+                cur.execute(
+                    """SELECT 1
+                         FROM course_member cm
+                         JOIN auth.app_user staff ON staff.id = cm.app_user_id
+                        WHERE lower(staff.email) = lower(%s)
+                          AND cm.course_id IN (
+                              SELECT ae.course_id FROM auth.enrollment ae
+                                JOIN auth.app_user s ON s.id = ae.app_user_id
+                               WHERE lower(s.email) = lower(%s))
+                        LIMIT 1""", (caller_email, target_email))
+                if not cur.fetchone():
+                    raise deny
+        conn.rollback()
+    finally:
+        factory.return_connection_to_pool(pool, conn)
+
+
 def _hash_code(code: str) -> str:
     return hashlib.sha256(code.encode()).hexdigest()
 
@@ -130,15 +190,24 @@ def register_auth_routes(app: FastAPI, deps) -> None:
         _require(x_role, Role.PROFESSOR.value, Role.PLATFORM_ADMIN.value)
         password = req.password or _temp_password()
         d = deps()
+        _require_course_staff(d["pool"], x_role, x_org_name, x_user_id, req.course_id)
         cognito = factory.build_cognito_config(d["settings"])
-        sub = cognito_admin_create(cognito["user_pool_id"], req.email,
-                                   cognito["region"], password)
+        # Never set a password on an account that already exists: that would let a
+        # professor take over any user (incl. another professor/admin) by email.
+        # Existing users are enrolled as-is; recovery goes through reset-password.
+        sub, created = cognito_provision_student(cognito["user_pool_id"], req.email,
+                                                 cognito["region"], password)
         pool = d["pool"]
         conn = pool.getconn()
         try:
             with conn.cursor() as cur:
                 cur.execute("SELECT set_config('app.org_id', %s, false)", (x_org_name,))
                 uid = insert_app_user(cur, sub, req.email, x_org_name, "student")
+                cur.execute("SELECT role FROM auth.app_user WHERE id = %s", (uid,))
+                if cur.fetchone()[0] != "student":
+                    conn.rollback()
+                    raise HTTPException(status_code=409,
+                                        detail="that email belongs to a staff account")
                 if req.course_id:
                     cur.execute(
                         """INSERT INTO auth.enrollment (app_user_id, course_id, org_id)
@@ -150,7 +219,8 @@ def register_auth_routes(app: FastAPI, deps) -> None:
             conn.commit()
         finally:
             factory.return_connection_to_pool(pool, conn)
-        return {"id": uid, "email": req.email, "role": "student", "password": password}
+        return {"id": uid, "email": req.email, "role": "student",
+                "password": password if created else None, "created": created}
 
     @app.post("/api/auth/students/reset-password")
     def reset_student_password(req: ResetPasswordRequest, x_org_name: str = Header(...),
@@ -167,6 +237,7 @@ def register_auth_routes(app: FastAPI, deps) -> None:
             raise HTTPException(status_code=400, detail="valid email required")
         password = _temp_password()
         d = deps()
+        _require_resettable_student(d["pool"], x_role, x_org_name, x_user_id, email)
         cognito = factory.build_cognito_config(d["settings"])
         try:
             cognito_reset_password(cognito["user_pool_id"], email,
@@ -202,6 +273,7 @@ def register_auth_routes(app: FastAPI, deps) -> None:
                 emails.append(e)
 
         d = deps()
+        _require_course_staff(d["pool"], x_role, x_org_name, x_user_id, req.course_id)
         cognito = factory.build_cognito_config(d["settings"])
         pool = d["pool"]
         results = []
@@ -234,7 +306,12 @@ def register_auth_routes(app: FastAPI, deps) -> None:
                                 (uid, req.course_id, x_org_name))
                             _mirror_public_enrollment(cur, x_org_name, req.course_id, email)
                         _audit(cur, "create_student", email, x_org_name, x_user_id)
-                conn.commit()
+                if skipped_role:
+                    # Don't persist the upsert for a staff account: it rewrote that
+                    # account's org_id/status to the caller's org.
+                    conn.rollback()
+                else:
+                    conn.commit()
                 if skipped_role:
                     results.append({"email": email, "status": "skipped",
                                     "error": f"already a {skipped_role} — not added as a student"})
@@ -265,6 +342,7 @@ def register_auth_routes(app: FastAPI, deps) -> None:
         code = secrets.token_urlsafe(9)
         d = deps()
         pool = d["pool"]
+        _require_course_staff(pool, x_role, x_org_name, x_user_id, req.course_id)
         conn = pool.getconn()
         try:
             with conn.cursor() as cur:

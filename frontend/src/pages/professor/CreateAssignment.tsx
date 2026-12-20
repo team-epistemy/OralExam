@@ -5,6 +5,7 @@ import { Loader2, CheckCircle, GraduationCap, Copy, Check, Pencil, Trash2, Refre
 import { get, post } from '../../api/client';
 import { buildExam, regenerateExam, assignExam, updateAssignment, publishAssignment, discardDraft, getAssignmentPreview, type ExamVariantQuestion, type AssignmentType } from '../../api/exam';
 import { Breadcrumbs } from '../../components/Breadcrumbs';
+import QuestionSourceLine from '../../components/QuestionSourceLine';
 import { useToast } from '../../components/Toast';
 import { listMaterials } from '../../api/materials';
 import { getSyllabus } from '../../api/courses';
@@ -57,6 +58,8 @@ export default function CreateAssignment() {
   const [title, setTitle] = useState('');
   const [qCount, setQCount] = useState(8);
   const [duration, setDuration] = useState(30);
+  // Optional per-answer time limit in seconds; null = off (the default).
+  const [answerLimit, setAnswerLimit] = useState<number | null>(null);
   // Difficulty is fixed to "balanced" (recall + reasoning) for now — no picker.
   const difficulty: Difficulty = 'balanced';
   const [assignmentType, setAssignmentType] = useState<AssignmentType>('assignment');
@@ -116,10 +119,11 @@ export default function CreateAssignment() {
     if (!draftData || editingDraftId) return;
     setTitle(draftData.title || '');
     if (draftData.duration_minutes) setDuration(draftData.duration_minutes);
+    setAnswerLimit(draftData.answer_time_limit_seconds ?? null);
     setAssignmentType(draftData.assignment_type || 'assignment');
     setIncludeCase(!!draftData.include_case);
     setPreviewQuestions(
-      (draftData.questions || []).map((q) => ({ topic: q.topic || 'General', concept_id: '', q: q.text })),
+      (draftData.questions || []).map((q) => ({ topic: q.topic || 'General', concept_id: '', q: q.text, sources: q.sources })),
     );
     setEditingDraftId(draftParam);
     setInPreview(true);
@@ -233,6 +237,7 @@ export default function CreateAssignment() {
         questions: previewQuestions,
         difficulty,
         duration_minutes: duration,
+        answer_time_limit_seconds: answerLimit ?? undefined,
         assignment_type: assignmentType,
         include_case: includeCase,
         // Snapshot the selected topics so the exam stays attributed to the scope
@@ -311,6 +316,7 @@ export default function CreateAssignment() {
         questions: previewQuestions,
         difficulty,
         duration_minutes: duration,
+        answer_time_limit_seconds: answerLimit ?? undefined,
         assignment_type: assignmentType,
         include_case: includeCase,
         scope_concepts: hasScope ? effectiveConcepts : undefined,
@@ -495,6 +501,7 @@ export default function CreateAssignment() {
               ['Assignment', title],
               ['Questions', String(createdData.question_count)],
               ['Duration', `${duration} minutes`],
+              ['Time per answer', answerLimit ? `${answerLimit} seconds` : 'No limit'],
               ['Difficulty', DIFFICULTY_LABEL[difficulty]],
             ].map(([k, v], i, arr) => (
               <div key={k} className={`flex justify-between items-center py-2 ${i < arr.length - 1 ? 'border-b border-gray-100' : ''}`}>
@@ -635,7 +642,10 @@ export default function CreateAssignment() {
                         autoFocus
                       />
                     ) : (
-                      <p className="text-sm text-gray-800">{q.q}</p>
+                      <>
+                        <p className="text-sm text-gray-800">{q.q}</p>
+                        <QuestionSourceLine sources={q.sources} />
+                      </>
                     )}
                   </div>
                 </div>
@@ -905,6 +915,35 @@ export default function CreateAssignment() {
               className={inputCls}
             />
           </div>
+        </div>
+
+        {/* Optional per-answer time limit (off by default). Leaves no time to look
+            an answer up elsewhere; the whole-exam duration still applies. */}
+        <div>
+          <label className="flex items-start gap-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={answerLimit !== null}
+              onChange={(e) => setAnswerLimit(e.target.checked ? 120 : null)}
+              className="mt-1"
+            />
+            <span>
+              <span className="block text-sm font-medium text-ink">Limit time per answer</span>
+              <span className="block text-xs text-muted">Each answer auto-submits when its timer runs out, which makes looking answers up in another tab impractical. Off by default.</span>
+            </span>
+          </label>
+          {answerLimit !== null && (
+            <div className="mt-2 ml-6 flex items-center gap-2">
+              <input
+                type="number"
+                value={answerLimit}
+                onChange={(e) => setAnswerLimit(Math.max(15, Math.min(1800, +e.target.value || 15)))}
+                min={15} max={1800} step={15}
+                className={`${inputCls} w-28`}
+              />
+              <span className="text-sm text-ink-light">seconds per answer</span>
+            </div>
+          )}
         </div>
 
         {/* Case-based toggle — only case assessments expose "View Case" to students */}

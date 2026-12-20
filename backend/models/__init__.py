@@ -105,6 +105,8 @@ class Material(BaseModel):
     # Every material is mapped to a class session (created on upload if absent).
     session_id: Optional[str] = None
     current_version_id: Optional[str] = None
+    # Professor-chosen display position (UX only; NULL = never reordered).
+    sort_order: Optional[int] = None
     created_at: datetime = Field(default_factory=_now)
     updated_at: datetime = Field(default_factory=_now)
 

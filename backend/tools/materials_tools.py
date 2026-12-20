@@ -22,7 +22,14 @@ class MaterialsTools:
         """Materials in a course with their current-version status."""
         self._require_member(caller, course_id)
         self.repo.set_tenant(caller.org_id)
-        return [self._summary(m) for m in self.repo.list_materials(course_id)]
+        materials = self.repo.list_materials(course_id)
+        # Professor-chosen display order (UX only). Ids missing from the order
+        # list (e.g. a concurrent upload) keep their relative place at the end.
+        order_fn = getattr(self.repo, "material_display_order", None)
+        if order_fn is not None:
+            pos = {mid: i for i, mid in enumerate(order_fn(course_id))}
+            materials = sorted(materials, key=lambda m: pos.get(m.material_id, len(pos)))
+        return [self._summary(m) for m in materials]
 
     def get_material(self, caller: Caller, material_id: str) -> MaterialSummary:
         """Material plus current-version detail, org-scoped."""

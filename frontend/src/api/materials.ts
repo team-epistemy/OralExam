@@ -1,4 +1,4 @@
-import { get, post, putFile } from './client';
+import { get, post, put, putFile } from './client';
 
 export interface PresignResponse {
   material_id: string;
@@ -92,6 +92,13 @@ export async function listMaterials(orgNameOrCourseId: string, courseName?: stri
   } catch {
     return [];
   }
+}
+
+// Save the professor's display order for a course's uploaded materials (UX only;
+// the concept graph never reads it). Ids must be material_ids of this course.
+export async function reorderMaterials(courseId: string, materialIds: string[]): Promise<{ material_ids: string[] }> {
+  return put<{ material_ids: string[] }>(
+    `/api/courses/${encodeURIComponent(courseId)}/materials/order`, { material_ids: materialIds });
 }
 
 export interface MaterialView {

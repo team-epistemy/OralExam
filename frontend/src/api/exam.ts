@@ -79,9 +79,10 @@ export interface AssignmentPreview {
   status: string;
   difficulty: string;
   duration_minutes: number | null;
+  answer_time_limit_seconds?: number | null;
   include_case: boolean;
   question_count: number;
-  questions: Array<{ question_id: string; topic: string; text: string; index: number }>;
+  questions: Array<{ question_id: string; topic: string; text: string; index: number; sources?: QuestionSource[] }>;
   case_materials: CaseMaterial[];
 }
 
@@ -181,10 +182,21 @@ export function connectToExamSSE(sessionId: string): EventSource {
 
 // ── Exam builder: 3 deterministic variants from the concept graph ────────────
 
+// Where a question came from — returned on PROFESSOR payloads only (never to
+// students). `locator` is "Slide 12" / "Pages 4–5", or null when only the
+// file is known (concept-level provenance, or a format without pages).
+export interface QuestionSource {
+  file_name: string;
+  material_version_id: string;
+  source_type?: string | null;
+  locator: string | null;
+}
+
 export interface ExamVariantQuestion {
   topic: string;
   concept_id: string;
   q: string;
+  sources?: QuestionSource[];
 }
 
 export interface ExamVariantDistribution {
@@ -244,7 +256,7 @@ export type AssignmentType = 'practice' | 'assignment' | 'exam';
 
 export async function assignExam(
   courseId: string,
-  body: { title: string; questions: ExamVariantQuestion[]; difficulty: string; duration_minutes?: number; assignment_type?: AssignmentType; include_case?: boolean; session_id?: string; scope_concepts?: string[]; draft?: boolean },
+  body: { title: string; questions: ExamVariantQuestion[]; difficulty: string; duration_minutes?: number; answer_time_limit_seconds?: number; assignment_type?: AssignmentType; include_case?: boolean; session_id?: string; scope_concepts?: string[]; draft?: boolean },
 ): Promise<AssignExamResult> {
   return post<AssignExamResult>(`/api/courses/${courseId}/exams/assign`, body);
 }
@@ -255,7 +267,7 @@ export async function assignExam(
 // code 'has_attempts' if a real student has already started it.
 export async function updateAssignment(
   assignmentId: string,
-  body: { title: string; questions: ExamVariantQuestion[]; difficulty: string; duration_minutes?: number; assignment_type?: AssignmentType; include_case?: boolean; session_id?: string; scope_concepts?: string[] },
+  body: { title: string; questions: ExamVariantQuestion[]; difficulty: string; duration_minutes?: number; answer_time_limit_seconds?: number; assignment_type?: AssignmentType; include_case?: boolean; session_id?: string; scope_concepts?: string[] },
 ): Promise<AssignExamResult & { code?: string }> {
   return post<AssignExamResult & { code?: string }>(`/api/assignments/${assignmentId}/update`, body);
 }

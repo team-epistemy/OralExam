@@ -55,11 +55,213 @@ from backend.app.concept_graph import (
     snapshot_course_graph, syllabus_version_ids,
 )
 from backend.app.graph_curation import apply_curation
+from backend.app import question_sources as _qsrc
 from backend.app.performance import aggregate_performance, session_summary, drill_subtopics
 from backend.app.gap_notes import prereq_trace as _prereq_trace, cluster_errors as _cluster_errors, compose_gap_note as _compose_gap_note, GAP_TARGET as _GAP_TARGET, upstream_concepts as _upstream_concepts
 from backend.db.postgres import PostgresRepository
+from backend.app import course_access as _ca
 
 logger = logging.getLogger(__name__)
+
+
+# ── Course membership gates (co-instructors / GSIs) ────────────────────────────
+# Access to a course and everything it owns is decided by `course_member`, never
+# by course.created_by / assignment.created_by. Every professor handler acting
+# on a course-scoped resource calls one of these right after repo.set_tenant().
+# They raise AuthorizationError (-> 403 via _guard). A missing entity looks the
+# same as one the caller can't see (no existence leak).
+
+def _require_course_access(repo, caller, course_id) -> str:
+    """403 unless the caller is a member of `course_id`. Returns the course_id.
+    A malformed id is treated like an inaccessible course (403, not a DB 500)."""
+    import uuid as _uuid
+    try:
+        _uuid.UUID(str(course_id))
+    except (TypeError, ValueError):
+        raise AuthorizationError("course not found or not accessible")
+    with repo.conn.cursor() as cur:
+        _ca.require_course_access(cur, caller, str(course_id))
+    return str(course_id)
+
+
+def _require_entity_access(repo, caller, kind: str, entity_id) -> str:
+    """403 unless the caller is a member of the course owning the entity
+    (`kind` is a course_access._ENTITY_TABLES key). Returns its course_id."""
+    with repo.conn.cursor() as cur:
+        return _ca.require_entity_access(cur, caller, kind, str(entity_id))
+
+
+def _require_exam_session_access(repo, caller, session_id) -> str:
+    """exam_session -> course, then require access. Returns the course_id."""
+    with repo.conn.cursor() as cur:
+        cur.execute(
+            "SELECT course_id FROM exam_session WHERE session_id::text = %s",
+            (str(session_id),))
+        row = cur.fetchone()
+        course_id = str(row[0]) if row and row[0] else None
+        _ca.require_course_access(cur, caller, course_id)
+    return course_id
+
+
+def _require_turn_access(repo, caller, turn_id) -> str:
+    """session_turn -> exam_session -> course, then require access."""
+    with repo.conn.cursor() as cur:
+        cur.execute(
+            """SELECT s.course_id FROM session_turn t
+                 JOIN exam_session s ON s.session_id = t.session_id
+                WHERE t.turn_id::text = %s""", (str(turn_id),))
+        row = cur.fetchone()
+        course_id = str(row[0]) if row and row[0] else None
+        _ca.require_course_access(cur, caller, course_id)
+    return course_id
+
+
+def _require_course_access_pred(repo):
+    """`is_member(caller, course_id)` callable for MaterialsTools / SearchTools.
+    Professors need course membership; platform admins keep org-wide reach.
+    Students (and anything else) are denied."""
+    def _pred(caller, course_id) -> bool:
+        if caller.role == Role.PLATFORM_ADMIN:
+            return True
+        if caller.role != Role.PROFESSOR:
+            return False          # students never browse/search course materials
+        if not _is_uuid(course_id):
+            return False          # malformed id -> 403, not a DB cast error (500)
+        repo.set_tenant(caller.org_id)
+        with repo.conn.cursor() as cur:
+            return _ca.course_role(cur, str(course_id), caller.user_id) in _ca.FULL_ACCESS_ROLES
+    return _pred
+
+
+# ── Student gates (enrolment, never membership) ───────────────────────────────
+# A student sees a course — and anything it owns — only when the professor has
+# enrolled them (auth.enrollment by app_user, mirrored in public.enrollment by
+# email; see _enrolled_sql). Drafts are never visible to students, and a student
+# reads only their OWN exam sessions / turns / evaluations / grades. Every route a
+# student can reach (no up-front professor-only rejection) calls one of these.
+# Like the membership gates above they raise AuthorizationError (-> 403) and a
+# missing entity looks the same as one the caller can't see.
+
+_NOT_ACCESSIBLE = "course not found or not accessible"
+
+
+def _is_uuid(value) -> bool:
+    import uuid as _uuid
+    try:
+        _uuid.UUID(str(value))
+    except (TypeError, ValueError, AttributeError):
+        return False
+    return True
+
+
+def _student_enrolled(cur, caller, course_id: str) -> bool:
+    """True when the caller (email = caller.user_id) is enrolled in `course_id`.
+    `course_id` must already be a valid UUID string."""
+    email = (caller.user_id or "").strip().lower()
+    if not email:
+        return False
+    has_pub = _has_public_enrollment(cur)
+    cur.execute(
+        f"""SELECT 1 FROM course c
+             WHERE c.course_id = %s::uuid
+               AND {_enrolled_sql('c.course_id', has_pub)}""",
+        (str(course_id), email, email))
+    return cur.fetchone() is not None
+
+
+def _require_student_enrolled(repo, caller, course_id) -> str:
+    """403 unless the caller is enrolled in `course_id`. Returns the course_id.
+    A malformed id is treated like an inaccessible course (403, not a DB 500)."""
+    if not course_id or not _is_uuid(course_id):
+        raise AuthorizationError(_NOT_ACCESSIBLE)
+    with repo.conn.cursor() as cur:
+        if not _student_enrolled(cur, caller, str(course_id)):
+            raise AuthorizationError(_NOT_ACCESSIBLE)
+    return str(course_id)
+
+
+def _require_course_reader(repo, caller, course_id) -> str:
+    """Staff read access to a course's internals (question bank, graph, course
+    record, assignment list, materials): professors need course membership,
+    platform admins keep org-wide reach. Students are DENIED: they only ever see
+    the published assignments they are enrolled for (see the student gates)."""
+    if caller.role == Role.PROFESSOR:
+        return _require_course_access(repo, caller, course_id)
+    if caller.role == Role.PLATFORM_ADMIN:
+        return str(course_id)
+    raise AuthorizationError(_NOT_ACCESSIBLE)
+
+
+def _require_assignment_reader(repo, caller, assignment_id,
+                               not_found: str = "assignment not found") -> str:
+    """Read access to an assignment. Professors: membership of its course.
+    Students: enrolled in its course AND the assignment is not a draft (a draft
+    is indistinguishable from a missing assignment). Platform admins: allowed.
+    Returns the assignment's course_id."""
+    if caller.role not in (Role.PROFESSOR, Role.STUDENT, Role.PLATFORM_ADMIN):
+        raise AuthorizationError(not_found)
+    if not _is_uuid(assignment_id):
+        raise AuthorizationError(not_found)
+    with repo.conn.cursor() as cur:
+        cur.execute("SELECT course_id, status FROM assignment WHERE assignment_id::text = %s",
+                    (str(assignment_id),))
+        row = cur.fetchone()
+    if not row or not row[0]:
+        raise AuthorizationError(not_found)
+    course_id, status = str(row[0]), row[1]
+    if caller.role == Role.STUDENT:
+        if status == "draft":      # unpublished: indistinguishable from missing
+            raise AuthorizationError(not_found)
+        return _require_student_enrolled(repo, caller, course_id)
+    return _require_course_reader(repo, caller, course_id)
+
+
+def _require_student_case_material(repo, caller, version) -> None:
+    """A student may open a material version only when it is exactly what
+    ASSIGNMENT_CASE would hand them: the CURRENT, ready version of a material in
+    a course they are enrolled in, which has a published (non-draft) assignment
+    marked include_case. Anything else looks like a missing material."""
+    deny = AuthorizationError("material not found")
+    course_id = getattr(version, "course_id", None)
+    if not course_id or not _is_uuid(course_id):
+        raise deny
+    if getattr(version.status, "value", str(version.status)) != "ready":
+        raise deny
+    material = repo.get_material(version.material_id)
+    if not material or material.current_version_id != version.material_version_id:
+        raise deny
+    with repo.conn.cursor() as cur:
+        cur.execute(
+            """SELECT 1 FROM assignment
+                WHERE course_id = %s::uuid AND status <> 'draft'
+                  AND COALESCE((config->>'include_case')::boolean, false)
+                LIMIT 1""", (str(course_id),))
+        if cur.fetchone() is None:
+            raise deny
+        if not _student_enrolled(cur, caller, str(course_id)):
+            raise deny
+
+
+def _require_own_session(repo, caller, student_id, course_id) -> None:
+    """A non-professor may read only their OWN session/turn/evaluation/grade rows
+    (case-insensitive match on student_id == caller.user_id). A student must also
+    still be enrolled in the row's course. Professors are gated separately by
+    course membership and must not be routed here."""
+    if (str(student_id or "").strip().lower()
+            != str(caller.user_id or "").strip().lower()) or not student_id:
+        raise AuthorizationError("access denied")
+    if caller.role == Role.STUDENT:
+        _require_student_enrolled(repo, caller, course_id)
+
+
+def _require_grade_access(repo, caller, grade_id) -> str:
+    """grade -> course, then require access."""
+    with repo.conn.cursor() as cur:
+        cur.execute("SELECT course_id FROM grade WHERE grade_id::text = %s", (str(grade_id),))
+        row = cur.fetchone()
+        course_id = str(row[0]) if row and row[0] else None
+        _ca.require_course_access(cur, caller, course_id)
+    return course_id
 
 # ── Authentication (Cognito access tokens) ─────────────────────────────────────
 # No shared secret and no user table: the SPA obtains an access token from the
@@ -1498,6 +1700,8 @@ def _register_demo(app: FastAPI, deps) -> None:
                 if caller.role not in (Role.PROFESSOR, Role.PLATFORM_ADMIN):
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)  # RLS scopes the assignment to the caller's org
+                if caller.role == Role.PROFESSOR:  # platform admins keep org-wide reach
+                    _require_entity_access(repo, caller, "assignment", assignment_id)
                 with repo.conn.cursor() as cur:
                     cur.execute("SELECT to_regclass('public.demo_link')")
                     if cur.fetchone()[0] is None:
@@ -1814,6 +2018,17 @@ class CourseCreateRequest(BaseModel):
     name: str = Field(..., min_length=1, max_length=200)
 
 
+class CourseMemberAddRequest(BaseModel):
+    """POST body to add a staff member (co-instructor or GSI) to a course."""
+    email: str = Field(..., min_length=3, max_length=320)
+    role: str = Field(default="instructor", pattern="^(instructor|gsi)$")
+
+
+class MaterialOrderRequest(BaseModel):
+    """PUT body: the course's material ids in the desired display order (UX only)."""
+    material_ids: List[str] = Field(..., min_length=1, max_length=1000)
+
+
 class EnrollRequest(BaseModel):
     """POST body to enroll students by email (single or CSV-parsed list)."""
     emails: List[str] = Field(default_factory=list)
@@ -1923,8 +2138,10 @@ def _require_unique_session_topic(cur, course_id: str, org_id: str,
 
 
 def _start_is_preview(status, owner, caller_role, caller_user_id) -> bool:
-    """Return True for a professor previewing their own draft; False for a
-    normal active start; raise AuthorizationError for anything else."""
+    """Return True for a professor previewing a draft; False for a normal active
+    start; raise AuthorizationError for anything else. `owner` is the identity
+    allowed to preview: start_exam passes the caller itself once course
+    membership has been verified (co-instructors can dry-run each other's drafts)."""
     if status == "active":
         return False
     if (status == "draft" and caller_role == Role.PROFESSOR
@@ -2010,6 +2227,91 @@ def _register_course_ops(app: FastAPI, deps) -> None:
         repo.set_tenant(caller.org_id)
         return caller
 
+    # ── Course staff (co-instructors / GSIs) — equal full access for now ──────
+    @app.get(R.COURSE_MEMBERS)
+    def list_course_members(course_id: str, x_org_name: str = Header(...),
+                            x_user_id: str = Header("operator"), x_role: str = Header("professor")):
+        """Staff on the course: {"members": [{app_user_id, email, role, created_at}]}."""
+        def _do():
+            d = deps(); repo = _request_repo(d)
+            try:
+                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id)
+                with repo.conn.cursor() as cur:
+                    return {"members": _ca.list_members(cur, course_id)}
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
+    @app.post(R.COURSE_MEMBERS, status_code=201)
+    def add_course_member(course_id: str, req: CourseMemberAddRequest,
+                          x_org_name: str = Header(...),
+                          x_user_id: str = Header("operator"), x_role: str = Header("professor")):
+        """Add (or re-role) a staff member by email. The email must already be a
+        professor-role account in this org (400 otherwise)."""
+        def _do():
+            d = deps(); repo = _request_repo(d)
+            try:
+                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id)
+                with repo.conn.cursor() as cur:
+                    member = _ca.add_member(cur, caller, course_id, req.email, req.role)
+                repo.conn.commit()
+                return member
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
+    @app.delete(R.COURSE_MEMBER)
+    def remove_course_member(course_id: str, app_user_id: str, x_org_name: str = Header(...),
+                             x_user_id: str = Header("operator"), x_role: str = Header("professor")):
+        """Remove a staff member. 400 if it would leave the course with no instructor."""
+        import uuid as _uuid
+
+        def _do():
+            d = deps(); repo = _request_repo(d)
+            try:
+                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id)
+                _uuid.UUID(app_user_id)  # malformed id -> ValueError -> 400, not a DB 500
+                with repo.conn.cursor() as cur:
+                    _ca.remove_member(cur, caller, course_id, app_user_id)
+                repo.conn.commit()
+                return {"removed": app_user_id}
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
+    # ── Materials display order (professor UX only; never read by graph code) ──
+    @app.put(R.COURSE_MATERIALS_ORDER)
+    def set_course_materials_order(course_id: str, req: MaterialOrderRequest,
+                                   x_org_name: str = Header(...),
+                                   x_user_id: str = Header("operator"),
+                                   x_role: str = Header("professor")):
+        """Persist the professor's order for the uploaded-materials list. Every id
+        must be a UUID of a material in THIS course and appear once (400 otherwise);
+        sort_order = index, written in one statement. Returns the stored order."""
+        import uuid as _uuid
+
+        def _do():
+            d = deps(); repo = _request_repo(d)
+            try:
+                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id)
+                ids = []
+                for raw in req.material_ids:
+                    ids.append(str(_uuid.UUID(str(raw))))  # malformed -> ValueError -> 400
+                if len(set(ids)) != len(ids):
+                    raise ValueError("duplicate material id")
+                owned = {str(m.material_id) for m in repo.list_materials(course_id)}
+                if any(mid not in owned for mid in ids):
+                    raise ValueError("material does not belong to this course")
+                repo.set_material_display_order(course_id, ids)
+                return {"material_ids": ids}
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
     @app.post(R.COURSE_CREATE)
     def create_course(req: CourseCreateRequest, x_org_name: str = Header(...),
                       x_user_id: str = Header("operator"), x_role: str = Header("professor")):
@@ -2017,7 +2319,18 @@ def _register_course_ops(app: FastAPI, deps) -> None:
             d = deps(); repo = _request_repo(d)
             try:
                 caller = _pro(x_user_id, x_role, x_org_name, repo, d)
-                course = repo.get_or_create_course(caller.org_id, req.name.strip(), caller.user_id)
+                name = req.name.strip()
+                # get_or_create_course resolves BY NAME within the org. If the name
+                # already exists, the caller must be a member — otherwise "creating"
+                # a same-named course would hand them someone else's course id.
+                with repo.conn.cursor() as cur:
+                    cur.execute("SELECT course_id FROM course WHERE org_id = %s::uuid AND course_name = %s",
+                                (caller.org_id, name))
+                    existing = cur.fetchone()
+                if existing:
+                    _require_course_access(repo, caller, str(existing[0]))
+                # New courses get the creator's course_member row from the repo insert.
+                course = repo.get_or_create_course(caller.org_id, name, caller.user_id)
                 return {"course_id": str(course.course_id), "course_name": course.course_name}
             finally:
                 _release_repo(d, repo)
@@ -2030,6 +2343,7 @@ def _register_course_ops(app: FastAPI, deps) -> None:
             d = deps(); repo = _request_repo(d)
             try:
                 caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id)
                 _ensure_enrollment_table(repo); _ensure_syllabus_table(repo)
                 with repo.conn.cursor() as cur:
                     cur.execute("SELECT course_name FROM course WHERE course_id = %s::uuid AND org_id = %s::uuid",
@@ -2052,6 +2366,7 @@ def _register_course_ops(app: FastAPI, deps) -> None:
             d = deps(); repo = _request_repo(d)
             try:
                 caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id)
                 _ensure_enrollment_table(repo)
                 with repo.conn.cursor() as cur:
                     cur.execute("""SELECT student_email, created_at FROM enrollment
@@ -2071,6 +2386,7 @@ def _register_course_ops(app: FastAPI, deps) -> None:
             d = deps(); repo = _request_repo(d)
             try:
                 caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id)
                 return _query_course_performance(repo, caller.org_id, course_id)
             finally:
                 _release_repo(d, repo)
@@ -2084,6 +2400,7 @@ def _register_course_ops(app: FastAPI, deps) -> None:
             d = deps(); repo = _request_repo(d)
             try:
                 caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id)
                 return _query_course_drill(repo, caller.org_id, course_id)
             finally:
                 _release_repo(d, repo)
@@ -2098,6 +2415,7 @@ def _register_course_ops(app: FastAPI, deps) -> None:
             d = deps(); repo = _request_repo(d)
             try:
                 caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id)
                 with repo.conn.cursor() as cur:
                     cur.execute("SELECT to_regclass('public.topic_flag')")
                     if cur.fetchone()[0] is None:
@@ -2125,6 +2443,7 @@ def _register_course_ops(app: FastAPI, deps) -> None:
             d = deps(); repo = _request_repo(d)
             try:
                 caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id)
                 with repo.conn.cursor() as cur:
                     cur.execute("SELECT to_regclass('public.topic_flag')")
                     if cur.fetchone()[0] is None:
@@ -2155,6 +2474,7 @@ def _register_course_ops(app: FastAPI, deps) -> None:
             d = deps(); repo = _request_repo(d)
             try:
                 caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id)
                 return _query_assignment_digest(repo, caller.org_id, course_id, assignment_id)
             finally:
                 _release_repo(d, repo)
@@ -2169,6 +2489,7 @@ def _register_course_ops(app: FastAPI, deps) -> None:
             d = deps(); repo = _request_repo(d)
             try:
                 caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id)
                 return _query_topic_gap_note(repo, d["settings"], caller.org_id, course_id, concept_id)
             finally:
                 _release_repo(d, repo)
@@ -2183,6 +2504,7 @@ def _register_course_ops(app: FastAPI, deps) -> None:
             d = deps(); repo = _request_repo(d)
             try:
                 caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id)
                 with repo.conn.cursor() as cur:
                     has_scope = _session_scope_col(cur)
                     scope_col = ", in_scope_concepts" if has_scope else ""
@@ -2230,6 +2552,7 @@ def _register_course_ops(app: FastAPI, deps) -> None:
             d = deps(); repo = _request_repo(d)
             try:
                 caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id)
                 _require_syllabus(repo, course_id)
                 sid = str(_uuid.uuid4())
                 scope = req.in_scope_concepts or []
@@ -2269,6 +2592,7 @@ def _register_course_ops(app: FastAPI, deps) -> None:
             d = deps(); repo = _request_repo(d)
             try:
                 caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id)
                 with repo.conn.cursor() as cur:
                     # Enforce unique titles only when the title actually changes —
                     # a scope-only save resends the existing title and must not trip
@@ -2311,6 +2635,7 @@ def _register_course_ops(app: FastAPI, deps) -> None:
             d = deps(); repo = _request_repo(d)
             try:
                 caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id)
                 with repo.conn.cursor() as cur:
                     cur.execute(
                         """DELETE FROM class_session
@@ -2329,6 +2654,7 @@ def _register_course_ops(app: FastAPI, deps) -> None:
             d = deps(); repo = _request_repo(d)
             try:
                 caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id)
                 _ensure_enrollment_table(repo)
                 # Accept single emails or comma/semicolon/whitespace-joined strings.
                 emails = _parse_emails(req.emails)
@@ -2355,7 +2681,8 @@ def _register_course_ops(app: FastAPI, deps) -> None:
         def _do():
             d = deps(); repo = _request_repo(d)
             try:
-                _pro(x_user_id, x_role, x_org_name, repo, d)
+                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id)
                 _ensure_enrollment_table(repo)
                 e = email.strip().lower()
                 with repo.conn.cursor() as cur:
@@ -2389,7 +2716,8 @@ def _register_course_ops(app: FastAPI, deps) -> None:
         def _do():
             d = deps(); repo = _request_repo(d)
             try:
-                _pro(x_user_id, x_role, x_org_name, repo, d)
+                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id)
                 _ensure_syllabus_table(repo)
                 with repo.conn.cursor() as cur:
                     cur.execute("SELECT material_id, material_version_id, file_name FROM course_syllabus WHERE course_id = %s::uuid", (course_id,))
@@ -2410,6 +2738,14 @@ def _register_course_ops(app: FastAPI, deps) -> None:
             d = deps(); repo = _request_repo(d)
             try:
                 caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id)
+                # The referenced material/version must belong to THIS course — the
+                # path id is gated above, but the body ids would otherwise let a
+                # member of course X point X's syllabus at (and read) course Y's file.
+                for kind, ent in (("material_version", req.material_version_id),
+                                  ("material", req.material_id)):
+                    if ent and _require_entity_access(repo, caller, kind, ent) != str(course_id):
+                        raise AuthorizationError("syllabus file must belong to this course")
                 _ensure_syllabus_table(repo)
                 with repo.conn.cursor() as cur:
                     cur.execute("""INSERT INTO course_syllabus
@@ -2457,6 +2793,7 @@ def _register_course_ops(app: FastAPI, deps) -> None:
             d = deps(); repo = _request_repo(d)
             try:
                 caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id)
                 _require_syllabus(repo, course_id)
 
                 # Serialize concurrent processing for THIS course. Two overlapping
@@ -2720,6 +3057,8 @@ def _register_assignment_case(app: FastAPI, deps) -> None:
                 if not row:
                     raise AuthorizationError("assignment not found")
                 course_id = str(row[0])
+                # Professors: course membership. Students: enrolled + not a draft.
+                _require_assignment_reader(repo, caller, assignment_id)
                 cfg = row[1] if isinstance(row[1], dict) else (_json.loads(row[1]) if row[1] else {})
 
                 # "View Case" is only offered when the professor marked this
@@ -2774,6 +3113,12 @@ def _register_material_view(app: FastAPI, deps) -> None:
                     version = repo.get_version(material_id)
                 if version is None:
                     raise AuthorizationError("material not found")
+                if caller.role == Role.STUDENT:
+                    # Students: only a case document of a published case-based
+                    # assignment in a course they're enrolled in (TakeExam viewer).
+                    _require_student_case_material(repo, caller, version)
+                else:
+                    _require_course_reader(repo, caller, version.course_id)
 
                 url = d["storage"].presign_get(
                     version.s3_key, file_name=version.file_name)
@@ -2804,7 +3149,7 @@ def _register_list_materials(app: FastAPI, deps) -> None:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
                 course_id = api.resolve_course_id(x_org_name, course_name)
-                tools = MaterialsTools(repo, api, lambda c, cid: True)
+                tools = MaterialsTools(repo, api, _require_course_access_pred(repo))
                 return tools.list_materials(caller, course_id)
             finally:
                 _release_repo(d, repo)
@@ -2822,7 +3167,7 @@ def _register_list_versions(app: FastAPI, deps) -> None:
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                tools = MaterialsTools(repo, api, lambda c, cid: True)
+                tools = MaterialsTools(repo, api, _require_course_access_pred(repo))
                 return tools.list_material_versions(caller, material_id)
             finally:
                 _release_repo(d, repo)
@@ -2852,7 +3197,7 @@ def _register_search(app: FastAPI, deps) -> None:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
                 searcher = CorpusSearcher(repo.conn, d["embedder"])
-                search_tools = SearchTools(searcher, lambda c, cid: True)
+                search_tools = SearchTools(searcher, _require_course_access_pred(repo))
                 return search_tools.search_corpus(
                     caller=caller,
                     course_id=course_id,
@@ -2921,14 +3266,15 @@ def _register_dashboard(app: FastAPI, deps) -> None:
 
 
 def _query_courses(repo, org_id: str, owner: Optional[str] = None) -> list:
-    """Courses for this org. When owner is set (a professor), scope to the ones
-    they own (course.created_by) — intra-org isolation on top of org RLS."""
-    sql = "SELECT course_id, course_name FROM course WHERE org_id = %s"
+    """Courses for this org. When owner is set (a professor's email), scope to the
+    courses they are a member of (course_member: instructor or GSI) — intra-org
+    isolation on top of org RLS. owner=None means no member filter."""
+    sql = "SELECT c.course_id, c.course_name FROM course c WHERE c.org_id = %s"
     params = [org_id]
     if owner is not None:
-        sql += " AND created_by = %s"
+        sql += " AND " + _ca.member_filter_sql("c.course_id")
         params.append(owner)
-    sql += " ORDER BY course_name"
+    sql += " ORDER BY c.course_name"
     with repo.conn.cursor() as cur:
         cur.execute(sql, tuple(params))
         rows = cur.fetchall()
@@ -2999,7 +3345,8 @@ def _query_student_courses(repo, org_id: str, student_email: str) -> list:
 
 
 def _query_recent_uploads(repo, org_id: str, owner: Optional[str] = None) -> list:
-    """Last 10 material_versions for this org; scoped to the owner's courses if set."""
+    """Last 10 material_versions for this org; scoped to courses `owner` (email)
+    is a member of, if set."""
     sql = """SELECT mv.material_version_id, mv.file_name, mv.status,
                     mv.created_at, m.display_name, c.course_name
              FROM material_version mv
@@ -3008,7 +3355,7 @@ def _query_recent_uploads(repo, org_id: str, owner: Optional[str] = None) -> lis
              WHERE mv.org_id = %s"""
     params = [org_id]
     if owner is not None:
-        sql += " AND c.created_by = %s"
+        sql += " AND " + _ca.member_filter_sql("c.course_id")
         params.append(owner)
     sql += " ORDER BY mv.created_at DESC LIMIT 10"
     with repo.conn.cursor() as cur:
@@ -3028,7 +3375,8 @@ def _query_recent_uploads(repo, org_id: str, owner: Optional[str] = None) -> lis
 
 
 def _query_active_assignments(repo, org_id: str, owner: Optional[str] = None) -> list:
-    """Active assignments for this org; scoped to the owner's courses if set."""
+    """Active assignments for this org; scoped to courses `owner` (email) is a
+    member of, if set."""
     import psycopg2
     try:
         sql = """SELECT a.assignment_id, a.title, a.status, a.created_at, c.course_name
@@ -3037,7 +3385,7 @@ def _query_active_assignments(repo, org_id: str, owner: Optional[str] = None) ->
                  WHERE a.org_id = %s AND a.status = 'active'"""
         params = [org_id]
         if owner is not None:
-            sql += " AND c.created_by = %s"
+            sql += " AND " + _ca.member_filter_sql("c.course_id")
             params.append(owner)
         sql += " ORDER BY a.created_at DESC"
         with repo.conn.cursor() as cur:
@@ -3643,6 +3991,8 @@ def _register_graph(app: FastAPI, deps) -> None:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
                 repo.set_tenant(caller.org_id)
+                # Staff only: professors need membership; students are denied.
+                _require_course_reader(repo, caller, course_id)
 
                 graph_info = _query_graph_version(repo, caller.org_id, course_id)
                 return graph_info
@@ -3667,6 +4017,7 @@ def _register_graph(app: FastAPI, deps) -> None:
                 if caller.role != Role.PROFESSOR:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
+                _require_course_access(repo, caller, course_id)
                 with repo.conn.cursor() as cur:
                     cur.execute("SELECT to_regclass('public.document_concept')")
                     if cur.fetchone()[0] is None:
@@ -3710,6 +4061,11 @@ def _register_graph(app: FastAPI, deps) -> None:
                 if caller.role != Role.PROFESSOR:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
+                _require_course_access(repo, caller, course_id)
+                # The version must belong to THIS course (no cross-course rebuilds).
+                if (_require_entity_access(repo, caller, "material_version", material_version_id).lower()
+                        != str(course_id).lower()):
+                    raise AuthorizationError("course not found or not accessible")
                 # Don't rebuild the syllabus (excluded from the graph by design).
                 with repo.conn.cursor() as cur:
                     if str(material_version_id) in syllabus_version_ids(cur, caller.org_id, course_id):
@@ -3745,6 +4101,7 @@ def _register_graph(app: FastAPI, deps) -> None:
                 if caller.role != Role.PROFESSOR:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
+                _require_entity_access(repo, caller, "material_version", material_version_id)
                 with repo.conn.cursor() as cur:
                     g = document_graph(cur, caller.org_id, material_version_id)
                     cur.execute("SELECT file_name FROM material_version WHERE material_version_id = %s::uuid",
@@ -3791,6 +4148,7 @@ def _register_graph(app: FastAPI, deps) -> None:
                 if caller.role != Role.PROFESSOR:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
+                _require_course_access(repo, caller, course_id)
 
                 graph = _query_graph_version(repo, caller.org_id, course_id)
                 if graph.get("status") != "ready":
@@ -3844,6 +4202,7 @@ def _register_graph(app: FastAPI, deps) -> None:
                 if caller.role != Role.PROFESSOR:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
+                _require_course_access(repo, caller, course_id)
                 _require_syllabus(repo, course_id)
 
                 with repo.conn.cursor() as cur:
@@ -3885,6 +4244,8 @@ def _register_graph(app: FastAPI, deps) -> None:
                 repo.set_tenant(caller.org_id)
                 if not course_id:
                     return {"concept_id": concept_id, "neighbors": []}
+                # Staff only: professors need membership; students are denied.
+                _require_course_reader(repo, caller, course_id)
                 graph = _query_graph_version(repo, caller.org_id, course_id)
                 nbrs = graph_neighbors(
                     graph.get("relations", []), concept_id, graph.get("concepts", []),
@@ -4050,12 +4411,26 @@ class ExamAssignQuestion(BaseModel):
     q: str = Field(min_length=1, max_length=5000)
 
 
+def _clean_answer_limit(v) -> Optional[int]:
+    """Validate a raw per-answer limit from an untyped config dict: int seconds in
+    [15, 1800], else None (no limit)."""
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        return None
+    return n if 15 <= n <= 1800 else None
+
+
 class AssignExamRequest(BaseModel):
     """Persist a built exam variant's questions and create an assignment from them."""
     title: str = Field(min_length=1, max_length=300)
     questions: List[ExamAssignQuestion]
     difficulty: str = Field(default="balanced", pattern=r"^(recall|balanced|deep)$")
     duration_minutes: Optional[int] = None
+    # Optional per-answer time limit (seconds). None = no per-answer limit (default);
+    # the whole-exam duration_minutes still applies. Lockdown deterrent: leaves no
+    # time to look an answer up in another tab.
+    answer_time_limit_seconds: Optional[int] = Field(default=None, ge=15, le=1800)
     assignment_type: str = Field(default="assignment", pattern=r"^(practice|assignment|exam)$")
     # Case-based assessment: when true, students can open the course reference
     # materials ("View Case") during the exam. Default off (issue S-E-2.1#2).
@@ -4082,13 +4457,18 @@ class UpdateAssignmentRequest(BaseModel):
     questions: List[ExamAssignQuestion]
     difficulty: str = Field(default="balanced", pattern=r"^(recall|balanced|deep)$")
     duration_minutes: Optional[int] = None
+    # Optional per-answer time limit (seconds). None = no per-answer limit (default);
+    # the whole-exam duration_minutes still applies. Lockdown deterrent: leaves no
+    # time to look an answer up in another tab.
+    answer_time_limit_seconds: Optional[int] = Field(default=None, ge=15, le=1800)
     assignment_type: str = Field(default="assignment", pattern=r"^(practice|assignment|exam)$")
     include_case: bool = False
     session_id: Optional[str] = None
     scope_concepts: Optional[List[str]] = None
 
 
-def _build_question_dicts(settings, *, concepts, chunks, difficulty, domain, count):
+def _build_question_dicts(settings, *, concepts, chunks, difficulty, domain, count,
+                          chunk_ids=None):
     """Author `count` oral-exam questions for the given concepts + chunks via
     Bedrock and parse them into question dicts — NO DB writes.
 
@@ -4097,8 +4477,13 @@ def _build_question_dicts(settings, *, concepts, chunks, difficulty, domain, cou
     from the per-concept banks (see exam_questions/assemble_questions). The QG test
     bench now grades that bank path, not this prompt.
 
+    `chunk_ids` (optional, parallel to `chunks`): when given, each excerpt is
+    tagged [S1], [S2]... in the prompt and the model cites the ones it used; the
+    cited chunk ids come back as `source_chunks` (professor-only provenance).
+
     Returns a list of dicts:
-      {question_id, topic, question, difficulty, concept_ids, expected_path}
+      {question_id, topic, question, difficulty, concept_ids, expected_path,
+       source_chunks}
     """
     import json as _json, uuid as _uuid  # noqa: F401  (uuid used for ids)
 
@@ -4110,7 +4495,14 @@ def _build_question_dicts(settings, *, concepts, chunks, difficulty, domain, cou
             for c in concepts
         )
 
-    combined_chunks = "\n\n---\n\n".join(chunks[:MAX_CHUNKS_FOR_GENERATION])
+    used_chunks = list(chunks[:MAX_CHUNKS_FOR_GENERATION])
+    cite = bool(chunk_ids) and len(chunk_ids) >= len(used_chunks)
+    used_ids = list(chunk_ids[:len(used_chunks)]) if cite else []
+    if cite:
+        combined_chunks = "\n\n---\n\n".join(
+            f"[S{i + 1}]\n{t}" for i, t in enumerate(used_chunks))
+    else:
+        combined_chunks = "\n\n---\n\n".join(used_chunks)
 
     difficulty_guidance = {
         "recall": (
@@ -4178,8 +4570,10 @@ def _build_question_dicts(settings, *, concepts, chunks, difficulty, domain, cou
         '"explanation": "1 sentence explaining the causal mechanism"}] '
         "-- the causal links between concepts that must be ARTICULATED,\n"
         '  "extensions": [{"label": "concept", "connection": "how this extends beyond the base expected path"}] '
-        "-- 1-3 bonus concepts for students who go deeper}\n\n"
-        'Return format: {"questions": [...]}'
+        "-- 1-3 bonus concepts for students who go deeper}\n"
+        + ('- "sources": the excerpt tags (e.g. ["S2", "S5"]) the question is drawn from\n'
+           if cite else "")
+        + '\nReturn format: {"questions": [...]}'
     )
 
     data = call_bedrock(
@@ -4200,8 +4594,27 @@ def _build_question_dicts(settings, *, concepts, chunks, difficulty, domain, cou
             "difficulty": q.get("difficulty", difficulty),
             "concept_ids": q.get("concept_ids", [topic]),
             "expected_path": q.get("expected_path", {}),
+            "source_chunks": _qsrc.map_cited_sources(q.get("sources"), used_ids) if cite else [],
         })
     return out
+
+
+def _attach_question_sources(repo, course_id, items, **kw):
+    """Set item["sources"] (file name + slide/page) on each question dict, in one
+    batched lookup. STAFF-ONLY: call only on professor/admin payloads. Best
+    effort — provenance never fails the request (falls back to [])."""
+    try:
+        with repo.conn.cursor() as cur:
+            _qsrc.attach_sources(cur, course_id, items, **kw)
+    except Exception as exc:  # noqa: BLE001 - display-only metadata
+        logger.warning("question source lookup failed: %s", exc)
+        try:
+            repo.conn.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        for it in items:
+            it.setdefault("sources", [])
+    return items
 
 
 def _read_session_overrides(repo, session_id):
@@ -4341,6 +4754,7 @@ def _register_questions(app: FastAPI, deps) -> None:
                     raise AuthorizationError("professor role required")
 
                 repo.set_tenant(caller.org_id)
+                _require_course_access(repo, caller, course_id)
                 _require_syllabus(repo, course_id)
                 settings = d["settings"]
 
@@ -4356,16 +4770,20 @@ def _register_questions(app: FastAPI, deps) -> None:
                     if req.material_version_ids:
                         # Cast the array: the ids arrive as strings and the column is uuid.
                         cur.execute(
-                            "SELECT text FROM chunk WHERE course_id = %s "
+                            "SELECT text, chunk_id::text FROM chunk WHERE course_id = %s "
                             "AND material_version_id = ANY(%s::uuid[]) ORDER BY chunk_index",
                             (course_id, [str(v) for v in req.material_version_ids]),
                         )
                     else:
                         cur.execute(
-                            "SELECT text FROM chunk WHERE course_id = %s ORDER BY chunk_index",
+                            "SELECT text, chunk_id::text FROM chunk WHERE course_id = %s ORDER BY chunk_index",
                             (course_id,),
                         )
-                    chunks = [row[0] for row in cur.fetchall()]
+                    chunk_rows = cur.fetchall()
+                    chunks = [row[0] for row in chunk_rows]
+                    # Parallel ids so the model can cite excerpts -> source_chunks
+                    # (professor-only provenance: file + slide/page).
+                    chunk_ids = [row[1] if len(row) > 1 else None for row in chunk_rows]
 
                 if not chunks and not concepts:
                     return {"status": "error",
@@ -4376,6 +4794,7 @@ def _register_questions(app: FastAPI, deps) -> None:
                 stored_questions = _build_question_dicts(
                     settings, concepts=concepts, chunks=chunks,
                     difficulty=req.difficulty, domain=req.domain, count=req.count,
+                    chunk_ids=chunk_ids,
                 )
 
                 insert_params = []
@@ -4389,6 +4808,7 @@ def _register_questions(app: FastAPI, deps) -> None:
                         sq["question_id"], course_id, caller.org_id,
                         _json.dumps(sq["concept_ids"]), sq["question"],
                         "oral", difficulty_json, caller.user_id,
+                        _json.dumps(sq.get("source_chunks") or []),
                         _json.dumps(sq["expected_path"]),
                     ))
 
@@ -4402,7 +4822,7 @@ def _register_questions(app: FastAPI, deps) -> None:
                                     question_type, difficulty, status, created_by, source_chunks,
                                     expected_path)
                                    VALUES (%s::uuid, %s::uuid, %s::uuid, %s::jsonb, %s,
-                                           %s, %s::jsonb, 'draft', %s, '[]'::jsonb,
+                                           %s, %s::jsonb, 'draft', %s, %s::jsonb,
                                            %s::jsonb)""",
                                 insert_params,
                             )
@@ -4416,7 +4836,7 @@ def _register_questions(app: FastAPI, deps) -> None:
                                        (question_id, course_id, org_id, concept_ids, text,
                                         question_type, difficulty, status, created_by, source_chunks)
                                        VALUES (%s::uuid, %s::uuid, %s::uuid, %s::jsonb, %s,
-                                               %s, %s::jsonb, 'draft', %s, '[]'::jsonb)""",
+                                               %s, %s::jsonb, 'draft', %s, %s::jsonb)""",
                                     fallback_params,
                                 )
 
@@ -4449,6 +4869,7 @@ def _register_questions(app: FastAPI, deps) -> None:
                 if caller.role != Role.PROFESSOR:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
+                _require_course_access(repo, caller, course_id)
                 _require_syllabus(repo, course_id)
 
                 graph = _query_graph_version(repo, caller.org_id, course_id)
@@ -4501,6 +4922,9 @@ def _register_questions(app: FastAPI, deps) -> None:
                             q["is_prerequisite"] = True
                         variant["questions"] = variant["questions"] + prereq_qs
                         prereq_count = len(prereq_qs)
+                # Attach source provenance to every question, prereq prompts included
+                # (co-instructors — do this after the prereq append so they get sources too).
+                _attach_question_sources(repo, course_id, variant["questions"])
                 return {"status": "completed", "concept_count": len(simple),
                         "prerequisite_count": prereq_count,
                         "variants": [variant], "needs_rebuild": needs_rebuild}
@@ -4535,6 +4959,7 @@ def _register_questions(app: FastAPI, deps) -> None:
                 if caller.role != Role.PROFESSOR:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
+                _require_course_access(repo, caller, course_id)
                 _require_syllabus(repo, course_id)
 
                 graph = _query_graph_version(repo, caller.org_id, course_id)
@@ -4558,6 +4983,7 @@ def _register_questions(app: FastAPI, deps) -> None:
                 variant["title"] = variant["title"].split(" · ")[0]
                 variant["angle_label"] = None
                 variant["questions"] = assemble_questions(variant["distribution"], banks)
+                _attach_question_sources(repo, course_id, variant["questions"])
                 return {"status": "completed", "concept_count": len(simple),
                         "variants": [variant], "regenerated": True}
             finally:
@@ -4584,6 +5010,7 @@ def _register_questions(app: FastAPI, deps) -> None:
                 if caller.role != Role.PROFESSOR:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
+                _require_course_access(repo, caller, course_id)
                 _require_syllabus(repo, course_id)
                 if not req.questions:
                     return {"status": "error", "message": "no questions to assign"}
@@ -4646,6 +5073,7 @@ def _register_questions(app: FastAPI, deps) -> None:
                     cfg = _json.dumps({
                         "adaptive": True, "max_questions": len(question_ids),
                         "time_limit_minutes": req.duration_minutes,
+                        "answer_time_limit_seconds": req.answer_time_limit_seconds,
                         "difficulty": req.difficulty, "shuffle_questions": False,
                         "include_case": req.include_case,
                         # Snapshot the week scope so it stays attributed to this
@@ -4712,6 +5140,8 @@ def _register_questions(app: FastAPI, deps) -> None:
                 if caller.role != Role.PROFESSOR:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
+                # Any course member (co-instructor / GSI) may edit, not just the author.
+                _require_entity_access(repo, caller, "assignment", assignment_id)
                 if not req.questions:
                     return {"status": "error", "message": "no questions to assign"}
 
@@ -4719,9 +5149,8 @@ def _register_questions(app: FastAPI, deps) -> None:
                     cur.execute(
                         """SELECT course_id, question_set_id, status
                            FROM assignment
-                           WHERE assignment_id = %s::uuid AND org_id = %s::uuid
-                             AND created_by = %s""",
-                        (assignment_id, caller.org_id, caller.user_id),
+                           WHERE assignment_id = %s::uuid AND org_id = %s::uuid""",
+                        (assignment_id, caller.org_id),
                     )
                     arow = cur.fetchone()
                     if not arow:
@@ -4839,6 +5268,7 @@ def _register_questions(app: FastAPI, deps) -> None:
                     cfg = _json.dumps({
                         "adaptive": True, "max_questions": len(question_ids),
                         "time_limit_minutes": req.duration_minutes,
+                        "answer_time_limit_seconds": req.answer_time_limit_seconds,
                         "difficulty": req.difficulty, "shuffle_questions": False,
                         "include_case": req.include_case,
                         "scope_session_id": req.session_id,
@@ -4914,6 +5344,8 @@ def _register_questions(app: FastAPI, deps) -> None:
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
 
                 repo.set_tenant(caller.org_id)
+                # Staff only: professors need membership; students are denied.
+                _require_course_reader(repo, caller, course_id)
 
                 # Check if points column exists
                 has_points = False
@@ -4926,7 +5358,8 @@ def _register_questions(app: FastAPI, deps) -> None:
 
                 points_col = ", points" if has_points else ""
                 sql = f"""SELECT question_id, course_id, concept_ids, text,
-                                question_type, difficulty, status, created_by, created_at{points_col}
+                                question_type, difficulty, status, created_by, created_at{points_col},
+                                source_chunks
                          FROM question
                          WHERE course_id = %s"""
                 params = [course_id]
@@ -4956,7 +5389,14 @@ def _register_questions(app: FastAPI, deps) -> None:
                         "created_at": r[8].isoformat() if r[8] else None,
                         "points": r[9] if has_points and len(r) > 9 else 1,
                     }
+                    q_data["_source_chunks"] = r[-1] if len(r) > (10 if has_points else 9) else []
                     questions.append(q_data)
+
+                # Staff-only route (_require_course_reader above): where each
+                # question came from (file + slide/page). One batched lookup.
+                _attach_question_sources(repo, course_id, questions, chunks_key="_source_chunks")
+                for q_data in questions:
+                    q_data.pop("_source_chunks", None)
 
                 return {"questions": questions, "total": len(questions)}
             finally:
@@ -4981,11 +5421,22 @@ def _register_questions(app: FastAPI, deps) -> None:
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
 
                 repo.set_tenant(caller.org_id)
+                if caller.role == Role.PROFESSOR:
+                    _require_entity_access(repo, caller, "question", question_id)
+                else:
+                    # Students are denied (staff-only via _require_course_reader); admins org-wide.
+                    with repo.conn.cursor() as cur:
+                        q_course = _ca.course_id_for(cur, "question", question_id)
+                    if q_course is None and caller.role != Role.PLATFORM_ADMIN:
+                        raise AuthorizationError("question not found")
+                    if q_course is not None:
+                        _require_course_reader(repo, caller, q_course)
 
                 with repo.conn.cursor() as cur:
                     cur.execute(
                         """SELECT question_id, course_id, concept_ids, text,
-                                  question_type, difficulty, status, created_by, created_at
+                                  question_type, difficulty, status, created_by, created_at,
+                                  source_chunks
                            FROM question WHERE question_id = %s""",
                         (question_id,),
                     )
@@ -4995,7 +5446,7 @@ def _register_questions(app: FastAPI, deps) -> None:
                     raise AuthorizationError("question not found")
 
                 diff_data = row[5] if isinstance(row[5], dict) else _json.loads(row[5]) if row[5] else {}
-                return {
+                out = {
                     "question_id": str(row[0]),
                     "course_id": str(row[1]),
                     "concept_ids": row[2] if isinstance(row[2], list) else _json.loads(row[2]) if row[2] else [],
@@ -5005,7 +5456,12 @@ def _register_questions(app: FastAPI, deps) -> None:
                     "status": row[6],
                     "created_by": row[7],
                     "created_at": row[8].isoformat() if row[8] else None,
+                    "_source_chunks": row[9] if len(row) > 9 else [],
                 }
+                # Staff-only (students denied above): file + slide/page provenance.
+                _attach_question_sources(repo, out["course_id"], [out], chunks_key="_source_chunks")
+                out.pop("_source_chunks", None)
+                return out
             finally:
                 _release_repo(d, repo)
         return _guard(deps, _do)
@@ -5029,6 +5485,7 @@ def _register_questions(app: FastAPI, deps) -> None:
                     raise AuthorizationError("professor role required")
 
                 repo.set_tenant(caller.org_id)
+                _require_entity_access(repo, caller, "question", question_id)
 
                 with repo.conn.cursor() as cur:
                     cur.execute(
@@ -5098,6 +5555,7 @@ def _register_questions(app: FastAPI, deps) -> None:
                     raise AuthorizationError("professor role required")
 
                 repo.set_tenant(caller.org_id)
+                _require_entity_access(repo, caller, "question", question_id)
 
                 with repo.conn.cursor() as cur:
                     cur.execute(
@@ -5141,6 +5599,7 @@ def _register_questions(app: FastAPI, deps) -> None:
                     raise AuthorizationError("professor role required")
 
                 repo.set_tenant(caller.org_id)
+                _require_entity_access(repo, caller, "question", question_id)
 
                 with repo.conn.cursor() as cur:
                     cur.execute(
@@ -5313,6 +5772,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 if caller.role != Role.PROFESSOR:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
+                _require_course_access(repo, caller, course_id)
 
                 question_ids = req.question_ids
                 if not question_ids:
@@ -5354,6 +5814,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     "adaptive": config_raw.get("adaptive", True),
                     "max_questions": len(question_ids),
                     "time_limit_minutes": config_raw.get("duration_minutes"),
+                    "answer_time_limit_seconds": _clean_answer_limit(config_raw.get("answer_time_limit_seconds")),
                     "difficulty": config_raw.get("difficulty", "balanced"),
                     "shuffle_questions": config_raw.get("shuffle_questions", False),
                     "include_case": config_raw.get("include_case", False),
@@ -5405,6 +5866,8 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
                 repo.set_tenant(caller.org_id)
+                # Staff only (students use /api/student/dashboard).
+                _require_course_reader(repo, caller, course_id)
 
                 # Opportunistically purge the caller's abandoned (stale) drafts,
                 # then return the rest INCLUDING recent drafts — the UI shows them
@@ -5457,6 +5920,8 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
                 repo.set_tenant(caller.org_id)
+                # Professors: membership. Students: enrolled + not a draft.
+                _require_assignment_reader(repo, caller, assignment_id)
 
                 with repo.conn.cursor() as cur:
                     cur.execute("""SELECT 1 FROM information_schema.columns
@@ -5528,6 +5993,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 if caller.role != Role.PROFESSOR:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
+                _require_entity_access(repo, caller, "assignment", assignment_id)
 
                 with repo.conn.cursor() as cur:
                     cur.execute("SELECT config FROM assignment WHERE assignment_id = %s::uuid",
@@ -5595,6 +6061,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 if caller.role != Role.PROFESSOR:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
+                _require_entity_access(repo, caller, "assignment", assignment_id)
 
                 with repo.conn.cursor() as cur:
                     cur.execute("""SELECT 1 FROM information_schema.columns
@@ -5614,7 +6081,8 @@ def _register_delivery(app: FastAPI, deps) -> None:
 
                 with repo.conn.cursor() as cur:
                     cur.execute(
-                        """SELECT q.question_id, q.text, q.concept_ids, qsm.position
+                        """SELECT q.question_id, q.text, q.concept_ids, qsm.position,
+                                  q.source_chunks
                            FROM question_set_membership qsm
                            JOIN question q ON q.question_id = qsm.question_id
                            WHERE qsm.question_set_id = %s::uuid
@@ -5624,6 +6092,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     qrows = cur.fetchall()
 
                 questions = []
+                prov = []
                 for qr in qrows:
                     concept_ids = qr[2] if isinstance(qr[2], list) else []
                     questions.append({
@@ -5632,6 +6101,13 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         "text": qr[1],
                         "index": qr[3],
                     })
+                    prov.append({"concept_ids": concept_ids,
+                                 "source_chunks": qr[4] if len(qr) > 4 else []})
+                # Professor-only route (role checked above). Feeds the builder's
+                # continue-draft view; the student-view preview page ignores it.
+                _attach_question_sources(repo, str(arow[0]), prov)
+                for q, p in zip(questions, prov):
+                    q["sources"] = p["sources"]
 
                 # Case materials — mirror ASSIGNMENT_CASE (only when case-based).
                 case_materials = []
@@ -5656,6 +6132,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     "status": arow[4],
                     "difficulty": cfg.get("difficulty", "balanced"),
                     "duration_minutes": cfg.get("time_limit_minutes"),
+                    "answer_time_limit_seconds": cfg.get("answer_time_limit_seconds"),
                     "include_case": bool(cfg.get("include_case")),
                     "question_count": len(questions),
                     "questions": questions,
@@ -5683,6 +6160,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 if caller.role != Role.PROFESSOR:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
+                _require_entity_access(repo, caller, "assignment", assignment_id)
 
                 with repo.conn.cursor() as cur:
                     cur.execute(
@@ -5824,12 +6302,14 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 if caller.role != Role.PROFESSOR:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
+                # Any course member may publish (co-instructors), not just the author.
+                _require_entity_access(repo, caller, "assignment", assignment_id)
                 with repo.conn.cursor() as cur:
                     cur.execute(
                         """UPDATE assignment SET status = 'active'
-                           WHERE assignment_id = %s::uuid AND created_by = %s
+                           WHERE assignment_id = %s::uuid
                            RETURNING assignment_id""",
-                        (assignment_id, caller.user_id),
+                        (assignment_id,),
                     )
                     if not cur.fetchone():
                         raise AuthorizationError("draft not found")
@@ -5894,7 +6374,8 @@ def _register_delivery(app: FastAPI, deps) -> None:
         x_user_id: str = Header("operator"),
         x_role: str = Header("professor"),
     ):
-        """Delete a draft assignment and all related data, owner-only (mirrors delete_assignment)."""
+        """Delete a draft assignment and all related data. Any course member may
+        discard (co-instructors), mirroring delete_assignment."""
         def _do():
             d = deps(); repo = _request_repo(d)
             try:
@@ -5903,14 +6384,15 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 if caller.role != Role.PROFESSOR:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
+                _require_entity_access(repo, caller, "assignment", assignment_id)
 
-                # Verify draft exists, is owned by caller, and is still a draft
+                # Verify the draft exists and is still a draft
                 with repo.conn.cursor() as cur:
                     cur.execute(
                         """SELECT question_set_id FROM assignment
                            WHERE assignment_id = %s::uuid AND org_id = %s::uuid
-                             AND created_by = %s AND status = 'draft'""",
-                        (assignment_id, caller.org_id, caller.user_id),
+                             AND status = 'draft'""",
+                        (assignment_id, caller.org_id),
                     )
                     row = cur.fetchone()
                     if not row:
@@ -5973,9 +6455,9 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     # is a FK, so removing the set first violates the constraint.
                     cur.execute(
                         """DELETE FROM assignment
-                           WHERE assignment_id = %s::uuid AND created_by = %s AND status = 'draft'
+                           WHERE assignment_id = %s::uuid AND status = 'draft'
                            RETURNING assignment_id""",
-                        (assignment_id, caller.user_id),
+                        (assignment_id,),
                     )
                     if not cur.fetchone():
                         raise AuthorizationError("draft not found")
@@ -6014,6 +6496,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 if caller.role != Role.PROFESSOR:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
+                _require_entity_access(repo, caller, "assignment", assignment_id)
 
                 with repo.conn.cursor() as cur:
                     cur.execute(
@@ -6046,6 +6529,9 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
                 repo.set_tenant(caller.org_id)
+                # Professors: membership. Students: enrolled + not a draft (and the
+                # results below are always the caller's own).
+                _require_assignment_reader(repo, caller, assignment_id)
                 return _query_exam_results(repo, assignment_id, caller.user_id,
                                            for_student=caller.role != Role.PROFESSOR)
             finally:
@@ -6083,7 +6569,17 @@ def _register_delivery(app: FastAPI, deps) -> None:
 
                 if not arow:
                     raise AuthorizationError("assignment not found")
-                is_preview = _start_is_preview(arow[4], arow[5], caller.role, caller.user_id)
+                owner = arow[5]
+                if caller.role == Role.PROFESSOR:
+                    # Professors may only start (dry-run) assignments of courses they
+                    # are a member of; any member may preview a co-instructor's draft.
+                    _require_course_access(repo, caller, arow[1])
+                    owner = caller.user_id
+                elif caller.role == Role.STUDENT:
+                    # Students start only exams of courses they are enrolled in;
+                    # drafts are refused by _start_is_preview below.
+                    _require_student_enrolled(repo, caller, arow[1])
+                is_preview = _start_is_preview(arow[4], owner, caller.role, caller.user_id)
 
                 # Single-attempt enforcement: assignments and exams can't be retaken
                 # once completed — only practice tests may be re-taken. Previews (a
@@ -6968,6 +7464,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 if caller.role != Role.PROFESSOR:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
+                _require_turn_access(repo, caller, turn_id)
                 audio_key = None
                 try:
                     with repo.conn.cursor() as cur:
@@ -7013,8 +7510,10 @@ def _register_delivery(app: FastAPI, deps) -> None:
 
                 if not srow:
                     raise AuthorizationError("session not found")
-                if caller.role != Role.PROFESSOR and srow[2] != caller.user_id:
-                    raise AuthorizationError("access denied")
+                if caller.role == Role.PROFESSOR:
+                    _require_course_access(repo, caller, srow[3])
+                else:
+                    _require_own_session(repo, caller, srow[2], srow[3])
 
                 assignment_id = str(srow[1])
 
@@ -7123,7 +7622,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
 
                 with repo.conn.cursor() as cur:
                     cur.execute(
-                        """SELECT student_id FROM exam_session
+                        """SELECT student_id, course_id FROM exam_session
                            WHERE session_id = %s::uuid""",
                         (session_id,),
                     )
@@ -7131,8 +7630,10 @@ def _register_delivery(app: FastAPI, deps) -> None:
 
                 if not srow:
                     raise AuthorizationError("session not found")
-                if caller.role != Role.PROFESSOR and srow[0] != caller.user_id:
-                    raise AuthorizationError("access denied")
+                if caller.role == Role.PROFESSOR:
+                    _require_exam_session_access(repo, caller, session_id)
+                else:
+                    _require_own_session(repo, caller, srow[0], srow[1])
 
                 from backend.delivery.sse import SessionEventStream
                 stream = SessionEventStream(None, session_id)
@@ -7198,6 +7699,13 @@ def _register_evaluation(app: FastAPI, deps) -> None:
 
                 if not row:
                     raise AuthorizationError("evaluation not found for this turn")
+                if caller.role == Role.PROFESSOR:
+                    _require_course_access(repo, caller, row[8])
+                elif caller.role == Role.STUDENT:
+                    # Only the student's own evaluation, in a course they're enrolled in.
+                    _require_own_session(repo, caller, row[6], row[8])
+                elif caller.role != Role.PLATFORM_ADMIN:
+                    raise AuthorizationError("evaluation not found for this turn")
 
                 raw = row[4] if isinstance(row[4], dict) else (_json.loads(row[4]) if row[4] else {})
                 return {
@@ -7243,8 +7751,10 @@ def _register_evaluation(app: FastAPI, deps) -> None:
 
                 if not srow:
                     raise AuthorizationError("session not found")
-                if caller.role != Role.PROFESSOR and srow[1] != caller.user_id:
-                    raise AuthorizationError("access denied")
+                if caller.role == Role.PROFESSOR:
+                    _require_course_access(repo, caller, srow[3])
+                else:
+                    _require_own_session(repo, caller, srow[1], srow[3])
 
                 # Practice tests anonymize the student's IDENTITY to the professor
                 # (the session list shows "Student N", never the email — S-E-2.2).
@@ -7277,7 +7787,8 @@ def _register_evaluation(app: FastAPI, deps) -> None:
                         """SELECT e.turn_id, e.eds_score, e.eds_bucket,
                                   e.raw_llm_output, e.eds_components,
                                   st.turn_index, st.sub_turn_index,
-                                  st.student_answer, q.text
+                                  st.student_answer, q.text,
+                                  q.concept_ids, q.source_chunks
                            FROM evaluation e
                            JOIN session_turn st ON st.turn_id = e.turn_id
                            LEFT JOIN question q ON q.question_id = st.question_id
@@ -7318,6 +7829,16 @@ def _register_evaluation(app: FastAPI, deps) -> None:
                         "rationale": _threshold_rationale(score, er[2], comp, fb),
                         "has_audio": False,
                     })
+
+                # Question provenance (file + slide/page) — PROFESSOR view only;
+                # a student reading their own released grade never gets it.
+                if caller.role == Role.PROFESSOR:
+                    prov = [{"concept_ids": er[9] if len(er) > 9 else [],
+                             "source_chunks": er[10] if len(er) > 10 else []}
+                            for er in eval_rows]
+                    _attach_question_sources(repo, str(srow[3]), prov)
+                    for e, p in zip(evaluations, prov):
+                        e["question_sources"] = p["sources"]
 
                 # Mark turns that have a stored audio clip (guarded: audio_key is
                 # migration_028; absent on an un-migrated DB → no audio).
@@ -7396,6 +7917,7 @@ def _register_evaluation(app: FastAPI, deps) -> None:
                 if caller.role != Role.PROFESSOR:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
+                _require_exam_session_access(repo, caller, session_id)
 
                 with repo.conn.cursor() as cur:
                     cur.execute(
@@ -7504,6 +8026,7 @@ def _register_evaluation(app: FastAPI, deps) -> None:
                 if caller.role != Role.PROFESSOR:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
+                _require_entity_access(repo, caller, "assignment", assignment_id)
 
                 with repo.conn.cursor() as cur:
                     cur.execute(
@@ -7647,6 +8170,7 @@ def _register_evaluation(app: FastAPI, deps) -> None:
                 if caller.role != Role.PROFESSOR:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
+                _require_grade_access(repo, caller, grade_id)
 
                 with repo.conn.cursor() as cur:
                     cur.execute(
@@ -7702,6 +8226,8 @@ def _register_delete_endpoints(app: FastAPI, deps) -> None:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
                 repo.set_tenant(caller.org_id)
+                # Staff only: professors need membership; students are denied.
+                _require_course_reader(repo, caller, course_id)
 
                 with repo.conn.cursor() as cur:
                     cur.execute(
@@ -7782,6 +8308,7 @@ def _register_delete_endpoints(app: FastAPI, deps) -> None:
                         raise AuthorizationError("material not found")
                     target_id = str(row[0])
                     course_id = str(row[1])
+                _require_course_access(repo, caller, course_id)
 
                 # Delete in order: chunks -> material_versions -> material
                 with repo.conn.cursor() as cur:
@@ -7852,6 +8379,7 @@ def _register_delete_endpoints(app: FastAPI, deps) -> None:
                 if caller.role != Role.PROFESSOR:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
+                _require_entity_access(repo, caller, "assignment", assignment_id)
 
                 # Verify assignment exists and belongs to this org
                 with repo.conn.cursor() as cur:

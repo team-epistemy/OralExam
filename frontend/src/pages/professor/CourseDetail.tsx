@@ -1,13 +1,13 @@
 import { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import { useParams, Link, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { FileText, Network, ClipboardList, Upload, Trash2, AlertTriangle, Eye, Loader2, Users, Copy, Check, Save, KeyRound, ChevronDown, ChevronRight, BarChart3, BookOpen, Pencil, XCircle, Flag } from 'lucide-react';
+import { FileText, Network, ClipboardList, Upload, Trash2, AlertTriangle, Eye, Loader2, Users, Copy, Check, Save, KeyRound, ChevronDown, ChevronRight, BarChart3, BookOpen, Pencil, XCircle, Flag, UserCog, ArrowUp, ArrowDown } from 'lucide-react';
 import { get, post, put, del } from '../../api/client';
 import { Breadcrumbs } from '../../components/Breadcrumbs';
 import { OverflowMenu } from '../../components/OverflowMenu';
 import { useToast } from '../../components/Toast';
 import type { Material } from '../../api/materials';
-import { listMaterials } from '../../api/materials';
+import { listMaterials, reorderMaterials } from '../../api/materials';
 import { createStudentsBatch, dropCourseStudent, resetStudentPassword } from '../../api/students';
 import { listStudents, deleteCourse, getSyllabus, type Syllabus } from '../../api/courses';
 import { DEFAULT_ORG, appPath } from '../../config';
@@ -16,6 +16,7 @@ import { listFlags, createFlag } from '../../api/flags';
 import { getGapNote } from '../../api/gapNote';
 import DocumentViewerModal from '../../components/DocumentViewerModal';
 import DocumentGraphModal from '../../components/DocumentGraphModal';
+import CoursePeople from './CoursePeople';
 
 // Cytoscape is heavy — load it only when a graph is actually rendered.
 const ConceptGraphCanvas = lazy(() => import('../../components/ConceptGraphCanvas'));
@@ -33,10 +34,10 @@ interface Course {
   join_code?: string;
 }
 
-type Tab = 'graph' | 'assignments' | 'students' | 'performance';
+type Tab = 'graph' | 'assignments' | 'students' | 'people' | 'performance';
 
 // Materials no longer has its own tab — it's Step 1 inside the Assignments tab.
-const TABS: Tab[] = ['assignments', 'students', 'performance', 'graph'];
+const TABS: Tab[] = ['assignments', 'students', 'people', 'performance', 'graph'];
 
 export default function CourseDetail() {
   const { courseId } = useParams<{ courseId: string }>();
@@ -113,6 +114,7 @@ export default function CourseDetail() {
   const tabs = [
     { id: 'assignments' as Tab, label: 'Assignments', icon: ClipboardList },
     { id: 'students' as Tab, label: 'Students', icon: Users },
+    { id: 'people' as Tab, label: 'People', icon: UserCog },
     { id: 'performance' as Tab, label: 'Performance', icon: BarChart3 },
     { id: 'graph' as Tab, label: 'Concept Graph', icon: Network },
   ];
@@ -178,12 +180,13 @@ export default function CourseDetail() {
           materials={materials} syllabus={syllabus} queryClient={queryClient} />
       )}
       {activeTab === 'students' && <StudentsTab courseId={courseId!} />}
+      {activeTab === 'people' && <CoursePeople courseId={courseId!} />}
       {activeTab === 'performance' && <PerformanceTab courseId={courseId!} />}
     </div>
   );
 }
 
-function MaterialsTab({ materials, courseId, courseName, syllabus, queryClient }: {
+export function MaterialsTab({ materials, courseId, courseName, syllabus, queryClient }: {
   materials: Material[]; courseId: string; courseName: string;
   syllabus?: Syllabus | null;
   queryClient: ReturnType<typeof useQueryClient>;
@@ -255,6 +258,42 @@ function MaterialsTab({ materials, courseId, courseName, syllabus, queryClient }
   };
   const listedMaterials = materials.filter((m) => !isSyllabusMaterial(m));
 
+  // Professor-chosen display order (UX only — the concept graph ignores it).
+  // Optimistic: reorder the cached list now, persist, revert on failure.
+  const materialsKey = ['materials', courseId, courseName];
+  const reorder = useMutation({
+    mutationKey: ['reorder-materials', courseId],
+    mutationFn: (ids: string[]) => reorderMaterials(courseId, ids),
+    onMutate: async (ids: string[]) => {
+      await queryClient.cancelQueries({ queryKey: materialsKey });
+      const prev = queryClient.getQueryData<Material[]>(materialsKey);
+      if (prev) {
+        const pos = new Map(ids.map((id, i) => [id, i]));
+        const rank = (m: Material) => pos.get(materialId(m)) ?? ids.length;
+        queryClient.setQueryData<Material[]>(materialsKey, [...prev].sort((a, b) => rank(a) - rank(b)));
+      }
+      return { prev };
+    },
+    onError: (_err, _ids, ctx) => {
+      if (ctx?.prev) queryClient.setQueryData(materialsKey, ctx.prev);
+      toast.error('Could not save the new order. Please try again.');
+    },
+    onSettled: () => {
+      // Only refetch once the last in-flight reorder lands, so a quick second
+      // move isn't overwritten by a refetch of the first.
+      if (queryClient.isMutating({ mutationKey: ['reorder-materials', courseId] }) <= 1) {
+        queryClient.invalidateQueries({ queryKey: ['materials', courseId] });
+      }
+    },
+  });
+  const moveMaterial = (i: number, dir: -1 | 1) => {
+    const j = i + dir;
+    if (j < 0 || j >= listedMaterials.length) return;
+    const ids = listedMaterials.map(materialId);
+    [ids[i], ids[j]] = [ids[j], ids[i]];
+    reorder.mutate(ids);
+  };
+
   // CSV/XLSX are ingested but never graphed, so "ready" is their final state.
   const graphEligible = (m: any) => !['csv', 'xlsx'].includes((m.source_type || '').toLowerCase());
 
@@ -271,6 +310,19 @@ function MaterialsTab({ materials, courseId, courseName, syllabus, queryClient }
     const buildingGraph = raw === 'ready' && graphEligible(material) && !conceptCount;
     return (
     <div key={mvid || i} className="flex items-center gap-4 px-5 py-3">
+      {/* Reorder — up/down buttons (no drag-and-drop dependency) */}
+      <div className="flex flex-col -my-1">
+        <button onClick={() => moveMaterial(i, -1)} disabled={i === 0} title="Move up"
+          aria-label={`Move ${name} up`}
+          className="p-0.5 text-gray-400 hover:text-gray-700 disabled:opacity-25 disabled:cursor-not-allowed rounded transition-colors">
+          <ArrowUp className="w-3.5 h-3.5" />
+        </button>
+        <button onClick={() => moveMaterial(i, 1)} disabled={i === listedMaterials.length - 1} title="Move down"
+          aria-label={`Move ${name} down`}
+          className="p-0.5 text-gray-400 hover:text-gray-700 disabled:opacity-25 disabled:cursor-not-allowed rounded transition-colors">
+          <ArrowDown className="w-3.5 h-3.5" />
+        </button>
+      </div>
       <FileText className="w-4 h-4 text-gray-400" />
       <div className="flex-1 min-w-0">
         <p className="text-sm font-medium text-gray-900 truncate">{name}</p>
@@ -391,7 +443,14 @@ function MaterialsTab({ materials, courseId, courseName, syllabus, queryClient }
             Uploaded materials ({listedMaterials.length})
           </button>
           {listOpen && (
-            <div className="divide-y divide-gray-100 border-t border-gray-100">{listedMaterials.map(renderRow)}</div>
+            <div className="border-t border-gray-100">
+              {listedMaterials.length > 1 && (
+                <p className="px-5 pt-2 text-xs text-gray-400">
+                  Use the arrows to reorder. This only changes how the list is shown — not the concept graph.
+                </p>
+              )}
+              <div className="divide-y divide-gray-100">{listedMaterials.map(renderRow)}</div>
+            </div>
           )}
         </div>
       )}
