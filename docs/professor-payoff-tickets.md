@@ -32,9 +32,9 @@ tested backend logic in `backend/app/performance.py` (`tests/test_performance.py
 - **Cannot reach "green" in-session:** needs SES setup + a deploy; land the pure digest builder + schema first, wire infra in a deploy PR.
 
 > **Status update (shipped):**
-> - **P-P-4.1** — flag CRUD + instructor surfacing shipped (`migration_030`, `topic_flag`,
+> - **P-P-4.1** — flag CRUD + instructor surfacing shipped (`migration_032`, `topic_flag`,
 >   `POST/GET …/flags`, Flag control + list in PerformanceTab). GSI-view surfacing still rides the GSI epic.
-> - **P-P-4.2** — pure `build_deadline_digest` + `should_send_deadline_digest` + `migration_031`
+> - **P-P-4.2** — pure `build_deadline_digest` + `should_send_deadline_digest` + `migration_033`
 >   (`deadline_at`/`deadline_notified_at`) + live **preview** endpoint & GradeView modal shipped.
 >   Remaining for green: SES send path + deadline scheduler (deploy PR).
 > - **P-P-2.1** — deterministic core shipped: `prereq_trace` + `cluster_errors` + `compose_gap_note`

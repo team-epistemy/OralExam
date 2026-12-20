@@ -1,4 +1,4 @@
--- migration_030: topics an instructor flags to revisit (P-P-4.1). Scoped to a course
+-- migration_032: topics an instructor flags to revisit (P-P-4.1). Scoped to a course
 -- (+ optional assignment), surfaced on the instructor view now and on the GSI section
 -- view once that role exists. Owner-created (migrate task); the runtime role lacks
 -- CREATE, so the endpoint guards on to_regclass and reports clearly if un-migrated.

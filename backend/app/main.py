@@ -208,23 +208,27 @@ def migrate() -> None:
             print(f"applying {migration_029.name} ...")
             cur.execute(migration_029.read_text())
 
-        # Always apply migration_030 (topic_flag table, P-P-4.1; idempotent)
-        migration_030 = db_dir / "migration_030_topic_flag.sql"
-        if migration_030.exists():
-            print(f"applying {migration_030.name} ...")
-            cur.execute(migration_030.read_text())
+        # migrations 030/031 (course_member, material_sort_order) come from the
+        # co-instructors line and are added here when that merges; our payoff/
+        # scheduler migrations were renumbered to 032–034 to avoid the clash.
 
-        # Always apply migration_031 (assignment deadline digest cols, P-P-4.2; idempotent)
-        migration_031 = db_dir / "migration_031_deadline_digest.sql"
-        if migration_031.exists():
-            print(f"applying {migration_031.name} ...")
-            cur.execute(migration_031.read_text())
-
-        # Always apply migration_032 (scheduled_notice reminder ledger, S-C-3.3; idempotent)
-        migration_032 = db_dir / "migration_032_scheduled_notice.sql"
+        # Always apply migration_032 (topic_flag table, P-P-4.1; idempotent)
+        migration_032 = db_dir / "migration_032_topic_flag.sql"
         if migration_032.exists():
             print(f"applying {migration_032.name} ...")
             cur.execute(migration_032.read_text())
+
+        # Always apply migration_033 (assignment deadline digest cols, P-P-4.2; idempotent)
+        migration_033 = db_dir / "migration_033_deadline_digest.sql"
+        if migration_033.exists():
+            print(f"applying {migration_033.name} ...")
+            cur.execute(migration_033.read_text())
+
+        # Always apply migration_034 (scheduled_notice reminder ledger, S-C-3.3; idempotent)
+        migration_034 = db_dir / "migration_034_scheduled_notice.sql"
+        if migration_034.exists():
+            print(f"applying {migration_034.name} ...")
+            cur.execute(migration_034.read_text())
 
     conn.commit()
     print("all schemas applied")

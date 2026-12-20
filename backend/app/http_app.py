@@ -2101,7 +2101,7 @@ def _register_course_ops(app: FastAPI, deps) -> None:
                 with repo.conn.cursor() as cur:
                     cur.execute("SELECT to_regclass('public.topic_flag')")
                     if cur.fetchone()[0] is None:
-                        return {"status": "error", "message": "topic_flag table not present — run migration_030."}
+                        return {"status": "error", "message": "topic_flag table not present — run migration_032."}
                     flag_id = str(_uuid.uuid4())
                     cur.execute(
                         """INSERT INTO topic_flag
@@ -5563,7 +5563,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                                 (_json.dumps(config), assignment_id))
                     except Exception:
                         repo.conn.rollback()
-                        return {"status": "error", "message": "deadline_at column not present — run migration_031."}
+                        return {"status": "error", "message": "deadline_at column not present — run migration_033."}
                 repo.conn.commit()
                 return {"status": "ok",
                         "deadline_at": deadline_val.isoformat() if deadline_val else None,

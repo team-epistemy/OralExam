@@ -10,11 +10,11 @@ One scheduler unblocks three yellow items at once:
 
 | Piece | Where | Status |
 |---|---|---|
-| `assignment.deadline_at`, `deadline_notified_at` | `migration_031` | applied (dev) |
+| `assignment.deadline_at`, `deadline_notified_at` | `migration_033` | applied (dev) |
 | Digest content builder `build_deadline_digest(agg)` | `emails.py` | shipped + tested |
 | Idempotency rule `should_send_deadline_digest()` | `emails.py` | shipped + tested |
 | **Planner** `plan_deadline_actions(now, …)` | `scheduler.py` | **shipped + tested** |
-| **Reminder ledger** `scheduled_notice` | `migration_032` | **shipped (migrate-registered)** |
+| **Reminder ledger** `scheduled_notice` | `migration_034` | **shipped (migrate-registered)** |
 | **Email send adapter** `send_email()` (Resend) | `email_send.py` | **shipped + tested** (no-op until key provisioned) |
 | Email/scheduler config (`email_*`, `scheduler_secret`) | `config.py` | **shipped** |
 | Async worker pattern (SQS consumer) | `main.py worker`, `factory.build_worker` | exists (ingest/eval/questions) |
@@ -63,7 +63,7 @@ on the `scheduled_notice` ledger.
 ## Data model — one new table
 
 ```sql
--- migration_032 (owner-run + grant to epistemy_app)
+-- migration_034 (owner-run + grant to epistemy_app)
 CREATE TABLE IF NOT EXISTS scheduled_notice (
     assignment_id UUID NOT NULL,
     recipient     TEXT NOT NULL,          -- student email/id reminded
@@ -101,7 +101,7 @@ digest's completion denominator).
 
 - **Phase A — pure core (this PR):** `plan_deadline_actions` + tests; builder +
   idempotency rule already shipped. No infra, nothing to deploy.
-- **Phase B — IO shell:** `migration_032` (scheduled_notice), the `send_email`
+- **Phase B — IO shell:** `migration_034` (scheduled_notice), the `send_email`
   adapter for the chosen provider, `GET/POST /internal/scheduler/tick` (shared
   secret), and the apply loop wiring planner → actions.
 - **Phase C — deploy:** provision the provider key (AWS SM + GCP SM), stand up the
