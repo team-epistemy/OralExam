@@ -2159,6 +2159,10 @@ def _start_is_preview(status, owner, caller_role, caller_user_id) -> bool:
     start; raise AuthorizationError for anything else. `owner` is the identity
     allowed to preview: start_exam passes the caller itself once course
     membership has been verified (co-instructors can dry-run each other's drafts)."""
+    # Admin act-as test runs are ALWAYS previews — even on an active assignment —
+    # so they never count against attempts or land in the professor's analytics.
+    if caller_role == Role.PLATFORM_ADMIN and owner == caller_user_id:
+        return True
     if status == "active":
         return False
     if (status == "draft" and caller_role == Role.PROFESSOR
@@ -2394,8 +2398,8 @@ def _register_course_ops(app: FastAPI, deps) -> None:
         def _do():
             d = deps(); repo = _request_repo(d)
             try:
-                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
-                _require_course_access(repo, caller, course_id)
+                caller = _pro_or_admin(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id, allow_admin=True)
                 _ensure_enrollment_table(repo)
                 with repo.conn.cursor() as cur:
                     cur.execute("""SELECT student_email, created_at FROM enrollment
@@ -2558,8 +2562,8 @@ def _register_course_ops(app: FastAPI, deps) -> None:
         def _do():
             d = deps(); repo = _request_repo(d)
             try:
-                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
-                _require_course_access(repo, caller, course_id)
+                caller = _pro_or_admin(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id, allow_admin=True)
                 with repo.conn.cursor() as cur:
                     has_scope = _session_scope_col(cur)
                     scope_col = ", in_scope_concepts" if has_scope else ""
@@ -2771,8 +2775,8 @@ def _register_course_ops(app: FastAPI, deps) -> None:
         def _do():
             d = deps(); repo = _request_repo(d)
             try:
-                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
-                _require_course_access(repo, caller, course_id)
+                caller = _pro_or_admin(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id, allow_admin=True)
                 _ensure_syllabus_table(repo)
                 with repo.conn.cursor() as cur:
                     cur.execute("SELECT material_id, material_version_id, file_name FROM course_syllabus WHERE course_id = %s::uuid", (course_id,))
@@ -4069,10 +4073,10 @@ def _register_graph(app: FastAPI, deps) -> None:
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in (Role.PROFESSOR, Role.PLATFORM_ADMIN):
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
-                _require_course_access(repo, caller, course_id)
+                _require_course_access(repo, caller, course_id, allow_admin=True)
                 with repo.conn.cursor() as cur:
                     cur.execute("SELECT to_regclass('public.document_concept')")
                     if cur.fetchone()[0] is None:
@@ -4153,10 +4157,10 @@ def _register_graph(app: FastAPI, deps) -> None:
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in (Role.PROFESSOR, Role.PLATFORM_ADMIN):
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
-                _require_entity_access(repo, caller, "material_version", material_version_id)
+                _require_entity_access(repo, caller, "material_version", material_version_id, allow_admin=True)
                 with repo.conn.cursor() as cur:
                     g = document_graph(cur, caller.org_id, material_version_id)
                     cur.execute("SELECT file_name FROM material_version WHERE material_version_id = %s::uuid",
@@ -6106,17 +6110,17 @@ def _register_delivery(app: FastAPI, deps) -> None:
         Returns the same question payload as ASSIGNMENT_START (question text +
         derived topic + position) plus the meta needed to render the exam chrome
         and the case materials — but never creates an exam_session, submits an
-        answer, or grades anything. Professors only (tenant-scoped)."""
+        answer, or grades anything. Professors; admins may preview for act-as (P-S-5.2)."""
         def _do():
             d = deps()
             repo = _request_repo(d)
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in (Role.PROFESSOR, Role.PLATFORM_ADMIN):
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
-                _require_entity_access(repo, caller, "assignment", assignment_id)
+                _require_entity_access(repo, caller, "assignment", assignment_id, allow_admin=True)
 
                 with repo.conn.cursor() as cur:
                     cur.execute("""SELECT 1 FROM information_schema.columns
@@ -6205,17 +6209,17 @@ def _register_delivery(app: FastAPI, deps) -> None:
         x_user_id: str = Header("operator"),
         x_role: str = Header("professor"),
     ):
-        """List all exam sessions for an assignment (professor only)."""
+        """List all exam sessions for an assignment (professor; admin act-as read)."""
         def _do():
             d = deps()
             repo = _request_repo(d)
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in (Role.PROFESSOR, Role.PLATFORM_ADMIN):
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
-                _require_entity_access(repo, caller, "assignment", assignment_id)
+                _require_entity_access(repo, caller, "assignment", assignment_id, allow_admin=True)
 
                 with repo.conn.cursor() as cur:
                     cur.execute(
@@ -6629,6 +6633,12 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     # Professors may only start (dry-run) assignments of courses they
                     # are a member of; any member may preview a co-instructor's draft.
                     _require_course_access(repo, caller, arow[1])
+                    owner = caller.user_id
+                elif caller.role == Role.PLATFORM_ADMIN:
+                    # Admin act-as (P-S-5.2): run the check to test it. Always a
+                    # preview (see _start_is_preview), so it never counts or shows
+                    # up in the professor's analytics.
+                    _require_course_access(repo, caller, arow[1], allow_admin=True)
                     owner = caller.user_id
                 elif caller.role == Role.STUDENT:
                     # Students start only exams of courses they are enrolled in;
@@ -7808,6 +7818,8 @@ def _register_evaluation(app: FastAPI, deps) -> None:
                     raise AuthorizationError("session not found")
                 if caller.role == Role.PROFESSOR:
                     _require_course_access(repo, caller, srow[3])
+                elif caller.role == Role.PLATFORM_ADMIN:
+                    _require_course_access(repo, caller, srow[3], allow_admin=True)  # act-as
                 else:
                     _require_own_session(repo, caller, srow[1], srow[3])
 
@@ -7818,7 +7830,7 @@ def _register_evaluation(app: FastAPI, deps) -> None:
                 # hidden, so an answer can't be tied back to a specific student.
                 # The student viewing their own session always sees everything.
                 with repo.conn.cursor() as cur:
-                    anon = (caller.role == Role.PROFESSOR
+                    anon = (caller.role in (Role.PROFESSOR, Role.PLATFORM_ADMIN)
                             and _assignment_is_practice(cur, str(srow[2])))
 
                 with repo.conn.cursor() as cur:
