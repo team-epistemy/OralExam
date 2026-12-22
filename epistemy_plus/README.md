@@ -57,11 +57,17 @@ no audio lost · ≥95% drug names after second pass · 0 student answers "corre
   re-sends gaps on reconnect) over `resume.ts` (pure reconciliation, mirror of
   `plan_resume`, unit-tested). Backend + storage calls are injected (decoupled, testable).
 
-Backend tests: 22 pass (recording 11, transcription 6, upload 5). Frontend `resume.test.ts`
-runs under vitest once `frontend/npm install` is present (the bare worktree has none).
+- `api.py` — the **HTTP router**, professor-gated + org-scoped, **mounted on the existing
+  platform app** (reuses its auth middleware, storage, DB pool — no second Cloud Run
+  service on the pilot's critical path; splittable later). Endpoints under `/api/plus/`:
+  `chunks/{i}/upload-url`, `chunks/{i}/ack`, `finalize`, `resume`. Wired into
+  `_register_routes`; `migration_epx_001` registered in `main.py migrate()` (owner-run).
 
-Next slices: the thin FastAPI router (`presign-chunk` / `ack` / `declare-end` / `resume`
-endpoints behind a professor gate) + app mount — a decision point (its own Cloud Run
-service vs mounted on the existing app); then wire `PgManifestStore` + run
-`db/migration_epx_001`. Still blocked on Sprint 0: the speech model, rubric, drug list,
-exam date, retention policy.
+Backend tests: 22 Epistemy+ pass; full suite 376 pass (the `/api/plus/` routes are not
+course-scoped, so the X-1 membership/student gate sweeps correctly skip them). Frontend
+`resume.test.ts` runs under vitest once `frontend/` has `node_modules` (bare worktree has none).
+
+Next slices: the device recorder wired to the real `/api/plus/` uploader + a professor
+exam-day screen; then the transcription second pass (drug-list correction) once Sprint 0
+picks the model. Still blocked on Sprint 0: speech model, rubric, drug list, exam date,
+retention policy.
