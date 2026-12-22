@@ -99,7 +99,7 @@ def build_deadline_digest(assignment_title: str, completed: int, enrolled: int, 
     }
 
 
-_REMINDER_LEAD = {"24h": "in about 24 hours", "2h": "in about 2 hours"}
+_REMINDER_LEAD = {"48h": "in about 48 hours", "24h": "in about 24 hours", "2h": "in about 2 hours"}
 
 
 def build_reminder(assignment_title: str, offset_key: str) -> dict:

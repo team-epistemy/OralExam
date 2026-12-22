@@ -46,24 +46,32 @@ def test_active_sessions_autosubmit_only_for_passed_deadlines():
     assert sorted(out["auto_submits"]) == ["s1", "s3"]   # a2's open session is untouched
 
 
-# ── reminders (S-C-3.3, 24h + 2h, per recipient, once each) ─────────────────
+# ── reminders (S-C-3.3 + P-P-4.3, 48h + 24h + 2h, per recipient, once each) ──
 def test_reminder_fires_after_crossing_the_lead_threshold():
-    # Deadline in 90 min → the 2h window is open, the 24h window long since open.
+    # Deadline in 90 min → the 2h window is open, the 24h and 48h windows long open.
     a = _asg("a1", NOW + timedelta(minutes=90), recipients=["a@x.edu"])
     out = plan_deadline_actions(NOW, [a], [], set())
     keys = {(r["recipient"], r["offset_key"]) for r in out["reminders"]}
-    assert keys == {("a@x.edu", "24h"), ("a@x.edu", "2h")}
+    assert keys == {("a@x.edu", "48h"), ("a@x.edu", "24h"), ("a@x.edu", "2h")}
+
+
+def test_48h_reminder_fires_before_the_24h_window_opens():
+    # Deadline in 30h → the 48h window is open but 24h/2h are not yet (P-P-4.3).
+    a = _asg("a1", NOW + timedelta(hours=30), recipients=["a@x.edu"])
+    out = plan_deadline_actions(NOW, [a], [], set())
+    keys = {(r["recipient"], r["offset_key"]) for r in out["reminders"]}
+    assert keys == {("a@x.edu", "48h")}
 
 
 def test_reminder_not_due_before_any_lead_window():
-    a = _asg("a1", NOW + timedelta(hours=48), recipients=["a@x.edu"])  # >24h out
+    a = _asg("a1", NOW + timedelta(hours=49), recipients=["a@x.edu"])  # >48h out
     out = plan_deadline_actions(NOW, [a], [], set())
     assert out["reminders"] == []
 
 
 def test_reminder_is_not_resent_once_in_the_ledger():
     a = _asg("a1", NOW + timedelta(minutes=90), recipients=["a@x.edu"])
-    sent = {("a1", "a@x.edu", "24h")}        # 24h already sent
+    sent = {("a1", "a@x.edu", "48h"), ("a1", "a@x.edu", "24h")}  # earlier leads sent
     out = plan_deadline_actions(NOW, [a], [], sent)
     keys = {(r["recipient"], r["offset_key"]) for r in out["reminders"]}
     assert keys == {("a@x.edu", "2h")}       # only the 2h reminder remains
@@ -82,5 +90,5 @@ def test_reminders_cover_every_recipient():
     assert recips == {"a@x.edu", "b@x.edu", "c@x.edu"}
 
 
-def test_default_offsets_are_24h_and_2h():
-    assert set(DEFAULT_REMINDER_OFFSETS) == {"24h", "2h"}
+def test_default_offsets_are_48h_24h_and_2h():
+    assert set(DEFAULT_REMINDER_OFFSETS) == {"48h", "24h", "2h"}

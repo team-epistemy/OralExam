@@ -1930,6 +1930,16 @@ def _register_scheduler(app: FastAPI, deps) -> None:
                                        WHERE assignment_id = ANY(%s::uuid[]) AND status = 'active'
                                              AND NOT is_preview""", (aids,))
                         active = [{"session_id": str(s), "assignment_id": str(a)} for s, a in cur.fetchall()]
+                        # P-P-4.3: reminders only go to students who have NOT completed.
+                        # student_id on exam_session is the student's (lowercased) email,
+                        # which is the same identity as enrollment.student_email.
+                        cur.execute("""SELECT assignment_id, lower(student_id) FROM exam_session
+                                       WHERE assignment_id = ANY(%s::uuid[]) AND status = 'completed'
+                                             AND NOT is_preview""", (aids,))
+                        completed_by_asg: dict = {}
+                        for aid_c, em_c in cur.fetchall():
+                            if em_c:
+                                completed_by_asg.setdefault(str(aid_c), set()).add(em_c)
                         sent = set()
                         if has_ledger:
                             cur.execute("""SELECT assignment_id, recipient, offset_key FROM scheduled_notice
@@ -1938,7 +1948,10 @@ def _register_scheduler(app: FastAPI, deps) -> None:
 
                     assignments = [{"id": str(r[0]), "course_id": str(r[1]), "deadline_at": r[2],
                                     "notified_at": r[3], "created_by": r[4], "title": r[5],
-                                    "recipients": emails_by_course.get(str(r[1]), [])} for r in arows]
+                                    "recipients": [e for e in emails_by_course.get(str(r[1]), [])
+                                                   if (e or "").strip().lower()
+                                                   not in completed_by_asg.get(str(r[0]), set())]}
+                                   for r in arows]
                     amap = {a["id"]: a for a in assignments}
                     plan = _plan_deadline_actions(now, assignments, active, sent)
                     summary["orgs"] += 1

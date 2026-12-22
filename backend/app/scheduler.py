@@ -20,7 +20,11 @@ from typing import Iterable
 
 # Reminders fire this long before the deadline. Keys are stable labels used for the
 # per-(assignment, recipient, offset) idempotency marker, so renaming them resends.
-DEFAULT_REMINDER_OFFSETS = {"24h": timedelta(hours=24), "2h": timedelta(hours=2)}
+# The 48h reminder is P-P-4.3 (nudge students who have not completed yet); the IO
+# shell narrows each assignment's recipients to non-completers before planning.
+DEFAULT_REMINDER_OFFSETS = {"48h": timedelta(hours=48),
+                            "24h": timedelta(hours=24),
+                            "2h": timedelta(hours=2)}
 
 
 def plan_deadline_actions(now, assignments: Iterable[dict], active_sessions: Iterable[dict],
@@ -33,7 +37,7 @@ def plan_deadline_actions(now, assignments: Iterable[dict], active_sessions: Ite
     ``active_sessions``: ``{assignment_id, session_id}`` — sessions still open.
     ``reminders_sent``: a set/collection of ``(assignment_id, recipient, offset_key)``
         tuples already sent (the idempotency ledger).
-    ``offsets``: ``{label: timedelta}`` reminder lead times (default 24h + 2h).
+    ``offsets``: ``{label: timedelta}`` reminder lead times (default 48h, 24h, 2h).
 
     Returns ``{digests, auto_submits, reminders}``:
       - ``digests``: assignment ids whose deadline has passed and were never notified.
