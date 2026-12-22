@@ -241,6 +241,12 @@ def migrate() -> None:
             print(f"applying {migration_034.name} ...")
             cur.execute(migration_034.read_text())
 
+        # Always apply migration_035 (join_link credential-free student links, S-E-1.1; idempotent)
+        migration_035 = db_dir / "migration_035_join_link.sql"
+        if migration_035.exists():
+            print(f"applying {migration_035.name} ...")
+            cur.execute(migration_035.read_text())
+
     conn.commit()
     print("all schemas applied")
 

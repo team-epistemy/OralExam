@@ -58,6 +58,7 @@ from backend.app.graph_curation import apply_curation
 from backend.app import question_sources as _qsrc
 from backend.app.performance import (aggregate_performance, session_summary, drill_subtopics,
                                       participation_metrics)
+from backend.app.join_links import evaluate_join_link as _join_status
 from backend.app.gap_notes import prereq_trace as _prereq_trace, cluster_errors as _cluster_errors, compose_gap_note as _compose_gap_note, GAP_TARGET as _GAP_TARGET, upstream_concepts as _upstream_concepts
 from backend.db.postgres import PostgresRepository
 from backend.app import course_access as _ca
@@ -280,6 +281,7 @@ def _require_grade_access(repo, caller, grade_id) -> str:
 _PUBLIC_PATH_PREFIXES = (
     "/api/auth/config", "/api/auth/invitations/redeem",
     "/api/demo/",  # credential-free demo links; endpoints self-authenticate via token
+    "/api/join/",  # credential-free student join links (S-E-1.1); self-authenticate via token
     "/health", "/config", "/app", "/static",
     "/docs", "/openapi.json", "/redoc", "/favicon",
 )
@@ -1406,6 +1408,15 @@ def _release_repo(deps_cache: dict, repo: PostgresRepository) -> None:
 # math, probe target). A demo bug can never touch a real exam/session/grade — demo
 # sessions use throwaway anonymous student ids and are practice-mode only.
 DEMO_URL_BASE = "https://www.epistemy.ai/app/demo/"
+# Student join links (S-E-1.1) land on the SPA /join/<token> route, which resolves
+# the link and drops the student straight into their first check — no sign-in.
+JOIN_URL_BASE = "https://www.epistemy.ai/app/join/"
+
+
+class JoinLinkCreateRequest(BaseModel):
+    """POST body: mint a credential-free join link for one enrolled student (S-E-1.1)."""
+    student_email: str
+    days: int = Field(default=14, ge=1, le=120)
 
 
 class DemoLinkCreateRequest(BaseModel):
@@ -2407,6 +2418,82 @@ def _register_course_ops(app: FastAPI, deps) -> None:
                                    ORDER BY student_email""", (course_id, caller.org_id))
                     rows = cur.fetchall()
                 return {"students": [{"email": r[0], "enrolled_at": r[1].isoformat() if r[1] else None} for r in rows]}
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
+    @app.post(R.COURSE_JOIN_LINK, status_code=201)
+    def create_join_link(course_id: str, req: JoinLinkCreateRequest, x_org_name: str = Header(...),
+                         x_user_id: str = Header("operator"), x_role: str = Header("professor")):
+        """Mint a credential-free join link for one ENROLLED student (S-E-1.1). The link
+        opens that student's real check with no sign-in, so the token is per-student and
+        expiring. Only an enrolled email qualifies (the link carries a real identity)."""
+        def _do():
+            import secrets as _secrets
+            d = deps(); repo = _request_repo(d)
+            try:
+                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id)
+                email = (req.student_email or "").strip().lower()
+                if not email:
+                    raise AuthorizationError("student_email required")
+                _ensure_enrollment_table(repo)
+                with repo.conn.cursor() as cur:
+                    cur.execute("SELECT to_regclass('public.join_link')")
+                    if cur.fetchone()[0] is None:
+                        return {"status": "error", "message": "join_link table not present — run migration_035."}
+                    cur.execute("""SELECT 1 FROM enrollment WHERE course_id = %s::uuid
+                                   AND org_id = %s::uuid AND lower(student_email) = %s""",
+                                (course_id, caller.org_id, email))
+                    if not cur.fetchone():
+                        raise AuthorizationError("student is not enrolled in this course")
+                    token = _secrets.token_urlsafe(16)
+                    cur.execute("""INSERT INTO join_link (token, org_id, course_id, student_email, expires_at, created_by)
+                                   VALUES (%s, %s::uuid, %s::uuid, %s,
+                                           NOW() + (%s || ' days')::interval, %s)""",
+                                (token, caller.org_id, course_id, email, req.days, caller.user_id))
+                repo.conn.commit()
+                return {"token": token, "url": JOIN_URL_BASE + token,
+                        "student_email": email, "days": req.days}
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
+    @app.get(R.JOIN_RESOLVE)
+    def resolve_join_link(token: str):
+        """Public, token-scoped (S-E-1.1): resolve a student join link to its course and
+        the student's active checks so the SPA can drop them straight in — no session is
+        created here. Records first use but keeps the link usable so a check can resume."""
+        def _do():
+            from datetime import datetime as _dt, timezone as _tz
+            d = deps(); repo = _request_repo(d)
+            try:
+                with repo.conn.cursor() as cur:
+                    cur.execute("SELECT to_regclass('public.join_link')")
+                    if cur.fetchone()[0] is None:
+                        return {"status": "not_found", "message": "This link is not available."}
+                    cur.execute("""SELECT org_id, course_id, student_email, expires_at
+                                   FROM join_link WHERE token = %s""", (token,))
+                    row = cur.fetchone()
+                    status = _join_status(bool(row), row[3] if row else None, _dt.now(_tz.utc))
+                    if status != "ok":
+                        msg = {"not_found": "This link is invalid.",
+                               "expired": "This link has expired."}[status]
+                        return {"status": status, "message": msg}
+                    org_id, course_id, email = str(row[0]), str(row[1]), row[2]
+                    cur.execute("SELECT set_config('app.org_id', %s, false)", (org_id,))
+                    cur.execute("SELECT course_name FROM course WHERE course_id = %s::uuid", (course_id,))
+                    crow = cur.fetchone()
+                    cur.execute("""SELECT assignment_id, title FROM assignment
+                                   WHERE course_id = %s::uuid AND org_id = %s::uuid AND status = 'active'
+                                   ORDER BY created_at ASC""", (course_id, org_id))
+                    checks = [{"assignment_id": str(a), "title": t} for a, t in cur.fetchall()]
+                    cur.execute("UPDATE join_link SET used_at = COALESCE(used_at, NOW()) WHERE token = %s",
+                                (token,))
+                repo.conn.commit()
+                return {"status": "ok", "org_name": org_id, "course_id": course_id,
+                        "course_name": crow[0] if crow else None,
+                        "student_email": email, "checks": checks}
             finally:
                 _release_repo(d, repo)
         return _guard(deps, _do)

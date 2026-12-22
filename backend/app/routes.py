@@ -23,6 +23,7 @@ SEARCH_CORPUS = "/courses/{course_id}/search"
 COURSE_GET = "/api/courses/{course_id}"          # GET detail, DELETE removes course
 COURSE_CREATE = "/api/professor/courses"          # POST creates a course
 COURSE_STUDENTS = "/api/courses/{course_id}/students"   # GET roster, POST enroll
+COURSE_JOIN_LINK = "/api/courses/{course_id}/join-link"  # POST mint a credential-free join link for an enrolled student (S-E-1.1)
 COURSE_PERFORMANCE = "/api/courses/{course_id}/performance"  # GET anonymized practice analytics
 COURSE_PERFORMANCE_DRILL = "/api/courses/{course_id}/performance/drill"  # GET sub-topic mastery across modules (P-P-1.4)
 COURSE_FLAGS = "/api/courses/{course_id}/flags"  # POST flag a topic to revisit, GET list (P-P-4.1)
@@ -134,6 +135,7 @@ ADMIN_DEMO_LINKS = "/api/admin/demo-links"                    # POST mint a demo
 ASSIGNMENT_DEMO_LINK = "/api/assignments/{assignment_id}/demo-link"  # POST: professor mints a demo link for own assignment
 
 # ── Public demo (credential-free, token-scoped, self-authenticating) ─────────
+JOIN_RESOLVE = "/api/join/{token}"                             # GET: public resolve of a student join link -> course + first check (S-E-1.1)
 DEMO_META = "/api/demo/{token}"                                # GET demo meta (no attempt consumed)
 DEMO_CASE = "/api/demo/{token}/case"                           # GET case materials
 DEMO_START = "/api/demo/{token}/start"                         # POST start a demo session (consumes an attempt)
