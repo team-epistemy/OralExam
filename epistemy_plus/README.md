@@ -44,11 +44,24 @@ no audio lost · ≥95% drug names after second pass · 0 student answers "corre
 ## What's built here so far (unblocked by Sprint 0)
 - `recording.py` — the **never-loses-an-exam** core: a chunk manifest + reconciliation
   (`missing`, `is_complete`, `plan_resume`) that guarantees crash recovery re-uploads
-  exactly the gaps. Pure, unit-tested. Backs the chunked-upload + presign IO shell.
+  exactly the gaps. Pure, unit-tested.
 - `transcription.py` — the **swappable transcription adapter** (`Transcriber` protocol,
   `get_transcriber` registry, drug-list biasing, professor/student speaker roles) so the
   Sprint-0 bake-off winner plugs in with no caller changes. Pure, unit-tested, no vendor SDK.
+- `upload.py` — the **chunked-upload shell**: `ChunkUploadService` mints a presigned PUT
+  per chunk (deterministic key, reusing `storage/s3_client`) and keeps a durable manifest
+  via a `ManifestStore` protocol — `InMemoryManifestStore` (tests) and `PgManifestStore`
+  (`exam_recording`, `db/migration_epx_001`, FORCE-RLS tenant isolation). Service unit-tested.
+- `frontend/src/epistemyPlus/` — the **device recorder**: `recorder.ts` (MediaRecorder →
+  IndexedDB *before* upload → background upload with capped-backoff retry → `reconcile()`
+  re-sends gaps on reconnect) over `resume.ts` (pure reconciliation, mirror of
+  `plan_resume`, unit-tested). Backend + storage calls are injected (decoupled, testable).
 
-Next unblocked slices: the chunked-upload IO shell (presign per chunk + `ack`/finalize
-endpoints, reusing `storage/s3_client`) and the device recorder (MediaRecorder →
-IndexedDB → resumable upload).
+Backend tests: 22 pass (recording 11, transcription 6, upload 5). Frontend `resume.test.ts`
+runs under vitest once `frontend/npm install` is present (the bare worktree has none).
+
+Next slices: the thin FastAPI router (`presign-chunk` / `ack` / `declare-end` / `resume`
+endpoints behind a professor gate) + app mount — a decision point (its own Cloud Run
+service vs mounted on the existing app); then wire `PgManifestStore` + run
+`db/migration_epx_001`. Still blocked on Sprint 0: the speech model, rubric, drug list,
+exam date, retention policy.
