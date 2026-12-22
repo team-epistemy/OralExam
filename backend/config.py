@@ -105,6 +105,16 @@ class Settings:
         return self.elevenlabs_secret or f"epistemy/elevenlabs-api-key-{self.env}"
 
     @property
+    def join_session_secret_name(self) -> str:
+        """Secrets Manager id for the student join-session signing secret (S-E-1.1)."""
+        return f"epistemy/join-session-secret-{self.env}"
+
+    @property
+    def scheduler_secret_name(self) -> str:
+        """Secrets Manager id for the deadline-scheduler tick shared secret."""
+        return f"epistemy/scheduler-secret-{self.env}"
+
+    @property
     def db_app_secret_name(self) -> str:
         """Secrets Manager name for the least-privilege runtime role (RLS-bound)."""
         return f"epistemy/db-app-{self.env}"
