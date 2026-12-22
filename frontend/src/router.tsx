@@ -5,6 +5,7 @@ import Login from './pages/Login';
 import Callback from './pages/Callback';
 import ProfessorDashboard from './pages/professor/Dashboard';
 import CourseDetail from './pages/professor/CourseDetail';
+import ExamDay from './pages/epistemyPlus/ExamDay';
 import UploadMaterial from './pages/professor/UploadMaterial';
 import CreateAssignment from './pages/professor/CreateAssignment';
 import ProfessorAssignments from './pages/professor/Assignments';
@@ -113,6 +114,10 @@ export const router = createBrowserRouter([
       {
         path: '/professor/dashboard',
         element: <RequireRole role="professor"><ProfessorDashboard /></RequireRole>,
+      },
+      {
+        path: '/plus/exam-day',
+        element: <RequireRole role="professor"><ExamDay /></RequireRole>,
       },
       {
         path: '/professor/courses/:courseId',

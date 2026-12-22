@@ -39,13 +39,27 @@ export class ExamRecorder {
   private pending = new Map<number, Promise<void>>();
   private finalIndex: number | null = null;
 
+  // Explicit fields (not constructor parameter properties) — the app build sets
+  // erasableSyntaxOnly, which forbids parameter properties (they emit runtime code).
+  private readonly examId: string;
+  private readonly store: ChunkStore;
+  private readonly uploader: Uploader;
+  private readonly onStatus: (s: RecorderStatus) => void;
+  private readonly timesliceMs: number;
+
   constructor(
-    private readonly examId: string,
-    private readonly store: ChunkStore,
-    private readonly uploader: Uploader,
-    private readonly onStatus: (s: RecorderStatus) => void = () => {},
-    private readonly timesliceMs = DEFAULT_TIMESLICE_MS,
-  ) {}
+    examId: string,
+    store: ChunkStore,
+    uploader: Uploader,
+    onStatus: (s: RecorderStatus) => void = () => {},
+    timesliceMs: number = DEFAULT_TIMESLICE_MS,
+  ) {
+    this.examId = examId;
+    this.store = store;
+    this.uploader = uploader;
+    this.onStatus = onStatus;
+    this.timesliceMs = timesliceMs;
+  }
 
   async start(): Promise<void> {
     this.stream = await navigator.mediaDevices.getUserMedia({ audio: true });
