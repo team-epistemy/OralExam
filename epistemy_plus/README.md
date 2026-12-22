@@ -63,11 +63,22 @@ no audio lost · ≥95% drug names after second pass · 0 student answers "corre
   `chunks/{i}/upload-url`, `chunks/{i}/ack`, `finalize`, `resume`. Wired into
   `_register_routes`; `migration_epx_001` registered in `main.py migrate()` (owner-run).
 
-Backend tests: 22 Epistemy+ pass; full suite 376 pass (the `/api/plus/` routes are not
-course-scoped, so the X-1 membership/student gate sweeps correctly skip them). Frontend
-`resume.test.ts` runs under vitest once `frontend/` has `node_modules` (bare worktree has none).
+- `frontend/src/pages/epistemyPlus/ExamDay.tsx` + `frontend/src/epistemyPlus/api.ts` —
+  the **professor exam-day screen** (`/plus/exam-day`) and the `httpUploader` that drives
+  the recorder against `/api/plus`: paste the class list, step one student at a time,
+  record consent before the mic opens, record with a live "N/M chunks saved" status, and
+  advance on an "all audio safe" signal.
+- `accuracy.py` — the **drug-name + speaker error script** that runs on every build and in
+  the Sprint-0 bake-off: `drug_term_recall` (recall of the exam's drug terms vs the hand
+  transcript, with the under-counted terms listed) and `speaker_accuracy` (speaker
+  agreement on correctly-transcribed words, aligned via difflib), combined into an
+  `accuracy_report` with pass/fail at the 95% gates. Pure, unit-tested.
 
-Next slices: the device recorder wired to the real `/api/plus/` uploader + a professor
-exam-day screen; then the transcription second pass (drug-list correction) once Sprint 0
-picks the model. Still blocked on Sprint 0: speech model, rubric, drug list, exam date,
-retention policy.
+Backend tests: 34 Epistemy+ pass; full suite 376 pass (the `/api/plus/` routes are not
+course-scoped, so the X-1 membership/student gate sweeps correctly skip them). Frontend
+`resume.test.ts` 4/4; `tsc -b && vite build` green; Vercel preview green.
+
+Next slices: wire `accuracy.py` to the Sprint-0 recordings as a CLI/CI check; the
+transcription pipeline (finalize → transcribe via the adapter → store), then the second
+pass (drug-list correction) once Sprint 0 picks the model. Still blocked on Sprint 0:
+speech model, rubric, drug list, exam date, retention policy.
