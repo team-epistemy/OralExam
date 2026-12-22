@@ -35,6 +35,24 @@ export interface CoursePerformance {
   min_participants?: number;
 }
 
+// Participation pull (T-I-1.1): unique starters / completers / repeat users,
+// separable per check and across checks over time.
+export interface ParticipationCheck {
+  assignment_id: string;
+  assignment_title: string;
+  starters: number;
+  completers: number;
+  repeat: number;
+  completion_rate: number; // 0..1
+}
+export interface CourseParticipation {
+  checks: ParticipationCheck[];
+  totals: { checks: number; unique_students: number; returning_students: number };
+}
+export function getCourseParticipation(courseId: string): Promise<CourseParticipation> {
+  return get<CourseParticipation>(`/api/courses/${courseId}/participation`);
+}
+
 // Anonymized class performance on the course's practice tests (professor only).
 export function getCoursePerformance(courseId: string): Promise<CoursePerformance> {
   return get<CoursePerformance>(`/api/courses/${courseId}/performance`);

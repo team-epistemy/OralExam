@@ -1,6 +1,7 @@
 """Unit tests for the anonymized practice-performance aggregation."""
 from backend.app.performance import (
     aggregate_performance, per_student_view, drill_subtopics, session_summary,
+    participation_metrics,
 )
 
 
@@ -227,3 +228,53 @@ def test_session_summary_empty_turns():
     s = session_summary([], {})
     assert s["summary"] == "Not enough evidence yet."
     assert s["strong"] == [] and s["weak"] == []
+
+
+# ── participation instrumentation (T-I-1.1) ─────────────────────────────────
+def _sess(aid, sid, status="active", title=None, created=None):
+    return {"assignment_id": aid, "student_id": sid, "status": status,
+            "assignment_title": title or f"Check {aid}", "created_at": created}
+
+
+def test_participation_separates_starters_completers_repeat_per_check():
+    rows = [
+        _sess("a1", "s1@x.edu", "completed"),
+        _sess("a1", "s2@x.edu", "active"),
+        _sess("a1", "s2@x.edu", "abandoned"),   # s2 started twice => repeat
+        _sess("a1", "S1@X.edu", "active"),       # same student, case-insensitive => still 1 starter, repeat
+    ]
+    out = participation_metrics(rows)
+    c = out["checks"][0]
+    assert c["starters"] == 2            # s1, s2 (case-folded)
+    assert c["completers"] == 1          # s1 only
+    assert c["repeat"] == 2              # both s1 and s2 have >=2 sessions
+    assert c["completion_rate"] == 0.5
+
+
+def test_participation_returning_students_across_checks():
+    rows = [
+        _sess("a1", "s1@x.edu", "completed", created=1),
+        _sess("a1", "s2@x.edu", "completed", created=1),
+        _sess("a2", "s1@x.edu", "active", created=2),   # s1 active in 2 checks => returning
+    ]
+    out = participation_metrics(rows)
+    assert out["totals"]["unique_students"] == 2
+    assert out["totals"]["returning_students"] == 1     # s1
+    assert out["totals"]["checks"] == 2
+
+
+def test_participation_orders_checks_chronologically():
+    rows = [
+        _sess("late", "s1@x.edu", created=2, title="Later"),
+        _sess("early", "s1@x.edu", created=1, title="Earlier"),
+    ]
+    out = participation_metrics(rows)
+    assert [c["assignment_id"] for c in out["checks"]] == ["early", "late"]
+
+
+def test_participation_empty_and_blank_ids():
+    assert participation_metrics([]) == {
+        "checks": [], "totals": {"checks": 0, "unique_students": 0, "returning_students": 0}}
+    # blank student ids are ignored, not counted as a starter
+    out = participation_metrics([_sess("a1", "  ")])
+    assert out["checks"] == [] and out["totals"]["unique_students"] == 0

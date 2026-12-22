@@ -11,7 +11,7 @@ import { listMaterials, reorderMaterials } from '../../api/materials';
 import { createStudentsBatch, dropCourseStudent, resetStudentPassword } from '../../api/students';
 import { listStudents, deleteCourse, getSyllabus, type Syllabus } from '../../api/courses';
 import { DEFAULT_ORG, appPath } from '../../config';
-import { getCoursePerformance, getCourseDrill, summarizeClassView, orderDrillSeries, type TopicStat } from '../../api/performance';
+import { getCoursePerformance, getCourseDrill, getCourseParticipation, summarizeClassView, orderDrillSeries, type TopicStat } from '../../api/performance';
 import { listFlags, createFlag } from '../../api/flags';
 import { getGapNote } from '../../api/gapNote';
 import DocumentViewerModal from '../../components/DocumentViewerModal';
@@ -181,7 +181,12 @@ export default function CourseDetail() {
       )}
       {activeTab === 'students' && <StudentsTab courseId={courseId!} />}
       {activeTab === 'people' && <CoursePeople courseId={courseId!} />}
-      {activeTab === 'performance' && <PerformanceTab courseId={courseId!} />}
+      {activeTab === 'performance' && (
+        <>
+          <ParticipationPanel courseId={courseId!} />
+          <PerformanceTab courseId={courseId!} />
+        </>
+      )}
     </div>
   );
 }
@@ -1182,6 +1187,53 @@ function GapNotePanel({ courseId, conceptId }: { courseId: string; conceptId: st
       ) : note.prereq_causes.length === 0 ? (
         <p className="text-[11px] text-gray-400 italic">No single cause stands out yet ({note.evidence_count} weak response{note.evidence_count === 1 ? '' : 's'} examined).</p>
       ) : null}
+    </div>
+  );
+}
+
+// Participation pull (T-I-1.1): unique starters / completers / repeat users,
+// separable per check and over time. Shown above the practice-test analytics.
+function ParticipationPanel({ courseId }: { courseId: string }) {
+  const { data } = useQuery({
+    queryKey: ['course-participation', courseId],
+    queryFn: () => getCourseParticipation(courseId),
+    enabled: !!courseId,
+  });
+  if (!data || data.totals.checks === 0) return null;
+  const t = data.totals;
+  return (
+    <div className="bg-white rounded-xl border border-gray-200 p-5 mb-4">
+      <div className="flex items-baseline justify-between mb-3">
+        <h3 className="text-sm font-semibold text-gray-900">Participation</h3>
+        <span className="text-xs text-gray-500 tabular-nums">
+          {t.unique_students} student{t.unique_students === 1 ? '' : 's'} ·{' '}
+          {t.returning_students} returning across checks
+        </span>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead>
+            <tr className="text-left text-xs text-gray-500 border-b border-gray-100">
+              <th className="py-1.5 pr-3 font-medium">Check</th>
+              <th className="py-1.5 px-3 font-medium text-right">Started</th>
+              <th className="py-1.5 px-3 font-medium text-right">Completed</th>
+              <th className="py-1.5 px-3 font-medium text-right">Completion</th>
+              <th className="py-1.5 pl-3 font-medium text-right" title="Students who started this check more than once">Repeat</th>
+            </tr>
+          </thead>
+          <tbody>
+            {data.checks.map((c) => (
+              <tr key={c.assignment_id} className="border-b border-gray-50 last:border-0">
+                <td className="py-1.5 pr-3 text-gray-900">{c.assignment_title || 'Untitled check'}</td>
+                <td className="py-1.5 px-3 text-right tabular-nums text-gray-700">{c.starters}</td>
+                <td className="py-1.5 px-3 text-right tabular-nums text-gray-700">{c.completers}</td>
+                <td className="py-1.5 px-3 text-right tabular-nums text-gray-700">{Math.round(c.completion_rate * 100)}%</td>
+                <td className="py-1.5 pl-3 text-right tabular-nums text-gray-700">{c.repeat}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
     </div>
   );
 }

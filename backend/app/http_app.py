@@ -56,7 +56,8 @@ from backend.app.concept_graph import (
 )
 from backend.app.graph_curation import apply_curation
 from backend.app import question_sources as _qsrc
-from backend.app.performance import aggregate_performance, session_summary, drill_subtopics
+from backend.app.performance import (aggregate_performance, session_summary, drill_subtopics,
+                                      participation_metrics)
 from backend.app.gap_notes import prereq_trace as _prereq_trace, cluster_errors as _cluster_errors, compose_gap_note as _compose_gap_note, GAP_TARGET as _GAP_TARGET, upstream_concepts as _upstream_concepts
 from backend.db.postgres import PostgresRepository
 from backend.app import course_access as _ca
@@ -2415,6 +2416,32 @@ def _register_course_ops(app: FastAPI, deps) -> None:
                 caller = _pro(x_user_id, x_role, x_org_name, repo, d)
                 _require_course_access(repo, caller, course_id)
                 return _query_course_drill(repo, caller.org_id, course_id)
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
+    @app.get(R.COURSE_PARTICIPATION)
+    def course_participation(course_id: str, x_org_name: str = Header(...),
+                             x_user_id: str = Header("operator"), x_role: str = Header("professor")):
+        """Participation pull (T-I-1.1): unique starters / completers / repeat users,
+        separable per check and across checks over time. Non-preview sessions only."""
+        def _do():
+            d = deps(); repo = _request_repo(d)
+            try:
+                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id)
+                with repo.conn.cursor() as cur:
+                    cur.execute(
+                        """SELECT es.assignment_id, a.title, a.created_at,
+                                  es.student_id, es.status
+                           FROM exam_session es
+                           JOIN assignment a ON a.assignment_id = es.assignment_id
+                           WHERE es.course_id = %s::uuid AND NOT es.is_preview""",
+                        (course_id,))
+                    rows = [{"assignment_id": r[0], "assignment_title": r[1],
+                             "created_at": r[2].isoformat() if r[2] else None,
+                             "student_id": r[3], "status": r[4]} for r in cur.fetchall()]
+                return participation_metrics(rows)
             finally:
                 _release_repo(d, repo)
         return _guard(deps, _do)

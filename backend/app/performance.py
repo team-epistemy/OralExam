@@ -288,3 +288,71 @@ def aggregate_performance(rows, label_of=None, bar: float = 0.5, min_evidence: i
         "min_participants": min_participants,
         "representative": n >= min_participants,
     }
+
+
+def participation_metrics(rows) -> dict:
+    """Participation instrumentation for a course (T-I-1.1). Pure, web-free.
+
+    ``rows``: one entry per non-preview exam_session, each a dict with
+    ``assignment_id``, ``assignment_title``, ``created_at`` (the check's creation
+    time, for ordering), ``student_id`` (the student's email) and ``status``.
+
+    Separates, per check (assignment):
+      - ``starters``   — distinct students with >= 1 session on the check,
+      - ``completers`` — distinct students with a completed session,
+      - ``repeat``     — distinct students who started the check >= 2 times
+                         (multiple sessions on the same check),
+      - ``completion_rate`` — completers / starters (0.0 when no starters).
+
+    And across checks (``totals``, the over-time view):
+      - ``unique_students``    — distinct students active anywhere in the course,
+      - ``returning_students`` — distinct students active in >= 2 distinct checks.
+
+    ``checks`` is ordered by ``created_at`` (then title, then id) so the trend
+    reads top-to-bottom; the planner stays deterministic for identical input.
+    """
+    by_asg: dict = {}
+    meta: dict = {}
+    student_checks: dict = {}          # student -> set(assignment_id) for returning
+    for r in rows:
+        aid = str(r["assignment_id"])
+        sid = (r.get("student_id") or "").strip().lower()
+        if not sid:
+            continue
+        slot = by_asg.setdefault(aid, {"counts": {}, "completed": set()})
+        slot["counts"][sid] = slot["counts"].get(sid, 0) + 1
+        if r.get("status") == "completed":
+            slot["completed"].add(sid)
+        meta.setdefault(aid, {"title": r.get("assignment_title") or "", "created_at": r.get("created_at")})
+        student_checks.setdefault(sid, set()).add(aid)
+
+    def _key(aid):
+        m = meta.get(aid, {})
+        return (m.get("created_at") is None, m.get("created_at"), m.get("title") or "", aid)
+
+    checks = []
+    for aid in sorted(by_asg, key=_key):
+        counts = by_asg[aid]["counts"]
+        starters = set(counts)
+        completers = by_asg[aid]["completed"]
+        repeat = {s for s, c in counts.items() if c >= 2}
+        n = len(starters)
+        checks.append({
+            "assignment_id": aid,
+            "assignment_title": meta.get(aid, {}).get("title") or "",
+            "starters": n,
+            "completers": len(completers),
+            "repeat": len(repeat),
+            "completion_rate": round(len(completers) / n, 3) if n else 0.0,
+        })
+
+    unique_students = len(student_checks)
+    returning = sum(1 for aids in student_checks.values() if len(aids) >= 2)
+    return {
+        "checks": checks,
+        "totals": {
+            "checks": len(checks),
+            "unique_students": unique_students,
+            "returning_students": returning,
+        },
+    }
