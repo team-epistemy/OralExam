@@ -22,6 +22,7 @@ import AdminDirectory from './pages/admin/AdminDirectory';
 import AdminPerformance from './pages/admin/AdminPerformance';
 import AdminToneLab from './pages/admin/AdminToneLab';
 import DemoExam from './pages/student/DemoExam';
+import JoinLanding from './pages/student/JoinLanding';
 import { getActAs } from './lib/actAs';
 
 function getUser() {
@@ -80,6 +81,7 @@ export const router = createBrowserRouter([
   },
   // Public, credential-free demo — no RequireAuth.
   { path: '/demo/:token', element: <DemoExam /> },
+  { path: '/join/:token', element: <JoinLanding /> },
   {
     element: (
       <RequireAuth>

@@ -56,3 +56,9 @@ export function dropCourseStudent(courseId: string, email: string): Promise<{ st
 export function resetStudentPassword(email: string): Promise<{ email: string; password: string }> {
   return post<{ email: string; password: string }>('/api/auth/students/reset-password', { email });
 }
+
+// Mint a credential-free join link for an enrolled student (S-E-1.1): one click,
+// no password — the student lands straight in their first check.
+export function createJoinLink(courseId: string, email: string): Promise<{ token: string; url: string; student_email: string; days: number }> {
+  return post(`/api/courses/${courseId}/join-link`, { student_email: email });
+}

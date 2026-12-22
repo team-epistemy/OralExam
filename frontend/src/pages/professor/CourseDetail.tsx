@@ -1,14 +1,14 @@
 import { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import { useParams, Link, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { FileText, Network, ClipboardList, Upload, Trash2, AlertTriangle, Eye, Loader2, Users, Copy, Check, Save, KeyRound, ChevronDown, ChevronRight, BarChart3, BookOpen, Pencil, XCircle, Flag, UserCog, ArrowUp, ArrowDown } from 'lucide-react';
+import { FileText, Network, ClipboardList, Upload, Trash2, AlertTriangle, Eye, Loader2, Users, Copy, Check, Save, KeyRound, ChevronDown, ChevronRight, BarChart3, BookOpen, Pencil, XCircle, Flag, UserCog, ArrowUp, ArrowDown, Link2 } from 'lucide-react';
 import { get, post, put, del } from '../../api/client';
 import { Breadcrumbs } from '../../components/Breadcrumbs';
 import { OverflowMenu } from '../../components/OverflowMenu';
 import { useToast } from '../../components/Toast';
 import type { Material } from '../../api/materials';
 import { listMaterials, reorderMaterials } from '../../api/materials';
-import { createStudentsBatch, dropCourseStudent, resetStudentPassword } from '../../api/students';
+import { createStudentsBatch, dropCourseStudent, resetStudentPassword, createJoinLink } from '../../api/students';
 import { listStudents, deleteCourse, getSyllabus, type Syllabus } from '../../api/courses';
 import { DEFAULT_ORG, appPath } from '../../config';
 import { getCoursePerformance, getCourseDrill, getCourseParticipation, summarizeClassView, orderDrillSeries, type TopicStat } from '../../api/performance';
@@ -909,6 +909,7 @@ function StudentsTab({ courseId }: { courseId: string }) {
   const [csvNote, setCsvNote] = useState('');
   const [dropping, setDropping] = useState<string | null>(null);
   const [resetting, setResetting] = useState<string | null>(null);
+  const [linking, setLinking] = useState<string | null>(null);
   const actAs = isActAs(courseId);  // admin act-as: roster is view-only
   const queryClient = useQueryClient();
   const toast = useToast();
@@ -932,6 +933,23 @@ function StudentsTab({ courseId }: { courseId: string }) {
       toast.error(`Could not remove ${email}. Please try again.`);
     } finally {
       setDropping(null);
+    }
+  };
+
+  // Mint a credential-free join link and copy it to the clipboard to share with the
+  // student — one click, no password, lands straight in the first check (S-E-1.1).
+  const handleJoinLink = async (email: string) => {
+    setLinking(email);
+    setErrors([]);
+    try {
+      const res = await createJoinLink(courseId, email);
+      await navigator.clipboard?.writeText(res.url);
+      toast.success(`Join link for ${email} copied to clipboard`);
+    } catch {
+      setErrors((e) => [...e, `Could not create a join link for ${email}.`]);
+      toast.error(`Could not create a join link for ${email}.`);
+    } finally {
+      setLinking(null);
     }
   };
 
@@ -1086,6 +1104,16 @@ function StudentsTab({ courseId }: { courseId: string }) {
             {enrolled.map((s) => (
               <div key={s.email} className="flex items-center gap-3 py-2">
                 <span className="flex-1 min-w-0 truncate text-sm text-gray-900">{s.email}</span>
+                {!actAs && (
+                <button
+                  onClick={() => handleJoinLink(s.email)}
+                  disabled={linking === s.email}
+                  className="p-1.5 text-navy hover:bg-navy/5 rounded transition-colors disabled:opacity-50"
+                  title="Copy a one-click join link (no password) to share with this student"
+                >
+                  {linking === s.email ? <Loader2 className="w-4 h-4 animate-spin" /> : <Link2 className="w-4 h-4" />}
+                </button>
+                )}
                 {!actAs && (
                 <button
                   onClick={() => handleReset(s.email)}

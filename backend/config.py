@@ -41,6 +41,10 @@ class Settings:
     email_from: str = os.getenv("EPISTEMY_EMAIL_FROM", "")
     email_provider: str = os.getenv("EPISTEMY_EMAIL_PROVIDER", "resend")
     scheduler_secret: str = os.getenv("EPISTEMY_SCHEDULER_SECRET", "")
+    # Signs the credential-free student join-session tokens (S-E-1.1). Falls back to
+    # the scheduler secret so a single configured server secret covers both; set its
+    # own value to rotate join sessions independently.
+    join_session_secret: str = os.getenv("EPISTEMY_JOIN_SESSION_SECRET", "")
     # ElevenLabs TTS: Secrets Manager id for the API key, voice, and model.
     elevenlabs_secret: str = os.getenv("EPISTEMY_ELEVENLABS_SECRET", "")
     elevenlabs_voice_id: str = os.getenv("EPISTEMY_ELEVENLABS_VOICE_ID", "21m00Tcm4TlvDq8ikWAM")

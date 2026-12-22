@@ -59,6 +59,7 @@ from backend.app import question_sources as _qsrc
 from backend.app.performance import (aggregate_performance, session_summary, drill_subtopics,
                                       participation_metrics)
 from backend.app.join_links import evaluate_join_link as _join_status
+from backend.app.session_token import mint as _mint_session
 from backend.app.gap_notes import prereq_trace as _prereq_trace, cluster_errors as _cluster_errors, compose_gap_note as _compose_gap_note, GAP_TARGET as _GAP_TARGET, upstream_concepts as _upstream_concepts
 from backend.db.postgres import PostgresRepository
 from backend.app import course_access as _ca
@@ -1234,7 +1235,10 @@ def _install_auth_middleware(app: FastAPI, deps) -> None:
     """
     from starlette.concurrency import run_in_threadpool
     from backend.auth.token import TokenError
-    from backend.auth.identity import IdentityError
+    from backend.auth.identity import IdentityError, Identity
+    from backend.app.session_token import (looks_like_session_token,
+                                           verify as _verify_session, SessionTokenError)
+    import time as _time
 
     @app.middleware("http")
     async def enforce_auth(request, call_next):
@@ -1248,8 +1252,18 @@ def _install_auth_middleware(app: FastAPI, deps) -> None:
             return JSONResponse(status_code=401,
                 content={"detail": "Authentication required. Sign in again."})
         try:
-            identity = await run_in_threadpool(deps()["resolver"].resolve, token)
-        except (TokenError, IdentityError):
+            if looks_like_session_token(token):
+                # Credential-free student join session (S-E-1.1): verify our own HMAC
+                # signature — no Cognito, no DB. Role is baked in as 'student', so a
+                # join token can never reach a professor/admin route.
+                settings = deps()["settings"]
+                secret = settings.join_session_secret or settings.scheduler_secret
+                payload = _verify_session(token, secret, int(_time.time()))
+                identity = Identity(user_id=payload["email"], org_id=payload["org_id"],
+                                    role=payload["role"], status="active")
+            else:
+                identity = await run_in_threadpool(deps()["resolver"].resolve, token)
+        except (TokenError, IdentityError, SessionTokenError):
             return JSONResponse(status_code=401,
                 content={"detail": "Session expired or invalid. Sign in again."})
 
@@ -2491,9 +2505,20 @@ def _register_course_ops(app: FastAPI, deps) -> None:
                     cur.execute("UPDATE join_link SET used_at = COALESCE(used_at, NOW()) WHERE token = %s",
                                 (token,))
                 repo.conn.commit()
-                return {"status": "ok", "org_name": org_id, "course_id": course_id,
+                # Option B: mint a real app session (HMAC-signed, role=student, 6h) the
+                # SPA uses as its bearer token — the student becomes a normal
+                # authenticated user, so every existing student endpoint works unchanged.
+                import time as _t
+                settings = d["settings"]
+                secret = settings.join_session_secret or settings.scheduler_secret
+                if not secret:
+                    return {"status": "error", "message": "Join is not configured on the server."}
+                session_token = _mint_session(email, org_id, course_id, secret,
+                                               int(_t.time()), 6 * 3600)
+                return {"status": "ok", "session_token": session_token,
+                        "org_name": org_id, "course_id": course_id,
                         "course_name": crow[0] if crow else None,
-                        "student_email": email, "checks": checks}
+                        "student_email": email, "role": "student", "checks": checks}
             finally:
                 _release_repo(d, repo)
         return _guard(deps, _do)
