@@ -345,12 +345,28 @@ def seed_cohort() -> None:
            topic_profile=topic_profile)
 
 
+def scheduler_tick() -> None:
+    """Run one deadline-scheduler tick headless (P-P-4.2 / S-C-3.2 / S-C-3.3).
+
+    The EventBridge Scheduler → ECS RunTask entry point. Does the same work as the
+    HTTP /internal/scheduler/tick endpoint, directly against the app DB — no shared
+    secret is needed because it runs inside the VPC as a one-off task, not over the
+    network. Idempotent; safe to run on any cadence."""
+    from datetime import datetime, timezone
+    from backend.app import factory
+    from backend.app.http_app import _run_scheduler_tick
+    settings = load_settings()
+    repo = factory.build_repo(settings)
+    summary = _run_scheduler_tick(repo, settings, datetime.now(timezone.utc))
+    print(f"scheduler-tick: {summary}")
+
+
 def main() -> None:
     """Dispatch on the first CLI argument."""
     command = sys.argv[1] if len(sys.argv) > 1 else "serve"
     {"serve": serve, "worker": worker, "migrate": migrate,
      "clean": clean, "bootstrap": bootstrap, "smoke": smoke,
-     "seed-cohort": seed_cohort}.get(command, serve)()
+     "seed-cohort": seed_cohort, "scheduler-tick": scheduler_tick}.get(command, serve)()
 
 
 if __name__ == "__main__":

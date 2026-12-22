@@ -1912,120 +1912,126 @@ def _course_instructor_emails(cur, org_id: str, created_by: str) -> list:
         return []
 
 
-def _register_scheduler(app: FastAPI, deps) -> None:
-    """The deadline-scheduler tick (P-P-4.2 / S-C-3.2 / S-C-3.3). Machine-called by a
-    periodic trigger (Cloud Scheduler) with a shared secret — no user auth. Idempotent:
+def _run_scheduler_tick(repo, settings, now) -> dict:
+    """IO core of the deadline-scheduler tick (P-P-4.2 / S-C-3.2 / S-C-3.3), shared by
+    the HTTP endpoint and the `scheduler-tick` CLI (EventBridge Scheduler → ECS
+    RunTask). `repo` is a tenant-capable repo; `now` is tz-aware UTC. Idempotent:
     digests gate on deadline_notified_at, auto-submit on status, reminders on the
-    scheduled_notice ledger. The WHAT lives in the tested pure planner; this is the IO
-    shell. See docs/deadline-scheduler-design.md."""
+    scheduled_notice ledger. The WHAT lives in the tested pure planner. Returns the
+    run summary. See docs/deadline-scheduler-design.md."""
+    summary = {"orgs": 0, "digests": 0, "auto_submits": 0, "reminders": 0}
+
+    with repo.conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('public.scheduled_notice')")
+        has_ledger = cur.fetchone()[0] is not None
+        cur.execute("SELECT org_id FROM org")
+        org_ids = [str(r[0]) for r in cur.fetchall()]
+
+    for org_id in org_ids:
+        with repo.conn.cursor() as cur:
+            cur.execute("SELECT set_config('app.org_id', %s, false)", (org_id,))
+            cur.execute("""SELECT assignment_id, course_id, deadline_at,
+                                  deadline_notified_at, created_by, title
+                           FROM assignment WHERE deadline_at IS NOT NULL""")
+            arows = cur.fetchall()
+            if not arows:
+                continue
+            aids = [str(r[0]) for r in arows]
+            emails_by_course: dict = {}
+            cur.execute("SELECT to_regclass('public.enrollment')")
+            if cur.fetchone()[0] is not None:
+                cur.execute("SELECT course_id, student_email FROM enrollment WHERE org_id = %s::uuid",
+                            (org_id,))
+                for cid, em in cur.fetchall():
+                    if em:
+                        emails_by_course.setdefault(str(cid), []).append(em)
+            cur.execute("""SELECT session_id, assignment_id FROM exam_session
+                           WHERE assignment_id = ANY(%s::uuid[]) AND status = 'active'
+                                 AND NOT is_preview""", (aids,))
+            active = [{"session_id": str(s), "assignment_id": str(a)} for s, a in cur.fetchall()]
+            # P-P-4.3: reminders only go to students who have NOT completed.
+            # student_id on exam_session is the student's (lowercased) email,
+            # which is the same identity as enrollment.student_email.
+            cur.execute("""SELECT assignment_id, lower(student_id) FROM exam_session
+                           WHERE assignment_id = ANY(%s::uuid[]) AND status = 'completed'
+                                 AND NOT is_preview""", (aids,))
+            completed_by_asg: dict = {}
+            for aid_c, em_c in cur.fetchall():
+                if em_c:
+                    completed_by_asg.setdefault(str(aid_c), set()).add(em_c)
+            sent = set()
+            if has_ledger:
+                cur.execute("""SELECT assignment_id, recipient, offset_key FROM scheduled_notice
+                               WHERE assignment_id = ANY(%s::uuid[])""", (aids,))
+                sent = {(str(a), r, k) for a, r, k in cur.fetchall()}
+
+        assignments = [{"id": str(r[0]), "course_id": str(r[1]), "deadline_at": r[2],
+                        "notified_at": r[3], "created_by": r[4], "title": r[5],
+                        "recipients": [e for e in emails_by_course.get(str(r[1]), [])
+                                       if (e or "").strip().lower()
+                                       not in completed_by_asg.get(str(r[0]), set())]}
+                       for r in arows]
+        amap = {a["id"]: a for a in assignments}
+        plan = _plan_deadline_actions(now, assignments, active, sent)
+        summary["orgs"] += 1
+
+        # Auto-submit (S-C-3.2) — no email needed; works as soon as a deadline passes.
+        if plan["auto_submits"]:
+            with repo.conn.cursor() as cur:
+                cur.execute("""UPDATE exam_session SET status = 'completed'
+                               WHERE session_id = ANY(%s::uuid[]) AND status = 'active'""",
+                            (plan["auto_submits"],))
+            repo.conn.commit()
+            summary["auto_submits"] += len(plan["auto_submits"])
+
+        # Reminders (S-C-3.3) — record in the ledger only once actually sent.
+        for rem in plan["reminders"]:
+            a = amap.get(rem["assignment_id"], {})
+            msg = _build_reminder(a.get("title") or "your check", rem["offset_key"])
+            res = _send_email(settings, rem["recipient"], msg["subject"], msg["body"])
+            if res.get("status") == "sent" and has_ledger:
+                with repo.conn.cursor() as cur:
+                    cur.execute("""INSERT INTO scheduled_notice
+                                   (assignment_id, recipient, offset_key, org_id)
+                                   VALUES (%s::uuid, %s, %s, %s::uuid)
+                                   ON CONFLICT DO NOTHING""",
+                                (rem["assignment_id"], rem["recipient"], rem["offset_key"], org_id))
+                repo.conn.commit()
+                summary["reminders"] += 1
+
+        # Instructor digest (P-P-4.2) — mark notified only once actually sent.
+        for aid in plan["digests"]:
+            a = amap[aid]
+            with repo.conn.cursor() as cur:
+                to = _course_instructor_emails(cur, org_id, a.get("created_by"))
+            if not to:
+                continue
+            digest = _query_assignment_digest(repo, org_id, a["course_id"], aid)
+            res = _send_email(settings, to, digest["subject"], digest["body"])
+            if res.get("status") == "sent":
+                with repo.conn.cursor() as cur:
+                    cur.execute("UPDATE assignment SET deadline_notified_at = NOW() "
+                                "WHERE assignment_id = %s::uuid", (aid,))
+                repo.conn.commit()
+                summary["digests"] += 1
+
+    return {"status": "ok", **summary}
+
+
+def _register_scheduler(app: FastAPI, deps) -> None:
+    """HTTP trigger for the deadline-scheduler tick (shared-secret, no user auth).
+    The same work also runs headless via the `scheduler-tick` CLI, invoked by
+    EventBridge Scheduler → ECS RunTask (see infra/scheduler_trigger.py)."""
     @app.post(R.SCHEDULER_TICK)
     def scheduler_tick(x_scheduler_secret: str = Header(None)):
         def _do():
-            import json as _json  # noqa: F401
             from datetime import datetime as _dt, timezone as _tz
             d = deps(); repo = _request_repo(d); settings = d["settings"]
             try:
                 secret = getattr(settings, "scheduler_secret", "") or ""
                 if not secret or x_scheduler_secret != secret:
                     raise AuthorizationError("scheduler authentication required")
-                now = _dt.now(_tz.utc)
-                summary = {"orgs": 0, "digests": 0, "auto_submits": 0, "reminders": 0}
-
-                with repo.conn.cursor() as cur:
-                    cur.execute("SELECT to_regclass('public.scheduled_notice')")
-                    has_ledger = cur.fetchone()[0] is not None
-                    cur.execute("SELECT org_id FROM org")
-                    org_ids = [str(r[0]) for r in cur.fetchall()]
-
-                for org_id in org_ids:
-                    with repo.conn.cursor() as cur:
-                        cur.execute("SELECT set_config('app.org_id', %s, false)", (org_id,))
-                        cur.execute("""SELECT assignment_id, course_id, deadline_at,
-                                              deadline_notified_at, created_by, title
-                                       FROM assignment WHERE deadline_at IS NOT NULL""")
-                        arows = cur.fetchall()
-                        if not arows:
-                            continue
-                        aids = [str(r[0]) for r in arows]
-                        emails_by_course: dict = {}
-                        cur.execute("SELECT to_regclass('public.enrollment')")
-                        if cur.fetchone()[0] is not None:
-                            cur.execute("SELECT course_id, student_email FROM enrollment WHERE org_id = %s::uuid",
-                                        (org_id,))
-                            for cid, em in cur.fetchall():
-                                if em:
-                                    emails_by_course.setdefault(str(cid), []).append(em)
-                        cur.execute("""SELECT session_id, assignment_id FROM exam_session
-                                       WHERE assignment_id = ANY(%s::uuid[]) AND status = 'active'
-                                             AND NOT is_preview""", (aids,))
-                        active = [{"session_id": str(s), "assignment_id": str(a)} for s, a in cur.fetchall()]
-                        # P-P-4.3: reminders only go to students who have NOT completed.
-                        # student_id on exam_session is the student's (lowercased) email,
-                        # which is the same identity as enrollment.student_email.
-                        cur.execute("""SELECT assignment_id, lower(student_id) FROM exam_session
-                                       WHERE assignment_id = ANY(%s::uuid[]) AND status = 'completed'
-                                             AND NOT is_preview""", (aids,))
-                        completed_by_asg: dict = {}
-                        for aid_c, em_c in cur.fetchall():
-                            if em_c:
-                                completed_by_asg.setdefault(str(aid_c), set()).add(em_c)
-                        sent = set()
-                        if has_ledger:
-                            cur.execute("""SELECT assignment_id, recipient, offset_key FROM scheduled_notice
-                                           WHERE assignment_id = ANY(%s::uuid[])""", (aids,))
-                            sent = {(str(a), r, k) for a, r, k in cur.fetchall()}
-
-                    assignments = [{"id": str(r[0]), "course_id": str(r[1]), "deadline_at": r[2],
-                                    "notified_at": r[3], "created_by": r[4], "title": r[5],
-                                    "recipients": [e for e in emails_by_course.get(str(r[1]), [])
-                                                   if (e or "").strip().lower()
-                                                   not in completed_by_asg.get(str(r[0]), set())]}
-                                   for r in arows]
-                    amap = {a["id"]: a for a in assignments}
-                    plan = _plan_deadline_actions(now, assignments, active, sent)
-                    summary["orgs"] += 1
-
-                    # Auto-submit (S-C-3.2) — no email needed; works as soon as a deadline passes.
-                    if plan["auto_submits"]:
-                        with repo.conn.cursor() as cur:
-                            cur.execute("""UPDATE exam_session SET status = 'completed'
-                                           WHERE session_id = ANY(%s::uuid[]) AND status = 'active'""",
-                                        (plan["auto_submits"],))
-                        repo.conn.commit()
-                        summary["auto_submits"] += len(plan["auto_submits"])
-
-                    # Reminders (S-C-3.3) — record in the ledger only once actually sent.
-                    for rem in plan["reminders"]:
-                        a = amap.get(rem["assignment_id"], {})
-                        msg = _build_reminder(a.get("title") or "your check", rem["offset_key"])
-                        res = _send_email(settings, rem["recipient"], msg["subject"], msg["body"])
-                        if res.get("status") == "sent" and has_ledger:
-                            with repo.conn.cursor() as cur:
-                                cur.execute("""INSERT INTO scheduled_notice
-                                               (assignment_id, recipient, offset_key, org_id)
-                                               VALUES (%s::uuid, %s, %s, %s::uuid)
-                                               ON CONFLICT DO NOTHING""",
-                                            (rem["assignment_id"], rem["recipient"], rem["offset_key"], org_id))
-                            repo.conn.commit()
-                            summary["reminders"] += 1
-
-                    # Instructor digest (P-P-4.2) — mark notified only once actually sent.
-                    for aid in plan["digests"]:
-                        a = amap[aid]
-                        with repo.conn.cursor() as cur:
-                            to = _course_instructor_emails(cur, org_id, a.get("created_by"))
-                        if not to:
-                            continue
-                        digest = _query_assignment_digest(repo, org_id, a["course_id"], aid)
-                        res = _send_email(settings, to, digest["subject"], digest["body"])
-                        if res.get("status") == "sent":
-                            with repo.conn.cursor() as cur:
-                                cur.execute("UPDATE assignment SET deadline_notified_at = NOW() "
-                                            "WHERE assignment_id = %s::uuid", (aid,))
-                            repo.conn.commit()
-                            summary["digests"] += 1
-
-                return {"status": "ok", **summary}
+                return _run_scheduler_tick(repo, settings, _dt.now(_tz.utc))
             finally:
                 _release_repo(d, repo)
         return _guard(deps, _do)
