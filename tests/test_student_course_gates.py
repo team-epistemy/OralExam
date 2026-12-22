@@ -307,7 +307,9 @@ _STUDENT_GATES = {
 }
 
 # Helpers that reject every non-professor / non-admin before any work.
-_ROLE_ONLY_HELPERS = {"_pro", "_admin_caller", "_override_transition"}
+# _pro_or_admin admits only PROFESSOR or PLATFORM_ADMIN (P-S-5.2 act-as view/test),
+# so a student is still rejected up front — it is a staff-only gate like _pro.
+_ROLE_ONLY_HELPERS = {"_pro", "_pro_or_admin", "_admin_caller", "_override_transition"}
 
 # Student-reachable, course-scoped routes intentionally NOT calling a student gate.
 _ALLOWLIST = {

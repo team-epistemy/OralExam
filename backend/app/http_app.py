@@ -72,24 +72,27 @@ logger = logging.getLogger(__name__)
 # They raise AuthorizationError (-> 403 via _guard). A missing entity looks the
 # same as one the caller can't see (no existence leak).
 
-def _require_course_access(repo, caller, course_id) -> str:
+def _require_course_access(repo, caller, course_id, allow_admin: bool = False) -> str:
     """403 unless the caller is a member of `course_id`. Returns the course_id.
-    A malformed id is treated like an inaccessible course (403, not a DB 500)."""
+    A malformed id is treated like an inaccessible course (403, not a DB 500).
+    `allow_admin=True` lets a platform_admin through for act-as view/test (P-S-5.2);
+    OFF by default so destructive routes keep blocking admins."""
     import uuid as _uuid
     try:
         _uuid.UUID(str(course_id))
     except (TypeError, ValueError):
         raise AuthorizationError("course not found or not accessible")
     with repo.conn.cursor() as cur:
-        _ca.require_course_access(cur, caller, str(course_id))
+        _ca.require_course_access(cur, caller, str(course_id), allow_admin=allow_admin)
     return str(course_id)
 
 
-def _require_entity_access(repo, caller, kind: str, entity_id) -> str:
+def _require_entity_access(repo, caller, kind: str, entity_id, allow_admin: bool = False) -> str:
     """403 unless the caller is a member of the course owning the entity
-    (`kind` is a course_access._ENTITY_TABLES key). Returns its course_id."""
+    (`kind` is a course_access._ENTITY_TABLES key). Returns its course_id.
+    `allow_admin=True` opts into platform_admin act-as (P-S-5.2)."""
     with repo.conn.cursor() as cur:
-        return _ca.require_entity_access(cur, caller, kind, str(entity_id))
+        return _ca.require_entity_access(cur, caller, kind, str(entity_id), allow_admin=allow_admin)
 
 
 def _require_exam_session_access(repo, caller, session_id) -> str:
@@ -2241,6 +2244,18 @@ def _register_course_ops(app: FastAPI, deps) -> None:
         repo.set_tenant(caller.org_id)
         return caller
 
+    def _pro_or_admin(x_user_id, x_role, x_org_name, repo, d):
+        """Role gate for act-as view/test routes (P-S-5.2): a professor (who must
+        still be a course member via _require_course_access) OR a platform_admin
+        (who passes the course gate only when it is called with allow_admin=True).
+        Use ONLY on non-destructive routes; destructive routes keep _pro."""
+        api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
+        caller = api.caller_for_org(x_user_id, x_role, x_org_name)
+        if caller.role not in (Role.PROFESSOR, Role.PLATFORM_ADMIN):
+            raise AuthorizationError("professor or platform_admin role required")
+        repo.set_tenant(caller.org_id)
+        return caller
+
     # ── Course staff (co-instructors / GSIs) — equal full access for now ──────
     @app.get(R.COURSE_MEMBERS)
     def list_course_members(course_id: str, x_org_name: str = Header(...),
@@ -2399,8 +2414,8 @@ def _register_course_ops(app: FastAPI, deps) -> None:
         def _do():
             d = deps(); repo = _request_repo(d)
             try:
-                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
-                _require_course_access(repo, caller, course_id)
+                caller = _pro_or_admin(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id, allow_admin=True)
                 return _query_course_performance(repo, caller.org_id, course_id)
             finally:
                 _release_repo(d, repo)
@@ -2413,8 +2428,8 @@ def _register_course_ops(app: FastAPI, deps) -> None:
         def _do():
             d = deps(); repo = _request_repo(d)
             try:
-                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
-                _require_course_access(repo, caller, course_id)
+                caller = _pro_or_admin(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id, allow_admin=True)
                 return _query_course_drill(repo, caller.org_id, course_id)
             finally:
                 _release_repo(d, repo)
@@ -2428,8 +2443,8 @@ def _register_course_ops(app: FastAPI, deps) -> None:
         def _do():
             d = deps(); repo = _request_repo(d)
             try:
-                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
-                _require_course_access(repo, caller, course_id)
+                caller = _pro_or_admin(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id, allow_admin=True)
                 with repo.conn.cursor() as cur:
                     cur.execute(
                         """SELECT es.assignment_id, a.title, a.created_at,
@@ -2482,8 +2497,8 @@ def _register_course_ops(app: FastAPI, deps) -> None:
         def _do():
             d = deps(); repo = _request_repo(d)
             try:
-                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
-                _require_course_access(repo, caller, course_id)
+                caller = _pro_or_admin(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id, allow_admin=True)
                 with repo.conn.cursor() as cur:
                     cur.execute("SELECT to_regclass('public.topic_flag')")
                     if cur.fetchone()[0] is None:
@@ -2513,8 +2528,8 @@ def _register_course_ops(app: FastAPI, deps) -> None:
         def _do():
             d = deps(); repo = _request_repo(d)
             try:
-                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
-                _require_course_access(repo, caller, course_id)
+                caller = _pro_or_admin(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id, allow_admin=True)
                 return _query_assignment_digest(repo, caller.org_id, course_id, assignment_id)
             finally:
                 _release_repo(d, repo)
@@ -2528,8 +2543,8 @@ def _register_course_ops(app: FastAPI, deps) -> None:
         def _do():
             d = deps(); repo = _request_repo(d)
             try:
-                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
-                _require_course_access(repo, caller, course_id)
+                caller = _pro_or_admin(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id, allow_admin=True)
                 return _query_topic_gap_note(repo, d["settings"], caller.org_id, course_id, concept_id)
             finally:
                 _release_repo(d, repo)
@@ -9024,6 +9039,38 @@ def _register_admin_simulations(app: FastAPI, deps) -> None:
                     cols = [c[0] for c in cur.description]
                     turns = [dict(zip(cols, row)) for row in cur.fetchall()]
                 return {"turns": turns}
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
+    @app.post(R.ADMIN_COURSE_ACT_AS)
+    def admin_act_as_course(course_id: str, x_org_name: str = Header(...),
+                            x_user_id: str = Header("operator"),
+                            x_role: str = Header("platform_admin")):
+        """Begin an admin act-as session for a course (P-S-5.2): confirm the admin
+        may reach the course (view + test, not impersonation), write an audit record,
+        and return the course context the UI needs to open it. Every act-as entry is
+        logged to auth.audit_log so admin access to a professor's course is reviewable."""
+        def _do():
+            d = deps(); repo = _request_repo(d)
+            try:
+                api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
+                caller = _admin_caller(api, x_user_id, x_role, x_org_name)  # platform_admin only
+                repo.set_tenant(caller.org_id)
+                # Gate (also the structural X-1 check): allow_admin lets the admin pass
+                # without membership; a bad/foreign course id still 403s.
+                _require_course_access(repo, caller, course_id, allow_admin=True)
+                with repo.conn.cursor() as cur:
+                    cur.execute("SELECT course_name FROM course WHERE course_id = %s::uuid",
+                                (course_id,))
+                    row = cur.fetchone()
+                    if not row:
+                        raise AuthorizationError("course not found or not accessible")
+                    course_name = row[0]
+                    _ca._audit(cur, caller, "act_as", course_id, {"scope": "view+test"})
+                repo.conn.commit()
+                return {"course_id": str(course_id), "course_name": course_name,
+                        "org_name": x_org_name, "scope": "view+test", "acting_as": True}
             finally:
                 _release_repo(d, repo)
         return _guard(deps, _do)
