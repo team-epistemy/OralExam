@@ -5,6 +5,7 @@ import { ChevronLeft, ChevronRight, Clock, Mic, Volume2, VolumeX, BookOpen, Eye,
 import { getAssignmentPreview } from '../../api/exam';
 import { API_BASE_URL } from '../../config';
 import DocumentViewerModal from '../../components/DocumentViewerModal';
+import { isActAs } from '../../lib/actAs';
 
 const TYPE_LABEL: Record<string, string> = {
   practice: 'Practice Test',
@@ -144,6 +145,7 @@ export default function AssignmentPreview() {
           Audio narration is off by default; turn it on to hear a question.
         </span>
         <div className="flex items-center gap-2 flex-shrink-0">
+          {!isActAs() && (
           <button
             onClick={editAssignment}
             title="Open this assignment in the editor to change its questions or settings"
@@ -151,6 +153,7 @@ export default function AssignmentPreview() {
           >
             <Settings className="w-3.5 h-3.5" /> Edit assignment
           </button>
+          )}
           <button
             onClick={exitPreview}
             title="Leave the preview and return to the assignment"
@@ -246,7 +249,7 @@ export default function AssignmentPreview() {
             ) : (
               <p className="text-sm text-gray-400">This assignment has no questions.</p>
             )}
-            {q && (
+            {q && !isActAs() && (
               <button
                 onClick={editAssignment}
                 title="Edit this question in the assignment editor"

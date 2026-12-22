@@ -7,6 +7,7 @@ import { getDeadlineDigest } from '../../api/deadlineDigest';
 import { updateAssignmentSettings } from '../../api/assignments';
 import { getTurnAudio, type QuestionSource } from '../../api/exam';
 import { orderSessionsLowestFirst } from '../../lib/roster';
+import { isActAs } from '../../lib/actAs';
 import QuestionSourceLine from '../../components/QuestionSourceLine';
 import { Breadcrumbs } from '../../components/Breadcrumbs';
 import { useToast } from '../../components/Toast';
@@ -280,6 +281,7 @@ export default function GradeView() {
           <p className="text-sm text-gray-500 mt-1">Review responses, adjust grades &amp; comments, then release.</p>
         </div>
         <div className="flex items-center gap-2">
+          {!isActAs() && (
           <button
             onClick={() => setShowSettings(true)}
             className="inline-flex items-center gap-2 px-4 py-2 border border-gray-300 text-gray-700 rounded-lg text-sm font-medium hover:bg-gray-50 transition-colors"
@@ -288,6 +290,7 @@ export default function GradeView() {
             <CalendarClock className="w-4 h-4" />
             Deadline &amp; settings
           </button>
+          )}
           <button
             onClick={() => setShowDigest(true)}
             className="inline-flex items-center gap-2 px-4 py-2 border border-gray-300 text-gray-700 rounded-lg text-sm font-medium hover:bg-gray-50 transition-colors"
@@ -296,6 +299,7 @@ export default function GradeView() {
             <Mail className="w-4 h-4" />
             Preview deadline email
           </button>
+          {!isActAs() && (
           <button
             onClick={() => setShowReleasePreview(true)}
             disabled={completedSessions.length === 0}
@@ -304,6 +308,7 @@ export default function GradeView() {
             <CheckCircle2 className="w-4 h-4" />
             Release Grades
           </button>
+          )}
         </div>
       </div>
 
@@ -663,6 +668,7 @@ function GradeEditor({
   queryClient: ReturnType<typeof useQueryClient>;
 }) {
   const toast = useToast();
+  const actAs = isActAs();  // admin act-as: grades are read-only
   const [score, setScore] = useState('');
   const [comment, setComment] = useState('');
   const [error, setError] = useState('');
@@ -714,7 +720,8 @@ function GradeEditor({
           <input
             type="number" min={0} max={100} value={score}
             onChange={(e) => setScore(e.target.value)}
-            className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+            disabled={actAs}
+            className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-gray-50 disabled:text-gray-500"
             placeholder="e.g. 75"
           />
         </div>
@@ -724,13 +731,15 @@ function GradeEditor({
             value={comment}
             onChange={(e) => setComment(e.target.value)}
             rows={3}
-            className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 resize-y"
+            disabled={actAs}
+            className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 resize-y disabled:bg-gray-50 disabled:text-gray-500"
             placeholder="Summarize strengths, gaps, and next steps for this student…"
           />
         </div>
       </div>
       {error && <p className="text-xs text-red-600">{error}</p>}
       <div className="flex items-center gap-3">
+        {!actAs && (
         <button
           onClick={handleSave}
           disabled={mutation.isPending}
@@ -739,6 +748,7 @@ function GradeEditor({
           {mutation.isPending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
           {mutation.isPending ? 'Saving…' : 'Save'}
         </button>
+        )}
         {saved && <span className="text-xs text-green-600">Saved</span>}
         {released && <span className="text-[11px] text-gray-400">Edits update what the student sees.</span>}
       </div>

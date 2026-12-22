@@ -22,6 +22,7 @@ import AdminDirectory from './pages/admin/AdminDirectory';
 import AdminPerformance from './pages/admin/AdminPerformance';
 import AdminToneLab from './pages/admin/AdminToneLab';
 import DemoExam from './pages/student/DemoExam';
+import { getActAs } from './lib/actAs';
 
 function getUser() {
   const raw = localStorage.getItem('user');
@@ -43,10 +44,16 @@ function RequireAuth({ children }: { children: React.ReactNode }) {
 
 function RequireRole({ role, children }: { role: 'professor' | 'student' | 'platform_admin'; children: React.ReactNode }) {
   const user = getUser();
-  if (!user || user.role !== role) {
-    return <Navigate to="/login" replace />;
+  if (user && user.role === role) {
+    return <>{children}</>;
   }
-  return <>{children}</>;
+  // Admin act-as (P-S-5.2): a platform_admin may enter the professor view while an
+  // act-as session is active. The backend still enforces view + test (destructive
+  // routes 403), and destructive controls are hidden in act-as mode.
+  if (role === 'professor' && user?.role === 'platform_admin' && getActAs()) {
+    return <>{children}</>;
+  }
+  return <Navigate to="/login" replace />;
 }
 
 function RootRedirect() {

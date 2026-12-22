@@ -1,6 +1,7 @@
-import { Outlet, Link, useLocation } from 'react-router-dom';
+import { Outlet, Link, useLocation, useNavigate } from 'react-router-dom';
 import { logout } from '../api/auth';
-import { GraduationCap, LogOut } from 'lucide-react';
+import { GraduationCap, LogOut, Eye, X } from 'lucide-react';
+import { getActAs, clearActAs } from '../lib/actAs';
 
 interface User {
   email: string;
@@ -63,6 +64,32 @@ function AdminNav() {
 // No left navigation: a single top header carries the brand (→ dashboard) and
 // sign-out. Every action reaches its screen from the dashboard (global actions)
 // or the course page (course-scoped actions).
+// Act-as banner (P-S-5.2): persistent reminder that an admin is viewing/testing a
+// professor's course (read + test only). useLocation keeps it in sync as the admin
+// navigates; "Exit" clears the session and returns to the directory.
+function ActAsBanner() {
+  const { pathname } = useLocation();  // re-render on navigation
+  const navigate = useNavigate();
+  const actAs = getActAs();
+  if (!actAs || !pathname.startsWith('/professor/')) return null;
+  return (
+    <div className="bg-gold/15 border-b border-gold/40 px-4 lg:px-8 py-2 flex items-center gap-2 text-sm text-navy">
+      <Eye className="w-4 h-4 text-gold shrink-0" />
+      <span className="min-w-0 truncate">
+        Admin view — <span className="font-medium">{actAs.course_name}</span>
+        <span className="text-navy/60"> · read &amp; test only; changes are disabled</span>
+      </span>
+      <div className="flex-1" />
+      <button
+        onClick={() => { clearActAs(); navigate('/admin/directory'); }}
+        className="inline-flex items-center gap-1 px-2 py-0.5 rounded text-xs font-medium text-navy border border-navy/30 hover:bg-navy/10 shrink-0"
+      >
+        <X className="w-3 h-3" /> Exit admin view
+      </button>
+    </div>
+  );
+}
+
 export default function AppLayout() {
   const user = getUser();
   const handleLogout = () => { logout(); };
@@ -92,6 +119,7 @@ export default function AppLayout() {
           </button>
         </div>
       </header>
+      <ActAsBanner />
 
       <main className="flex-1 w-full max-w-6xl mx-auto p-4 lg:p-8"><Outlet /></main>
     </div>

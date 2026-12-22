@@ -12,6 +12,7 @@ import { createStudentsBatch, dropCourseStudent, resetStudentPassword } from '..
 import { listStudents, deleteCourse, getSyllabus, type Syllabus } from '../../api/courses';
 import { DEFAULT_ORG, appPath } from '../../config';
 import { getCoursePerformance, getCourseDrill, getCourseParticipation, summarizeClassView, orderDrillSeries, type TopicStat } from '../../api/performance';
+import { isActAs } from '../../lib/actAs';
 import { listFlags, createFlag } from '../../api/flags';
 import { getGapNote } from '../../api/gapNote';
 import DocumentViewerModal from '../../components/DocumentViewerModal';
@@ -68,6 +69,7 @@ export default function CourseDetail() {
   }, [searchParams]);
   const queryClient = useQueryClient();
   const toast = useToast();
+  const actAs = isActAs(courseId);  // admin act-as (P-S-5.2): read + test, no edits
 
   const { data: course } = useQuery({
     queryKey: ['course', courseId],
@@ -125,10 +127,12 @@ export default function CourseDetail() {
           is demoted into an overflow menu so it can't be hit by accident. */}
       <div className="flex items-center justify-between gap-3">
         <Breadcrumbs items={[{ label: 'Courses', to: '/professor/dashboard' }, { label: course?.name || 'Course' }]} />
-        <OverflowMenu
-          label="Course actions"
-          actions={[{ label: 'Remove course', onSelect: handleRemoveCourse, icon: Trash2, danger: true }]}
-        />
+        {!actAs && (
+          <OverflowMenu
+            label="Course actions"
+            actions={[{ label: 'Remove course', onSelect: handleRemoveCourse, icon: Trash2, danger: true }]}
+          />
+        )}
       </div>
 
       {/* Course header */}
@@ -201,6 +205,7 @@ export function MaterialsTab({ materials, courseId, courseName, syllabus, queryC
   const [buildingIds, setBuildingIds] = useState<Set<string>>(new Set());
   const [listOpen, setListOpen] = useState(true);   // uploaded-materials list is collapsible
   const toast = useToast();
+  const actAs = isActAs(courseId);  // admin act-as: materials are view-only
 
   // Which documents have a per-document concept graph (mapping 1) → material_version_id -> concept_count.
   const { data: docGraphData } = useQuery({
@@ -316,7 +321,7 @@ export function MaterialsTab({ materials, courseId, courseName, syllabus, queryC
     return (
     <div key={mvid || i} className="flex items-center gap-4 px-5 py-3">
       {/* Reorder — up/down buttons (no drag-and-drop dependency) */}
-      <div className="flex flex-col -my-1">
+      <div className={`flex flex-col -my-1 ${actAs ? 'hidden' : ''}`}>
         <button onClick={() => moveMaterial(i, -1)} disabled={i === 0} title="Move up"
           aria-label={`Move ${name} up`}
           className="p-0.5 text-gray-400 hover:text-gray-700 disabled:opacity-25 disabled:cursor-not-allowed rounded transition-colors">
@@ -374,10 +379,12 @@ export function MaterialsTab({ materials, courseId, courseName, syllabus, queryC
       >
         <Eye className="w-4 h-4" />
       </button>
-      <OverflowMenu
-        label="Material actions"
-        actions={[{ label: 'Delete material', onSelect: () => handleDelete(mvid), icon: Trash2, danger: true }]}
-      />
+      {!actAs && (
+        <OverflowMenu
+          label="Material actions"
+          actions={[{ label: 'Delete material', onSelect: () => handleDelete(mvid), icon: Trash2, danger: true }]}
+        />
+      )}
     </div>
     );
   };
@@ -403,36 +410,40 @@ export function MaterialsTab({ materials, courseId, courseName, syllabus, queryC
           >
             <Eye className="w-4 h-4" /> View
           </button>
-        ) : (
+        ) : !actAs ? (
           <Link
             to={`/professor/upload?syllabus=1&course=${encodeURIComponent(courseName)}&courseId=${courseId}`}
             className="inline-flex items-center gap-1.5 text-sm text-blue-600 hover:underline shrink-0"
           >
             <Upload className="w-4 h-4" /> Upload syllabus
           </Link>
-        )}
+        ) : null}
       </div>
 
-      <div className="flex justify-end">
-        <Link
-          to={`/professor/upload?course=${encodeURIComponent(courseName)}&courseId=${courseId}`}
-          className="inline-flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 transition-colors"
-        >
-          <Upload className="w-4 h-4" />
-          Upload Material
-        </Link>
-      </div>
+      {!actAs && (
+        <div className="flex justify-end">
+          <Link
+            to={`/professor/upload?course=${encodeURIComponent(courseName)}&courseId=${courseId}`}
+            className="inline-flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 transition-colors"
+          >
+            <Upload className="w-4 h-4" />
+            Upload Material
+          </Link>
+        </div>
+      )}
       {listedMaterials.length === 0 ? (
         <div className="bg-white rounded-xl border border-gray-200 p-8 text-center">
           <FileText className="w-8 h-8 text-gray-300 mx-auto mb-3" />
           <p className="text-sm text-gray-500">No materials uploaded yet</p>
           <p className="text-xs text-gray-400 mt-1 mb-4">Upload course materials to build the concept graph that questions come from.</p>
-          <Link
-            to={`/professor/upload?course=${encodeURIComponent(courseName)}&courseId=${courseId}`}
-            className="inline-flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 transition-colors"
-          >
-            <Upload className="w-4 h-4" /> Upload materials
-          </Link>
+          {!actAs && (
+            <Link
+              to={`/professor/upload?course=${encodeURIComponent(courseName)}&courseId=${courseId}`}
+              className="inline-flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 transition-colors"
+            >
+              <Upload className="w-4 h-4" /> Upload materials
+            </Link>
+          )}
         </div>
       ) : (
         <div className="bg-white rounded-xl border border-gray-200">
@@ -480,6 +491,7 @@ export function MaterialsTab({ materials, courseId, courseName, syllabus, queryC
 function GraphTab({ courseId }: { courseId: string }) {
   const queryClient = useQueryClient();
   const toast = useToast();
+  const actAs = isActAs(courseId);  // admin act-as: graph is view-only (no rebuild/edit)
   const { data: graphData, isLoading } = useQuery({
     queryKey: ['course-graph', courseId],
     queryFn: () => get<any>(`/api/courses/${courseId}/graph`),
@@ -608,13 +620,15 @@ function GraphTab({ courseId }: { courseId: string }) {
                 if these concepts still look wrong, rebuild manually.
               </p>
             </div>
-            <button
-              onClick={() => rebuildMutation.mutate()}
-              disabled={rebuildMutation.isPending}
-              className="flex-shrink-0 px-3 py-1.5 bg-amber-600 text-white rounded-lg text-xs font-medium hover:bg-amber-700 disabled:opacity-50"
-            >
-              {rebuildMutation.isPending ? 'Rebuilding...' : 'Rebuild now'}
-            </button>
+            {!actAs && (
+              <button
+                onClick={() => rebuildMutation.mutate()}
+                disabled={rebuildMutation.isPending}
+                className="flex-shrink-0 px-3 py-1.5 bg-amber-600 text-white rounded-lg text-xs font-medium hover:bg-amber-700 disabled:opacity-50"
+              >
+                {rebuildMutation.isPending ? 'Rebuilding...' : 'Rebuild now'}
+              </button>
+            )}
           </div>
         )}
 
@@ -663,18 +677,21 @@ function GraphTab({ courseId }: { courseId: string }) {
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={3} d="M5 13l4 4L19 7" />
                 </svg>
                 {c.label}
-                <button
-                  onClick={() => removeConcept(c.id)}
-                  className="ml-0.5 hover:bg-blue-700 rounded-full w-4 h-4 flex items-center justify-center text-white/80 hover:text-white transition-colors"
-                  title="Remove concept"
-                >
-                  &times;
-                </button>
+                {!actAs && (
+                  <button
+                    onClick={() => removeConcept(c.id)}
+                    className="ml-0.5 hover:bg-blue-700 rounded-full w-4 h-4 flex items-center justify-center text-white/80 hover:text-white transition-colors"
+                    title="Remove concept"
+                  >
+                    &times;
+                  </button>
+                )}
               </span>
             ))}
           </div>
 
           {/* Add a concept input */}
+          {!actAs && (
           <div className="flex gap-2 mt-4">
             <input
               type="text"
@@ -692,8 +709,10 @@ function GraphTab({ courseId }: { courseId: string }) {
               + Add
             </button>
           </div>
+          )}
 
           {/* Count footer + Save */}
+          {!actAs && (
           <div className="mt-4 pt-3 border-t border-gray-100 flex items-center justify-between gap-3">
             <p className="text-xs text-gray-500">{concepts.length} concept{concepts.length === 1 ? '' : 's'} selected</p>
             <div className="flex items-center gap-3">
@@ -714,6 +733,7 @@ function GraphTab({ courseId }: { courseId: string }) {
               </button>
             </div>
           </div>
+          )}
         </div>
         )}
 
@@ -728,6 +748,7 @@ function GraphTab({ courseId }: { courseId: string }) {
       <p className="text-sm text-gray-500 max-w-md mx-auto">
         The concept graph builds automatically after you upload materials. If you've already added materials, you can build it now.
       </p>
+      {!actAs && (
       <button
         onClick={() => rebuildMutation.mutate()}
         disabled={rebuildMutation.isPending}
@@ -737,6 +758,7 @@ function GraphTab({ courseId }: { courseId: string }) {
           ? <><Loader2 className="w-4 h-4 animate-spin" /> Building…</>
           : <><Network className="w-4 h-4" /> Build concept graph</>}
       </button>
+      )}
     </div>
   );
 }
@@ -747,6 +769,7 @@ function AssignmentsTab({ assignments, courseId, courseName, materials, syllabus
   queryClient: ReturnType<typeof useQueryClient>;
 }) {
   const toast = useToast();
+  const actAs = isActAs(courseId);  // admin act-as: no create/edit/close/delete
 
   const handleClose = async (assignmentId: string) => {
     if (!confirm('Close this assignment? Students will no longer be able to start new exams.')) return;
@@ -792,13 +815,15 @@ function AssignmentsTab({ assignments, courseId, courseName, materials, syllabus
             <span className="inline-flex items-center justify-center w-6 h-6 rounded-full bg-blue-600 text-white text-xs font-bold">2</span>
             <h2 className="text-sm font-semibold text-gray-900">Create an assignment</h2>
           </div>
-          <Link
-            to={`/professor/assignments/new?course=${courseId}`}
-            className="inline-flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 transition-colors"
-          >
-            <ClipboardList className="w-4 h-4" />
-            Create Assignment
-          </Link>
+          {!actAs && (
+            <Link
+              to={`/professor/assignments/new?course=${courseId}`}
+              className="inline-flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 transition-colors"
+            >
+              <ClipboardList className="w-4 h-4" />
+              Create Assignment
+            </Link>
+          )}
         </div>
       {assignments.length === 0 ? (
         <div className="bg-white rounded-xl border border-gray-200 p-8 text-center">
@@ -821,7 +846,7 @@ function AssignmentsTab({ assignments, courseId, courseName, materials, syllabus
               <StatusBadge status={a.status || 'active'} />
               {/* Draft assignments were started but never published — the primary
                   action is to resume editing them, not to preview/grade. */}
-              {a.status === 'draft' && (
+              {a.status === 'draft' && !actAs && (
                 <Link
                   to={`/professor/assignments/new?course=${courseId}&draft=${a.assignment_id || a.id}`}
                   className="inline-flex items-center gap-1 text-xs px-3 py-1 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors"
@@ -851,15 +876,17 @@ function AssignmentsTab({ assignments, courseId, courseName, materials, syllabus
                   View Grades
                 </Link>
               )}
-              <OverflowMenu
-                label="Assignment actions"
-                actions={[
-                  ...(a.status === 'active'
-                    ? [{ label: 'Close assignment', onSelect: () => handleClose(a.assignment_id || a.id), icon: XCircle }]
-                    : []),
-                  { label: 'Delete assignment', onSelect: () => handleDelete(a.assignment_id || a.id), icon: Trash2, danger: true },
-                ]}
-              />
+              {!actAs && (
+                <OverflowMenu
+                  label="Assignment actions"
+                  actions={[
+                    ...(a.status === 'active'
+                      ? [{ label: 'Close assignment', onSelect: () => handleClose(a.assignment_id || a.id), icon: XCircle }]
+                      : []),
+                    { label: 'Delete assignment', onSelect: () => handleDelete(a.assignment_id || a.id), icon: Trash2, danger: true },
+                  ]}
+                />
+              )}
             </div>
           ))}
         </div>
@@ -882,6 +909,7 @@ function StudentsTab({ courseId }: { courseId: string }) {
   const [csvNote, setCsvNote] = useState('');
   const [dropping, setDropping] = useState<string | null>(null);
   const [resetting, setResetting] = useState<string | null>(null);
+  const actAs = isActAs(courseId);  // admin act-as: roster is view-only
   const queryClient = useQueryClient();
   const toast = useToast();
 
@@ -1000,6 +1028,7 @@ function StudentsTab({ courseId }: { courseId: string }) {
 
   return (
     <div className="space-y-4">
+      {!actAs && (
       <div className="bg-white rounded-xl border border-gray-200 p-5 space-y-3">
         <div>
           <h3 className="text-sm font-medium text-gray-700">Add Students</h3>
@@ -1042,6 +1071,7 @@ function StudentsTab({ courseId }: { courseId: string }) {
         </div>
         {csvNote && <p className="text-xs text-gray-500">{csvNote}</p>}
       </div>
+      )}
 
       {errors.length > 0 && (
         <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700 space-y-1">
@@ -1056,6 +1086,7 @@ function StudentsTab({ courseId }: { courseId: string }) {
             {enrolled.map((s) => (
               <div key={s.email} className="flex items-center gap-3 py-2">
                 <span className="flex-1 min-w-0 truncate text-sm text-gray-900">{s.email}</span>
+                {!actAs && (
                 <button
                   onClick={() => handleReset(s.email)}
                   disabled={resetting === s.email}
@@ -1064,6 +1095,8 @@ function StudentsTab({ courseId }: { courseId: string }) {
                 >
                   {resetting === s.email ? <Loader2 className="w-4 h-4 animate-spin" /> : <KeyRound className="w-4 h-4" />}
                 </button>
+                )}
+                {!actAs && (
                 <button
                   onClick={() => handleDrop(s.email)}
                   disabled={dropping === s.email}
@@ -1072,6 +1105,7 @@ function StudentsTab({ courseId }: { courseId: string }) {
                 >
                   {dropping === s.email ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
                 </button>
+                )}
               </div>
             ))}
           </div>
@@ -1239,6 +1273,7 @@ function ParticipationPanel({ courseId }: { courseId: string }) {
 }
 
 function PerformanceTab({ courseId }: { courseId: string }) {
+  const actAs = isActAs(courseId);  // admin act-as: analytics are view-only (no flagging)
   const { data, isLoading } = useQuery({
     queryKey: ['course-performance', courseId],
     queryFn: () => getCoursePerformance(courseId),
@@ -1436,6 +1471,7 @@ function PerformanceTab({ courseId }: { courseId: string }) {
                           </span>
                         )}
                       </button>
+                      {!actAs && (
                       <button
                         type="button"
                         disabled={flagged || flagMutation.isPending}
@@ -1446,6 +1482,7 @@ function PerformanceTab({ courseId }: { courseId: string }) {
                       >
                         <Flag className="w-3.5 h-3.5" fill={flagged ? 'currentColor' : 'none'} />
                       </button>
+                      )}
                      </div>
                       {open && (
                         <div className="mt-1 ml-5 pl-3 border-l-2 border-gray-100">
