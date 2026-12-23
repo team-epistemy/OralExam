@@ -74,11 +74,26 @@ no audio lost · ≥95% drug names after second pass · 0 student answers "corre
   agreement on correctly-transcribed words, aligned via difflib), combined into an
   `accuracy_report` with pass/fail at the 95% gates. Pure, unit-tested.
 
-Backend tests: 34 Epistemy+ pass; full suite 376 pass (the `/api/plus/` routes are not
+- `bakeoff.py` — the **Sprint-0 model bake-off runner**: micro-averages drug recall and
+  speaker accuracy across all mock exams per candidate model into one gate table
+  (`aggregate_bakeoff`, `load_cases`, `format_table`, CLI). Pure, tested.
+- `pipeline.py` — **finalize → transcribe orchestration**: refuses to transcribe a
+  recording that isn't complete, then dispatches to the swappable adapter with drug-list
+  bias + professor voice. Model-agnostic, tested with the stub.
+- `review.py` — **professor-first review guards**: `reveal_when_graded` (shadow mode: AI
+  hidden until the professor's grade is in) and `grounded_suggestions` (a suggestion is
+  shown only with a verbatim transcript quote — 0 ungrounded shown). Pure, tested.
+- `second_pass.py` — **"never correct a student" guard**: audits every second-pass change
+  and marks a student-side change substantive unless the only differing tokens are
+  drug-list normalizations, so the release gate (0 student answers corrected) is
+  enforceable whatever the model does. Pure, tested.
+
+Backend tests: 55 Epistemy+ pass; full suite green (the `/api/plus/` routes are not
 course-scoped, so the X-1 membership/student gate sweeps correctly skip them). Frontend
 `resume.test.ts` 4/4; `tsc -b && vite build` green; Vercel preview green.
 
-Next slices: wire `accuracy.py` to the Sprint-0 recordings as a CLI/CI check; the
-transcription pipeline (finalize → transcribe via the adapter → store), then the second
-pass (drug-list correction) once Sprint 0 picks the model. Still blocked on Sprint 0:
-speech model, rubric, drug list, exam date, retention policy.
+Model-agnostic spine complete: capture → upload + durable manifest → finalize guard →
+transcribe (adapter) → accuracy gates → bake-off; plus the review/shadow/second-pass/
+quote guards that hold whatever the model does. Remaining work is Sprint-0-gated
+(speech model, rubric, drug list, exam date, retention) or the exam-day/review UI on top
+of these guards.
