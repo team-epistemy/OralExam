@@ -5,7 +5,10 @@ import Login from './pages/Login';
 import Callback from './pages/Callback';
 import ProfessorDashboard from './pages/professor/Dashboard';
 import CourseDetail from './pages/professor/CourseDetail';
+import PlusLayout from './pages/epistemyPlus/PlusLayout';
+import PlusHome from './pages/epistemyPlus/Home';
 import ExamDay from './pages/epistemyPlus/ExamDay';
+import PlusReview from './pages/epistemyPlus/Review';
 import UploadMaterial from './pages/professor/UploadMaterial';
 import CreateAssignment from './pages/professor/CreateAssignment';
 import ProfessorAssignments from './pages/professor/Assignments';
@@ -74,6 +77,20 @@ export const router = createBrowserRouter([
   },
   // Public, credential-free demo — no RequireAuth.
   { path: '/demo/:token', element: <DemoExam /> },
+  // Epistemy+ — a separate product surface with its own shell, reached only at /plus
+  // (never linked from the OralExam nav). Shared sign-in; professor-gated.
+  {
+    element: (
+      <RequireAuth>
+        <RequireRole role="professor"><PlusLayout /></RequireRole>
+      </RequireAuth>
+    ),
+    children: [
+      { path: '/plus', element: <PlusHome /> },
+      { path: '/plus/exam-day', element: <ExamDay /> },
+      { path: '/plus/review', element: <PlusReview /> },
+    ],
+  },
   {
     element: (
       <RequireAuth>
@@ -114,10 +131,6 @@ export const router = createBrowserRouter([
       {
         path: '/professor/dashboard',
         element: <RequireRole role="professor"><ProfessorDashboard /></RequireRole>,
-      },
-      {
-        path: '/plus/exam-day',
-        element: <RequireRole role="professor"><ExamDay /></RequireRole>,
       },
       {
         path: '/professor/courses/:courseId',

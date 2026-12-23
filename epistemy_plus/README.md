@@ -63,11 +63,14 @@ no audio lost · ≥95% drug names after second pass · 0 student answers "corre
   `chunks/{i}/upload-url`, `chunks/{i}/ack`, `finalize`, `resume`. Wired into
   `_register_routes`; `migration_epx_001` registered in `main.py migrate()` (owner-run).
 
-- `frontend/src/pages/epistemyPlus/ExamDay.tsx` + `frontend/src/epistemyPlus/api.ts` —
-  the **professor exam-day screen** (`/plus/exam-day`) and the `httpUploader` that drives
-  the recorder against `/api/plus`: paste the class list, step one student at a time,
-  record consent before the mic opens, record with a live "N/M chunks saved" status, and
-  advance on an "all audio safe" signal.
+- `frontend/src/pages/epistemyPlus/` — Epistemy+ is a **separate product surface** with
+  its own shell (`PlusLayout`, distinct teal wordmark + shadow-pilot banner), reached
+  only at `/plus` and never linked from the OralExam nav (shared sign-in, professor
+  gated). `Home` is the unique landing page; `ExamDay` (`/plus/exam-day`) runs the
+  capture loop (consent → record → "all audio safe" → next) over `httpUploader` →
+  `/api/plus`; `Review` (`/plus/review`) is professor-first + shadow-gated (score first,
+  then only quote-backed suggestions, then sign off), using `reviewGuards.ts` (a mirror
+  of `review.py`, tested).
 - `accuracy.py` — the **drug-name + speaker error script** that runs on every build and in
   the Sprint-0 bake-off: `drug_term_recall` (recall of the exam's drug terms vs the hand
   transcript, with the under-counted terms listed) and `speaker_accuracy` (speaker
