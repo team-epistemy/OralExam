@@ -13,8 +13,9 @@ import { SAMPLE_EXAMS } from '../../epistemyPlus/sampleExam';
 
 type Phase = 'ask' | 'think' | 'answer' | 'note' | 'score' | 'signoff';
 const ORDER: Phase[] = ['ask', 'think', 'answer', 'note', 'score', 'signoff'];
+// ask/answer are long enough for the word-by-word stream (~75ms/word) to finish.
 const DURATION: Record<Phase, number> = {
-  ask: 950, think: 550, answer: 1300, note: 750, score: 850, signoff: 1500,
+  ask: 1100, think: 550, answer: 1800, note: 750, score: 900, signoff: 1500,
 };
 const BAND_STYLE: Record<string, string> = {
   strong: 'bg-green-100 text-green-700',
@@ -132,6 +133,27 @@ export default function DemoAuto() {
   );
 }
 
+// Reveals text one word at a time while `stream` is true (with a trailing cursor);
+// shows the whole string instantly otherwise (completed questions, or once the phase
+// advances past asking/answering).
+function StreamingText({ text, stream }: { text: string; stream: boolean }) {
+  const words = useMemo(() => text.split(/\s+/).filter(Boolean), [text]);
+  const [n, setN] = useState(stream ? 0 : words.length);
+  useEffect(() => {
+    if (!stream) { setN(words.length); return; }
+    setN(0);
+    let i = 0;
+    const h = setInterval(() => {
+      i += 1;
+      setN(i);
+      if (i >= words.length) clearInterval(h);
+    }, 75);
+    return () => clearInterval(h);
+  }, [text, stream, words.length]);
+  const shownAll = n >= words.length;
+  return <>{words.slice(0, n).join(' ')}{stream && !shownAll ? ' ▋' : ''}</>;
+}
+
 function Bubble({ who, children, muted }: { who: 'examiner' | 'student'; children: React.ReactNode; muted?: boolean }) {
   const examiner = who === 'examiner';
   return (
@@ -150,9 +172,9 @@ function QuestionBlock({ q, phase, active }: { q: ScoredQuestion; phase: Phase; 
   const scored = phase === 'score' || phase === 'signoff';
   return (
     <div className={`border rounded-xl p-4 space-y-2 transition-colors ${active ? 'border-teal-300 bg-teal-50/30' : 'border-slate-200 bg-white'}`}>
-      <Bubble who="examiner">{q.question}</Bubble>
+      <Bubble who="examiner"><StreamingText text={q.question} stream={phase === 'ask'} /></Bubble>
       {phase === 'think' && <Bubble who="student" muted><span className="animate-pulse">thinking…</span></Bubble>}
-      {shownAnswer && <Bubble who="student">“{q.answer}”</Bubble>}
+      {shownAnswer && <Bubble who="student">“<StreamingText text={q.answer} stream={phase === 'answer'} />”</Bubble>}
       {noting && (
         <p className="pl-8 text-xs text-slate-500 inline-flex items-center gap-1.5">
           <PenLine className="w-3.5 h-3.5 animate-pulse" /> examiner noting…
