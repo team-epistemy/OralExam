@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom';
-import { Mic, ClipboardCheck, ShieldCheck, CloudOff, ChevronRight, Play } from 'lucide-react';
+import { Mic, ClipboardCheck, ShieldCheck, CloudOff, ChevronRight, Play, FastForward } from 'lucide-react';
 
 // The unique Epistemy+ landing page — the only entry to the product. Two actions
 // (run the exam day, review & sign off) plus the pilot's promises.
@@ -36,20 +36,36 @@ export default function PlusHome() {
         </p>
       </div>
 
-      <Link to="/plus/demo"
-        className="group flex items-center gap-4 rounded-xl border border-teal-300 bg-teal-50 p-5 hover:bg-teal-100/70 transition-colors">
-        <div className="w-10 h-10 rounded-lg bg-teal-600 flex items-center justify-center shrink-0">
-          <Play className="w-5 h-5 text-white" />
-        </div>
-        <div className="min-w-0">
-          <p className="font-medium text-teal-900 flex items-center gap-1">
-            Run a live demo <ChevronRight className="w-4 h-4 text-teal-400 group-hover:text-teal-600 transition-colors" />
-          </p>
-          <p className="text-sm text-teal-800/80 mt-0.5">
-            Capture → transcribe → review, live in your browser — no setup, no recording kept.
-          </p>
-        </div>
-      </Link>
+      <div className="grid gap-4 sm:grid-cols-2">
+        <Link to="/plus/demo"
+          className="group flex items-center gap-4 rounded-xl border border-teal-300 bg-teal-50 p-5 hover:bg-teal-100/70 transition-colors">
+          <div className="w-10 h-10 rounded-lg bg-teal-600 flex items-center justify-center shrink-0">
+            <Play className="w-5 h-5 text-white" />
+          </div>
+          <div className="min-w-0">
+            <p className="font-medium text-teal-900 flex items-center gap-1">
+              Live demo <ChevronRight className="w-4 h-4 text-teal-400 group-hover:text-teal-600 transition-colors" />
+            </p>
+            <p className="text-sm text-teal-800/80 mt-0.5">
+              Speak into your mic — capture → transcribe → review, live, nothing kept.
+            </p>
+          </div>
+        </Link>
+        <Link to="/plus/demo/auto"
+          className="group flex items-center gap-4 rounded-xl border border-teal-300 bg-teal-50 p-5 hover:bg-teal-100/70 transition-colors">
+          <div className="w-10 h-10 rounded-lg bg-teal-600 flex items-center justify-center shrink-0">
+            <FastForward className="w-5 h-5 text-white" />
+          </div>
+          <div className="min-w-0">
+            <p className="font-medium text-teal-900 flex items-center gap-1">
+              Auto demo <ChevronRight className="w-4 h-4 text-teal-400 group-hover:text-teal-600 transition-colors" />
+            </p>
+            <p className="text-sm text-teal-800/80 mt-0.5">
+              Sample students, questions, answers and scoring → a full class score view.
+            </p>
+          </div>
+        </Link>
+      </div>
 
       <div className="grid gap-4 sm:grid-cols-2">
         <ActionCard to="/plus/exam-day" icon={Mic} title="Run the exam day"
