@@ -33,7 +33,7 @@ describe('auto rubric scorer', () => {
     const ada = scoreExam(SAMPLE_EXAMS[0]);   // strong answers
     const dara = scoreExam(SAMPLE_EXAMS[3]);  // weak answers
     expect(ada.percent).toBeGreaterThan(dara.percent);
-    expect(ada.max).toBe(7);                  // 2 + 2 + 3 criteria
+    expect(ada.max).toBe(9);                  // 2 + 2 + 3 + 2 criteria across 4 questions
   });
 
   it('bands by percent', () => {
