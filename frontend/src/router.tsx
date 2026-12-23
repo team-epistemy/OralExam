@@ -9,6 +9,7 @@ import PlusLayout from './pages/epistemyPlus/PlusLayout';
 import PlusHome from './pages/epistemyPlus/Home';
 import ExamDay from './pages/epistemyPlus/ExamDay';
 import PlusReview from './pages/epistemyPlus/Review';
+import PlusDemo from './pages/epistemyPlus/Demo';
 import UploadMaterial from './pages/professor/UploadMaterial';
 import CreateAssignment from './pages/professor/CreateAssignment';
 import ProfessorAssignments from './pages/professor/Assignments';
@@ -87,6 +88,7 @@ export const router = createBrowserRouter([
     ),
     children: [
       { path: '/plus', element: <PlusHome /> },
+      { path: '/plus/demo', element: <PlusDemo /> },
       { path: '/plus/exam-day', element: <ExamDay /> },
       { path: '/plus/review', element: <PlusReview /> },
     ],

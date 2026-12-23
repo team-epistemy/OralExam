@@ -66,11 +66,20 @@ no audio lost · ≥95% drug names after second pass · 0 student answers "corre
 - `frontend/src/pages/epistemyPlus/` — Epistemy+ is a **separate product surface** with
   its own shell (`PlusLayout`, distinct teal wordmark + shadow-pilot banner), reached
   only at `/plus` and never linked from the OralExam nav (shared sign-in, professor
-  gated). `Home` is the unique landing page; `ExamDay` (`/plus/exam-day`) runs the
-  capture loop (consent → record → "all audio safe" → next) over `httpUploader` →
-  `/api/plus`; `Review` (`/plus/review`) is professor-first + shadow-gated (score first,
-  then only quote-backed suggestions, then sign off), using `reviewGuards.ts` (a mirror
-  of `review.py`, tested).
+  gated). Pages:
+  - `Home` (`/plus`) — the unique landing page, incl. a one-click **live demo** CTA.
+  - `Demo` (`/plus/demo`) — runs the real capture → transcribe → review loop live in the
+    browser via `liveTranscribe.ts` (Web Speech API, a stand-in for the Sprint-0 medical
+    model), no backend/recording kept.
+  - `ExamDay` (`/plus/exam-day`) — the **live flow**: consent → record (device-first
+    audio via `httpUploader` → `/api/plus`, a live speaker-tagged transcript, and an
+    elapsed timer) → quick score + note → next; each finished exam is saved for Review.
+  - `Review` (`/plus/review`) — professor-first + shadow-gated: reads a real
+    live-transcribed exam from `examStore` (demo or exam-day), lists saved exams, falls
+    back to a labelled sample; score first, then only quote-backed suggestions
+    (`reviewGuards.ts`, a tested mirror of `review.py`), then sign off.
+  - `liveTranscribe.ts` (browser STT), `examStore.ts` (session store of completed exams),
+    `demoScoring.ts` (placeholder grounded suggestions until the rubric scorer lands).
 - `accuracy.py` — the **drug-name + speaker error script** that runs on every build and in
   the Sprint-0 bake-off: `drug_term_recall` (recall of the exam's drug terms vs the hand
   transcript, with the under-counted terms listed) and `speaker_accuracy` (speaker
