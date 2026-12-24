@@ -43,6 +43,7 @@ function AdminNav() {
     { to: '/admin/performance', label: 'Performance' },
     { to: '/admin/tone-lab', label: 'Tone Lab' },
     { to: '/admin/tasks', label: 'Tasks' },
+    { to: '/admin/traces', label: 'Traces' },
   ];
   return (
     <nav className="flex items-center gap-1 ml-2">

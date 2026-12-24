@@ -99,6 +99,8 @@ GRADE_OVERRIDE = "/api/grades/{grade_id}/override"
 
 # ── Admin: agent-cohort exam simulations ────────────────────────────────────
 ADMIN_ACTIVE_TASKS = "/api/admin/active-tasks"                  # GET app background jobs + ECS deploy status
+ADMIN_TRACES = "/api/admin/traces"                              # GET recent X-Ray trace summaries (errors/slow filters)
+ADMIN_TRACE = "/api/admin/traces/{trace_id}"                    # GET one trace's span tree
 ADMIN_PROFESSORS = "/api/admin/professors"                      # GET professors → courses → enrolled students
 ADMIN_COURSE_ACT_AS = "/api/admin/courses/{course_id}/act-as"   # POST admin act-as a professor's course: view+test, audited (P-S-5.2)
 ADMIN_PERF_PROBE = "/api/admin/perf/probe"                      # POST start an end-to-end latency probe
