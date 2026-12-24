@@ -193,6 +193,15 @@ def set_journey_attributes(**attributes: _AttrValue) -> None:
         span.set_attribute(key, value)
 
 
+def add_journey_event(name: str, **attributes: _AttrValue) -> None:
+    """Add a timestamped event (with redacted attributes) to the active span.
+
+    Use for singular moments where the *timestamp* matters — a state change, a
+    clarifying question — rather than steady-state attributes.
+    """
+    trace.get_current_span().add_event(name, attributes=redact_attributes(attributes))
+
+
 @contextmanager
 def gen_ai_span(
     model: str,
@@ -240,6 +249,7 @@ __all__ = [
     "instrument_app",
     "journey_span",
     "set_journey_attributes",
+    "add_journey_event",
     "gen_ai_span",
     "record_gen_ai_usage",
     "redact_attributes",

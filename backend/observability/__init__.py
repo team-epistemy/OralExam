@@ -11,10 +11,12 @@ Public surface:
 """
 from backend.observability.tracing import (  # noqa: F401
     SpanKind,
+    add_journey_event,
     configure_tracing,
     gen_ai_span,
     instrument_app,
     journey_span,
     record_gen_ai_usage,
     redact_attributes,
+    set_journey_attributes,
 )
