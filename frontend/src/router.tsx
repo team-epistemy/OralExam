@@ -24,6 +24,7 @@ import Results from './pages/student/Results';
 import AddProfessor from './pages/admin/AddProfessor';
 import AgentSimulations from './pages/admin/AgentSimulations';
 import AdminTasks from './pages/admin/AdminTasks';
+import AdminTraces from './pages/admin/AdminTraces';
 import AdminTesting from './pages/admin/AdminTesting';
 import AdminDirectory from './pages/admin/AdminDirectory';
 import AdminPerformance from './pages/admin/AdminPerformance';
@@ -138,6 +139,10 @@ export const router = createBrowserRouter([
       {
         path: '/admin/tasks',
         element: <RequireRole role="platform_admin"><AdminTasks /></RequireRole>,
+      },
+      {
+        path: '/admin/traces',
+        element: <RequireRole role="platform_admin"><AdminTraces /></RequireRole>,
       },
       {
         path: '/admin/testing',

@@ -55,12 +55,15 @@ def task_permission_policy(bucket: str, queue_arn: str, key_arn: str) -> str:
 
 
 def _xray_statement() -> Dict:
-    """Let the ADOT collector sidecar ship spans to AWS X-Ray (OT-01). These
-    X-Ray APIs are not resource-scoped, so Resource is '*' per AWS guidance."""
+    """Let the ADOT collector sidecar ship spans to AWS X-Ray (OT-01), and let
+    the admin Traces page read them back (GetTraceSummaries / BatchGetTraces).
+    These X-Ray APIs are not resource-scoped, so Resource is '*' per AWS."""
     return {"Effect": "Allow",
             "Action": ["xray:PutTraceSegments", "xray:PutTelemetryRecords",
                        "xray:GetSamplingRules", "xray:GetSamplingTargets",
-                       "xray:GetSamplingStatisticSummaries"],
+                       "xray:GetSamplingStatisticSummaries",
+                       "xray:GetTraceSummaries", "xray:BatchGetTraces",
+                       "xray:GetTraceGraph", "xray:GetServiceGraph"],
             "Resource": "*"}
 
 

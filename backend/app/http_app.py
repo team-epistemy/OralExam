@@ -2075,6 +2075,7 @@ def _register_routes(app: FastAPI, deps) -> None:
     _register_course_ops(app, deps)
     _register_tts(app, deps)
     _register_admin_simulations(app, deps)
+    _register_admin_traces(app, deps)
     _register_admin_testing(app, deps)
     _register_demo(app, deps)
     _register_scheduler(app, deps)
@@ -9035,6 +9036,103 @@ def _ecs_deployment_status(settings) -> dict:
         return out
     except Exception as exc:  # noqa: BLE001
         return {"available": False, "reason": str(exc)[:200]}
+
+
+_WINDOW_SECONDS = {"15m": 900, "1h": 3600, "6h": 21600, "24h": 86400}
+
+
+def _xray_filter(kind: str) -> str:
+    """X-Ray filter expression for the admin Traces page quick-filters."""
+    if kind == "errors":
+        return 'service("epistemy-oralexam") { fault = true OR error = true }'
+    if kind == "slow":
+        return 'service("epistemy-oralexam") { responsetime > 3 }'
+    return 'service("epistemy-oralexam")'
+
+
+def _span_tree(doc: dict) -> dict:
+    """Reduce an X-Ray segment Document to a UI-friendly span node (recursive).
+
+    Pulls the error flag + the first exception message (e.g. the LLM provider's
+    credit/auth error on a gen_ai span) so the admin sees *why* a span faulted —
+    never any PII, since span attributes are already redacted at the source."""
+    cause = doc.get("cause") or {}
+    exc = (cause.get("exceptions") or [{}])[0] if cause else {}
+    start, end = doc.get("start_time"), doc.get("end_time")
+    return {
+        "name": doc.get("name"),
+        "error": bool(doc.get("error") or doc.get("fault")),
+        "duration_ms": round((end - start) * 1000) if start and end else None,
+        "message": (exc.get("message") or "")[:300] or None,
+        "children": [_span_tree(s) for s in (doc.get("subsegments") or [])],
+    }
+
+
+def _register_admin_traces(app: FastAPI, deps) -> None:
+    """platform_admin: browse OpenTelemetry traces (X-Ray) from the admin UI, so
+    an admin can investigate failing/slow journeys without the AWS console."""
+
+    def _admin_caller(api, x_user_id, x_role, x_org_name):
+        caller = api.caller_for_org(x_user_id, x_role, x_org_name)
+        if caller.role != Role.PLATFORM_ADMIN:
+            raise AuthorizationError("platform_admin role required")
+        return caller
+
+    def _xray(settings):
+        import boto3
+        return boto3.Session(region_name=settings.region).client("xray")
+
+    @app.get(R.ADMIN_TRACES)
+    def admin_traces(window: str = "1h", filter: str = "all",
+                     x_org_name: str = Header(...), x_user_id: str = Header("operator"),
+                     x_role: str = Header("platform_admin")):
+        """Recent trace summaries for the dev service, with errors/slow filters."""
+        def _do():
+            d = deps(); repo = _request_repo(d)
+            try:
+                api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
+                _admin_caller(api, x_user_id, x_role, x_org_name)
+                now = datetime.now(timezone.utc)
+                start = now - timedelta(seconds=_WINDOW_SECONDS.get(window, 3600))
+                try:
+                    resp = _xray(d["settings"]).get_trace_summaries(
+                        StartTime=start, EndTime=now, TimeRangeType="Event",
+                        FilterExpression=_xray_filter(filter))
+                except Exception as exc:  # X-Ray unreachable / no perms / no data
+                    return {"available": False, "reason": str(exc)[:200], "traces": []}
+                traces = [{
+                    "id": t.get("Id"),
+                    "duration": round(t.get("Duration") or 0, 3),
+                    "response_time": round(t.get("ResponseTime") or 0, 3),
+                    "method": (t.get("Http") or {}).get("HttpMethod"),
+                    "url": (t.get("Http") or {}).get("HttpURL"),
+                    "status": (t.get("Http") or {}).get("HttpStatus"),
+                    "error": bool(t.get("HasFault") or t.get("HasError")),
+                } for t in resp.get("TraceSummaries", [])]
+                return {"available": True, "window": window, "filter": filter, "traces": traces}
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
+    @app.get(R.ADMIN_TRACE)
+    def admin_trace(trace_id: str, x_org_name: str = Header(...),
+                    x_user_id: str = Header("operator"), x_role: str = Header("platform_admin")):
+        """One trace's span tree (SERVER → exam.turn → gen_ai …) for drill-in."""
+        def _do():
+            d = deps(); repo = _request_repo(d)
+            try:
+                api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
+                _admin_caller(api, x_user_id, x_role, x_org_name)
+                import json as _j
+                resp = _xray(d["settings"]).batch_get_traces(TraceIds=[trace_id])
+                segments = []
+                for tr in resp.get("Traces", []):
+                    for seg in tr.get("Segments", []):
+                        segments.append(_span_tree(_j.loads(seg["Document"])))
+                return {"trace_id": trace_id, "spans": segments}
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
 
 
 def _register_admin_simulations(app: FastAPI, deps) -> None:
