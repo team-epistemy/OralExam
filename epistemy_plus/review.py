@@ -18,6 +18,8 @@ from __future__ import annotations
 import re
 from typing import Sequence
 
+from backend.observability import journey_span
+
 
 def _normalize(text: str) -> str:
     # Case- and whitespace-insensitive; keep word characters and spaces so punctuation
@@ -39,10 +41,13 @@ def grounded_suggestions(suggestions: Sequence[dict], transcript_text: str) -> d
     Each suggestion is a dict with a ``quote`` field; only grounded ones are shown.
     Returns ``{"shown": [...], "suppressed": [...]}`` — suppressed is for the audit log,
     never the UI."""
-    shown, suppressed = [], []
-    for s in suggestions:
-        (shown if quote_grounded(s.get("quote", ""), transcript_text) else suppressed).append(s)
-    return {"shown": shown, "suppressed": suppressed}
+    # OT-10: the grounding step of the plus.review journey (counts only on the span;
+    # never the quote/transcript text).
+    with journey_span("review.suggestions"):
+        shown, suppressed = [], []
+        for s in suggestions:
+            (shown if quote_grounded(s.get("quote", ""), transcript_text) else suppressed).append(s)
+        return {"shown": shown, "suppressed": suppressed}
 
 
 def reveal_when_graded(professor_graded: bool, ai_output):

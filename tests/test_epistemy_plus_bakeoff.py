@@ -60,3 +60,26 @@ def test_table_lists_best_drug_recall_first_and_marks_pass():
 
 def test_empty_cases_give_no_rows():
     assert aggregate_bakeoff([]) == {}
+
+
+# ── OT-11: the bakeoff root span ─────────────────────────────────────────────
+def test_bakeoff_emits_root_span_with_gate_attrs():
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from backend.observability import configure_tracing
+    from epistemy_plus.bakeoff import aggregate_bakeoff
+
+    configure_tracing()
+    exp = InMemorySpanExporter()
+    trace.get_tracer_provider().add_span_processor(SimpleSpanProcessor(exp))
+    exp.clear()
+
+    cases = [{"reference": [["warfarin", "student"]], "drug_terms": ["warfarin"],
+              "hypotheses": {"m1": [["warfarin", "student"]]}}]
+    aggregate_bakeoff(cases, gate=0.95)
+
+    span = next(s for s in exp.get_finished_spans() if s.name == "plus.bakeoff")
+    attrs = dict(span.attributes)
+    assert attrs["epistemy.gate.threshold"] == 0.95
+    assert attrs["epistemy.gate.passed"] is True
