@@ -1259,6 +1259,13 @@ def create_app() -> FastAPI:
     """Build the FastAPI app with all module routes wired to real components."""
     app = FastAPI(title="Epistemy — Content Ingestion & Assessment Platform")
 
+    # OpenTelemetry (OT-00): install the provider, then auto-instrument the app and
+    # its outbound clients so every request is a trace with HTTP/DB/Bedrock child
+    # spans. Export only fires when OTEL_EXPORTER_OTLP_ENDPOINT is set.
+    from backend.observability import configure_tracing, instrument_app
+    configure_tracing()
+    instrument_app(app)
+
     settings = load_settings()
     deps = _lazy_deps(settings)
     _install_auth_middleware(app, deps)
