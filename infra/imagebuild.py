@@ -24,7 +24,10 @@ phases:
 """
 
 _SOURCE_FILES = ["Dockerfile", "requirements-runtime.txt", "buildspec.yml",
-                 "backend"]
+                 "backend", "epistemy_plus"]
+
+# Package trees copied into the image (see Dockerfile COPY lines). Keep in sync.
+_PACKAGE_DIRS = ["backend", "epistemy_plus"]
 
 
 def upload_source(s3, bucket: str, key: str, root: pathlib.Path) -> None:
@@ -37,12 +40,13 @@ def upload_source(s3, bucket: str, key: str, root: pathlib.Path) -> None:
 
 
 def _add_paths(zf: zipfile.ZipFile, root: pathlib.Path) -> None:
-    """Add Dockerfile, requirements, and the full package tree to the zip."""
+    """Add Dockerfile, requirements, and the full package trees to the zip."""
     for name in ["Dockerfile", "requirements-runtime.txt"]:
         zf.write(root / name, name)
-    for path in (root / "backend").rglob("*"):
-        if path.is_file() and "__pycache__" not in path.parts:
-            zf.write(path, str(path.relative_to(root)))
+    for pkg in _PACKAGE_DIRS:
+        for path in (root / pkg).rglob("*"):
+            if path.is_file() and "__pycache__" not in path.parts:
+                zf.write(path, str(path.relative_to(root)))
 
 
 def ensure_build_role(iam, name: str, bucket: str) -> str:
