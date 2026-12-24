@@ -5,6 +5,7 @@ TODO(prod): Extract route handlers into domain service classes to improve testab
 from __future__ import annotations
 
 import contextlib
+import functools
 import logging
 import os
 import re
@@ -21,6 +22,9 @@ from pydantic import BaseModel, Field
 from starlette.responses import StreamingResponse
 
 from backend.config import load_settings
+from backend.observability import (
+    SpanKind, add_journey_event, journey_span, set_journey_attributes,
+)
 from backend.constants import (
     MAX_CHUNKS_FOR_GRAPH, MAX_CHUNKS_FOR_GENERATION,
     MAX_QUESTION_COUNT, MAX_ANSWER_LENGTH, LLM_MAX_TOKENS_GENERATION,
@@ -1283,6 +1287,13 @@ def _install_auth_middleware(app: FastAPI, deps) -> None:
 def create_app() -> FastAPI:
     """Build the FastAPI app with all module routes wired to real components."""
     app = FastAPI(title="Epistemy — Content Ingestion & Assessment Platform")
+
+    # OpenTelemetry (OT-00): install the provider, then auto-instrument the app and
+    # its outbound clients so every request is a trace with HTTP/DB/Bedrock child
+    # spans. Export only fires when OTEL_EXPORTER_OTLP_ENDPOINT is set.
+    from backend.observability import configure_tracing, instrument_app
+    configure_tracing()
+    instrument_app(app)
 
     settings = load_settings()
     deps = _lazy_deps(settings)
@@ -6728,6 +6739,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
         Uses INSERT ... ON CONFLICT DO NOTHING to prevent duplicate active
         sessions from concurrent requests (race condition fix).
         """
+        @_traced("exam.start", {"epistemy.role": x_role, "epistemy.assignment.id": assignment_id})
         def _do():
             d = deps()
             repo = _request_repo(d)
@@ -6852,6 +6864,10 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 # the question's EDS union drops that turn.
                 _prefill_session_paths(repo, d["settings"], caller.org_id, qrows)
 
+                set_journey_attributes(**{
+                    "epistemy.session.id": session_id,
+                    "epistemy.turn.count": len(questions),
+                })
                 return {
                     "session_id": session_id,
                     "questions": questions,
@@ -6870,6 +6886,11 @@ def _register_delivery(app: FastAPI, deps) -> None:
         x_role: str = Header("student"),
     ):
         """Submit an answer: record in session_turn, evaluate via Bedrock Qwen3."""
+        @_traced("exam.turn", {
+            "epistemy.role": x_role,
+            "epistemy.session.id": session_id,
+            "epistemy.turn.index": req.question_index,
+        })
         def _do():
             d = deps()
             repo = _request_repo(d)
@@ -7077,6 +7098,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                                    "reasoning in your own words. Take your time and give it a go.")
 
                 if _looks_like_clarifying_question(req.answer_text):
+                    add_journey_event("exam.clarify_requested", **{"epistemy.turn.index": req.question_index})
                     return {"answered": False, "adequate": False, "feedback": "",
                             "probe": _clarify_reply(), "eds_delta": 0, "clarify": True}
 
@@ -7294,6 +7316,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 # so no EDS impact and the attempt isn't consumed. (sonnet path;
                 # the deterministic catch above covers hybrid.)
                 if clarify_flag:
+                    add_journey_event("exam.clarify_requested", **{"epistemy.turn.index": req.question_index})
                     return {"answered": False, "adequate": False, "feedback": "",
                             "probe": _clarify_reply(), "eds_delta": 0, "clarify": True}
 
@@ -7757,6 +7780,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
         x_role: str = Header("student"),
     ):
         """Mark an exam session as completed (student submits)."""
+        @_traced("exam.submit", {"epistemy.role": x_role, "epistemy.session.id": session_id})
         def _do():
             d = deps()
             repo = _request_repo(d)
@@ -8678,6 +8702,23 @@ def _guard(deps, fn):
             status_code=500,
             detail="An internal error occurred. Please try again or contact support.",
         )
+
+
+def _traced(name, attributes=None, kind=SpanKind.INTERNAL):
+    """Wrap a handler's inner `_do` in a domain span (OT-05).
+
+    The wrapped function runs inside the span, so it can add more attributes with
+    set_journey_attributes()/events with add_journey_event(), and any gen_ai span
+    (from call_bedrock) nests underneath. `attributes` is a dict of already-dotted
+    allowlisted keys known up front; the helper redacts defensively.
+    """
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            with journey_span(name, kind=kind, attributes=attributes):
+                return fn(*args, **kwargs)
+        return wrapper
+    return deco
 
 
 

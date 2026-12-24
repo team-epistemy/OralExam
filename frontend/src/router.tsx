@@ -1,5 +1,6 @@
 import { createBrowserRouter, Navigate } from 'react-router-dom';
 import AuthLayout from './layouts/AuthLayout';
+import Walkthrough from './pages/tour/Walkthrough';
 import AppLayout from './layouts/AppLayout';
 import Login from './pages/Login';
 import Callback from './pages/Callback';
@@ -82,6 +83,8 @@ export const router = createBrowserRouter([
   // Public, credential-free demo — no RequireAuth.
   { path: '/demo/:token', element: <DemoExam /> },
   { path: '/join/:token', element: <JoinLanding /> },
+  // Public product tour — self-contained scripted walkthrough, no backend/auth.
+  { path: '/tour', element: <Walkthrough /> },
   {
     element: (
       <RequireAuth>
