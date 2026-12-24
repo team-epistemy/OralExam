@@ -109,7 +109,14 @@ def configure_tracing(settings: Any = None, *, force: bool = False) -> bool:
         "service.version": os.getenv("EPISTEMY_GIT_SHA", "dev"),
         "deployment.environment.name": os.getenv("EPISTEMY_ENV", "dev"),
     })
-    provider = TracerProvider(resource=resource)
+    # X-Ray needs the trace id's first 32 bits to be a recent epoch timestamp,
+    # so use the AWS X-Ray id generator when available (OT-01). It still emits a
+    # valid 128-bit W3C id, so propagation stays vendor-neutral and this is
+    # harmless on other backends (e.g. a future GCP Cloud Trace). Soft-imported
+    # so lean installs/tests without the aws extension fall back to the default.
+    id_gen = _xray_id_generator()
+    provider = (TracerProvider(resource=resource, id_generator=id_gen)
+                if id_gen else TracerProvider(resource=resource))
 
     if os.getenv("OTEL_EXPORTER_OTLP_ENDPOINT"):
         try:
@@ -122,6 +129,15 @@ def configure_tracing(settings: Any = None, *, force: bool = False) -> bool:
     trace.set_tracer_provider(provider)
     _CONFIGURED = True
     return True
+
+
+def _xray_id_generator():
+    """AWS X-Ray-compatible id generator, or None if the extension isn't installed."""
+    try:
+        from opentelemetry.sdk.extension.aws.trace import AwsXRayIdGenerator
+        return AwsXRayIdGenerator()
+    except Exception:  # pragma: no cover - extension is runtime-only
+        return None
 
 
 def instrument_app(app: Any) -> None:

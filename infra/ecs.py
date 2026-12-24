@@ -50,11 +50,60 @@ def register_task_def(ecs, family: str, image: str, role_arn: str,
 
 def _containers(image: str, region: str, log_group: str,
                 env: List[Dict], secrets: List[Dict] = None) -> List[Dict]:
-    """HTTP process (port 8080) plus the SQS worker process."""
-    return [
-        _container("http", image, region, log_group, ["serve"], env, port=8080, secrets=secrets),
-        _container("worker", image, region, log_group, ["worker"], env, secrets=secrets),
+    """HTTP (port 8080) + SQS worker, plus the ADOT collector sidecar (OT-01).
+
+    The app containers export OTLP to the collector over localhost; the collector
+    forwards spans to AWS X-Ray. Keeping the exporter at the collector edge (not
+    in app code) is what keeps a future GCP move to a collector-config change.
+    """
+    app_env = env + [
+        {"name": "OTEL_EXPORTER_OTLP_ENDPOINT", "value": "http://localhost:4318"},
+        {"name": "OTEL_EXPORTER_OTLP_PROTOCOL", "value": "http/protobuf"},
     ]
+    return [
+        _container("http", image, region, log_group, ["serve"], app_env, port=8080, secrets=secrets),
+        _container("worker", image, region, log_group, ["worker"], app_env, secrets=secrets),
+        _collector_container(region, log_group),
+    ]
+
+
+# AWS Distro for OpenTelemetry collector image (no local build needed).
+_ADOT_IMAGE = "public.ecr.aws/aws-observability/aws-otel-collector:latest"
+
+
+def _collector_container(region: str, log_group: str) -> Dict:
+    """ADOT collector sidecar: OTLP in (4317/4318) → AWS X-Ray out.
+
+    Non-essential so a collector hiccup never kills the task (telemetry must not
+    take the app down). Config is passed inline via AOT_CONFIG_CONTENT.
+    """
+    config = (
+        "receivers:\n"
+        "  otlp:\n"
+        "    protocols:\n"
+        "      grpc:\n"
+        "        endpoint: 0.0.0.0:4317\n"
+        "      http:\n"
+        "        endpoint: 0.0.0.0:4318\n"
+        "processors:\n"
+        "  batch:\n"
+        "exporters:\n"
+        "  awsxray:\n"
+        f"    region: {region}\n"
+        "service:\n"
+        "  pipelines:\n"
+        "    traces:\n"
+        "      receivers: [otlp]\n"
+        "      processors: [batch]\n"
+        "      exporters: [awsxray]\n"
+    )
+    return {
+        "name": "aws-otel-collector",
+        "image": _ADOT_IMAGE,
+        "essential": False,
+        "environment": [{"name": "AOT_CONFIG_CONTENT", "value": config}],
+        "logConfiguration": _log_config(region, log_group, "otel-collector"),
+    }
 
 
 def _container(name: str, image: str, region: str, log_group: str,
