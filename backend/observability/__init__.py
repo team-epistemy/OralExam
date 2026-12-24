@@ -14,6 +14,7 @@ from backend.observability.tracing import (  # noqa: F401
     add_journey_event,
     configure_tracing,
     gen_ai_span,
+    install_log_correlation,
     instrument_app,
     journey_span,
     record_gen_ai_usage,

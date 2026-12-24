@@ -5,8 +5,15 @@ import logging
 
 from backend.config import load_settings
 
-# Ensure all loggers emit INFO+ to stdout (CloudWatch captures stdout)
-logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
+# Ensure all loggers emit INFO+ to stdout (CloudWatch captures stdout). The
+# trace id (OT-13) lets a CloudWatch log line jump to its X-Ray trace.
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(levelname)s %(name)s [trace=%(otelTraceID)s]: %(message)s",
+)
+# Attach the trace-context filter so %(otelTraceID)s is always populated.
+from backend.observability import install_log_correlation  # noqa: E402
+install_log_correlation()
 
 
 def serve() -> None:

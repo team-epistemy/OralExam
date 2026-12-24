@@ -77,6 +77,8 @@ def _collector_container(region: str, log_group: str) -> Dict:
     Non-essential so a collector hiccup never kills the task (telemetry must not
     take the app down). Config is passed inline via AOT_CONFIG_CONTENT.
     """
+    # Tail sampling (OT-14): keep 100% of error + slow traces, sample the rest at
+    # 20%. decision_wait lets a trace's spans arrive before the keep/drop call.
     config = (
         "receivers:\n"
         "  otlp:\n"
@@ -86,6 +88,18 @@ def _collector_container(region: str, log_group: str) -> Dict:
         "      http:\n"
         "        endpoint: 0.0.0.0:4318\n"
         "processors:\n"
+        "  tail_sampling:\n"
+        "    decision_wait: 5s\n"
+        "    policies:\n"
+        "      - name: errors\n"
+        "        type: status_code\n"
+        "        status_code: {status_codes: [ERROR]}\n"
+        "      - name: slow\n"
+        "        type: latency\n"
+        "        latency: {threshold_ms: 1000}\n"
+        "      - name: sample-rest\n"
+        "        type: probabilistic\n"
+        "        probabilistic: {sampling_percentage: 20}\n"
         "  batch:\n"
         "exporters:\n"
         "  awsxray:\n"
@@ -94,7 +108,7 @@ def _collector_container(region: str, log_group: str) -> Dict:
         "  pipelines:\n"
         "    traces:\n"
         "      receivers: [otlp]\n"
-        "      processors: [batch]\n"
+        "      processors: [tail_sampling, batch]\n"
         "      exporters: [awsxray]\n"
     )
     return {
