@@ -1,6 +1,7 @@
 """Build and push the container image via CodeBuild (no local Docker needed)."""
 from __future__ import annotations
 import io
+import re
 import time
 import zipfile
 import pathlib
@@ -31,11 +32,18 @@ _PACKAGE_DIRS = ["backend", "epistemy_plus"]
 
 
 def upload_source(s3, bucket: str, key: str, root: pathlib.Path) -> None:
-    """Zip the build context and upload it to S3 for CodeBuild."""
+    """Zip the build context and upload it to S3 for CodeBuild.
+
+    Before upload, verify the context satisfies every `COPY` in the Dockerfile —
+    so a missing artifact fails here with a clear message instead of as an opaque
+    5-minute CodeBuild failure (the epistemy_plus omission that caused two).
+    """
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("buildspec.yml", _BUILDSPEC)
         _add_paths(zf, root)
+        names = set(zf.namelist())
+    assert_context_satisfies_dockerfile(names, root)
     s3.put_object(Bucket=bucket, Key=key, Body=buf.getvalue())
 
 
@@ -47,6 +55,45 @@ def _add_paths(zf: zipfile.ZipFile, root: pathlib.Path) -> None:
         for path in (root / pkg).rglob("*"):
             if path.is_file() and "__pycache__" not in path.parts:
                 zf.write(path, str(path.relative_to(root)))
+
+
+def dockerfile_copy_sources(root: pathlib.Path) -> List[str]:
+    """Every local source path named by a COPY in the Dockerfile (dest dropped).
+
+    Skips `--from=...` stage copies (their source is another image, not the
+    build context) and glob patterns (best-effort — can't resolve statically).
+    """
+    sources: List[str] = []
+    for raw in (root / "Dockerfile").read_text().splitlines():
+        line = raw.strip()
+        if not re.match(r"(?i)^COPY\s", line):
+            continue
+        toks = [t for t in line.split()[1:] if not t.startswith("--")]
+        if "--from=" in line or len(toks) < 2:
+            continue  # stage copy, or malformed
+        sources.extend(toks[:-1])  # all tokens but the destination
+    return sources
+
+
+def assert_context_satisfies_dockerfile(names: set, root: pathlib.Path) -> None:
+    """Raise if any Dockerfile COPY source is absent from the packaged context."""
+    missing: List[str] = []
+    for src in dockerfile_copy_sources(root):
+        if any(c in src for c in "*?["):
+            continue  # glob — skip
+        local = root / src
+        if local.is_dir():
+            prefix = src.rstrip("/") + "/"
+            if not any(n.startswith(prefix) for n in names):
+                missing.append(src + "/")
+        elif src not in names:
+            missing.append(src)
+    if missing:
+        raise RuntimeError(
+            "CodeBuild context is missing Dockerfile COPY source(s): "
+            + ", ".join(missing)
+            + " — add them to _PACKAGE_DIRS (dirs) or the named-files list in "
+            "infra/imagebuild.py._add_paths.")
 
 
 def ensure_build_role(iam, name: str, bucket: str) -> str:
