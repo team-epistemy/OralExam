@@ -1,0 +1,9 @@
+# OpenTelemetry exporter + auto-instrumentation — installed in the deployed
+# image (and anywhere traces are actually exported), on top of the api/sdk pins
+# in requirements.txt. backend.observability.instrument_app soft-imports each of
+# these, so their absence degrades to "not instrumented", never an import error.
+opentelemetry-exporter-otlp-proto-http>=1.27
+opentelemetry-instrumentation-fastapi>=0.48b0
+opentelemetry-instrumentation-botocore>=0.48b0
+opentelemetry-instrumentation-psycopg2>=0.48b0
+opentelemetry-instrumentation-requests>=0.48b0

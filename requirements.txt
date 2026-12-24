@@ -4,4 +4,9 @@ python-pptx>=0.6.21
 openpyxl>=3.1
 pdfplumber>=0.11
 psycopg2-binary>=2.9
+# OpenTelemetry API + SDK are pure-Python and needed by the tracing module at
+# import time (backend.observability). Exporters + auto-instrumentation ship in
+# the deployed image only — see requirements-otel.txt.
+opentelemetry-api>=1.27
+opentelemetry-sdk>=1.27
 pytest>=7.0
