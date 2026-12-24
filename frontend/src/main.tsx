@@ -5,7 +5,12 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { SSEProvider } from './components/SSEProvider'
 import { ToastProvider } from './components/Toast'
 import { router } from './router'
+import { initWebTelemetry } from './otel'
 import './index.css'
+
+// OpenTelemetry (OT-03): start browser tracing + W3C traceparent propagation
+// before anything renders. No-op unless VITE_OTEL_EXPORTER_OTLP_ENDPOINT is set.
+initWebTelemetry()
 
 const queryClient = new QueryClient({
   defaultOptions: {
