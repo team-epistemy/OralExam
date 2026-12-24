@@ -19,6 +19,8 @@ import json
 import sys
 from pathlib import Path
 
+from backend.observability import journey_span, set_journey_attributes
+
 from epistemy_plus.accuracy import drug_term_recall, speaker_accuracy, GATE
 
 
@@ -31,30 +33,34 @@ def aggregate_bakeoff(cases, gate: float = GATE) -> dict:
     """Micro-average each model's drug recall and speaker accuracy across all cases
     (sum of hits over sum of opportunities, so longer exams weigh more — the fair
     exam-day measure). Returns ``{model: {...metrics, pass}}``."""
-    acc: dict = {}
-    for case in cases:
-        ref = _segments(case["reference"])
-        ref_text = " ".join(t for t, _ in ref)
-        drug_terms = case.get("drug_terms", [])
-        for model, raw_hyp in case.get("hypotheses", {}).items():
-            hyp = _segments(raw_hyp)
-            a = acc.setdefault(model, {"dt": 0, "df": 0, "sm": 0, "sc": 0})
-            dr = drug_term_recall(ref_text, " ".join(t for t, _ in hyp), drug_terms)
-            sp = speaker_accuracy(ref, hyp)
-            a["dt"] += dr["total"]; a["df"] += dr["found"]
-            a["sm"] += sp["matched"]; a["sc"] += sp["correct"]
-    out: dict = {}
-    for model, a in acc.items():
-        drug_recall = (a["df"] / a["dt"]) if a["dt"] else 1.0
-        spk = (a["sc"] / a["sm"]) if a["sm"] else 1.0
-        out[model] = {
-            "drug_recall": round(drug_recall, 4),
-            "speaker_accuracy": round(spk, 4),
-            "drug_terms_scored": a["dt"],
-            "words_scored": a["sm"],
-            "pass": drug_recall >= gate and spk >= gate,
-        }
-    return out
+    # OT-11: the whole aggregation is the plus.bakeoff root span; gate threshold +
+    # whether every model cleared it are the signal (no transcript text on the span).
+    with journey_span("plus.bakeoff", attributes={"epistemy.gate.threshold": gate}):
+        acc: dict = {}
+        for case in cases:
+            ref = _segments(case["reference"])
+            ref_text = " ".join(t for t, _ in ref)
+            drug_terms = case.get("drug_terms", [])
+            for model, raw_hyp in case.get("hypotheses", {}).items():
+                hyp = _segments(raw_hyp)
+                a = acc.setdefault(model, {"dt": 0, "df": 0, "sm": 0, "sc": 0})
+                dr = drug_term_recall(ref_text, " ".join(t for t, _ in hyp), drug_terms)
+                sp = speaker_accuracy(ref, hyp)
+                a["dt"] += dr["total"]; a["df"] += dr["found"]
+                a["sm"] += sp["matched"]; a["sc"] += sp["correct"]
+        out: dict = {}
+        for model, a in acc.items():
+            drug_recall = (a["df"] / a["dt"]) if a["dt"] else 1.0
+            spk = (a["sc"] / a["sm"]) if a["sm"] else 1.0
+            out[model] = {
+                "drug_recall": round(drug_recall, 4),
+                "speaker_accuracy": round(spk, 4),
+                "drug_terms_scored": a["dt"],
+                "words_scored": a["sm"],
+                "pass": drug_recall >= gate and spk >= gate,
+            }
+        set_journey_attributes(**{"epistemy.gate.passed": all(m["pass"] for m in out.values()) if out else True})
+        return out
 
 
 def load_cases(folder: str) -> list:

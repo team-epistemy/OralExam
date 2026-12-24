@@ -21,6 +21,7 @@ from pydantic import BaseModel, Field
 from backend.models import Role
 from backend.api.service import AuthorizationError
 from epistemy_plus.upload import ChunkUploadService, PgManifestStore
+from backend.observability import SpanKind, journey_span
 
 
 class FinalizeRequest(BaseModel):
@@ -47,7 +48,9 @@ def register_epistemy_plus(app, deps, request_repo, release_repo, factory, guard
         def _do():
             d = deps(); repo = request_repo(d)
             try:
-                return _svc(d, repo, x_user_id, x_role, x_org_name).presign_chunk(exam_id, index)
+                with journey_span("recording.chunk.upload", kind=SpanKind.PRODUCER,
+                                  attributes={"epistemy.exam.id": exam_id, "epistemy.chunk.index": index}):
+                    return _svc(d, repo, x_user_id, x_role, x_org_name).presign_chunk(exam_id, index)
             finally:
                 release_repo(d, repo)
         return guard(deps, _do)
@@ -58,7 +61,9 @@ def register_epistemy_plus(app, deps, request_repo, release_repo, factory, guard
         def _do():
             d = deps(); repo = request_repo(d)
             try:
-                return _svc(d, repo, x_user_id, x_role, x_org_name).ack_chunk(exam_id, index)
+                with journey_span("recording.chunk.ack",
+                                  attributes={"epistemy.exam.id": exam_id, "epistemy.chunk.index": index}):
+                    return _svc(d, repo, x_user_id, x_role, x_org_name).ack_chunk(exam_id, index)
             finally:
                 release_repo(d, repo)
         return guard(deps, _do)
@@ -69,8 +74,10 @@ def register_epistemy_plus(app, deps, request_repo, release_repo, factory, guard
         def _do():
             d = deps(); repo = request_repo(d)
             try:
-                return _svc(d, repo, x_user_id, x_role, x_org_name).declare_end(
-                    exam_id, req.final_index)
+                with journey_span("recording.finalize",
+                                  attributes={"epistemy.exam.id": exam_id}):
+                    return _svc(d, repo, x_user_id, x_role, x_org_name).declare_end(
+                        exam_id, req.final_index)
             finally:
                 release_repo(d, repo)
         return guard(deps, _do)
@@ -81,7 +88,9 @@ def register_epistemy_plus(app, deps, request_repo, release_repo, factory, guard
         def _do():
             d = deps(); repo = request_repo(d)
             try:
-                return _svc(d, repo, x_user_id, x_role, x_org_name).resume_state(exam_id)
+                with journey_span("recording.resume",
+                                  attributes={"epistemy.exam.id": exam_id}):
+                    return _svc(d, repo, x_user_id, x_role, x_org_name).resume_state(exam_id)
             finally:
                 release_repo(d, repo)
         return guard(deps, _do)
