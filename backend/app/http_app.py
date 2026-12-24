@@ -1846,7 +1846,10 @@ def _register_demo(app: FastAPI, deps) -> None:
             questions = [{"question_id": str(q[0]), "topic": (q[2][0] if isinstance(q[2], list) and q[2] else "general"),
                           "text": q[1], "index": q[3]} for q in qrows]
             return {"session_id": session_id, "questions": questions, "demo_student_id": student_id}
-        return _with_demo(token, _fn)
+        # OT-03/05 demo parity: the public demo exercises the same exam journey, so
+        # emit the same exam.* spans (role=demo) — verifiable in X-Ray credential-free.
+        with journey_span("exam.start", attributes={"epistemy.role": "demo"}):
+            return _with_demo(token, _fn)
 
     @app.post(R.DEMO_ANSWER)
     def demo_answer(token: str, req: SubmitAnswerRequest, session_id: str):
@@ -1865,7 +1868,9 @@ def _register_demo(app: FastAPI, deps) -> None:
                 qset = str(cur.fetchone()[0])
             return _demo_answer_turn(repo, d["settings"], str(org_id), str(srow[1]), str(srow[0]),
                                      session_id, qset, req.question_index, req.answer_text)
-        return _with_demo(token, _fn)
+        with journey_span("exam.turn", attributes={"epistemy.role": "demo",
+                          "epistemy.session.id": session_id, "epistemy.turn.index": req.question_index}):
+            return _with_demo(token, _fn)
 
     @app.get(R.DEMO_STATUS)
     def demo_status(token: str, session_id: str):
@@ -1888,7 +1893,9 @@ def _register_demo(app: FastAPI, deps) -> None:
                             (session_id, link[1]))
             repo.conn.commit()
             return {"status": "completed"}
-        return _with_demo(token, _fn)
+        with journey_span("exam.submit", attributes={"epistemy.role": "demo",
+                          "epistemy.session.id": session_id}):
+            return _with_demo(token, _fn)
 
     @app.post(R.DEMO_TTS)
     def demo_tts(token: str, req: DemoTTSRequest):
