@@ -224,14 +224,22 @@ def _ensure_elevenlabs_secret(settings: Settings) -> None:
 
 
 def _ensure_secret(settings: Settings, value: str, name: str) -> None:
-    """Store `value` in Secrets Manager under `name`; no-op if value is unset."""
+    """Create `name` from `value` if it does not exist; never overwrite.
+
+    Create-only on purpose: `value` comes from the operator's ambient env
+    (e.g. ANTHROPIC_API_KEY), so overwriting an existing secret would silently
+    clobber a manually-rotated key with whatever happens to be in that shell —
+    which once replaced the real API key with a stray `sk-ant-usr-…` Claude
+    token, surfacing as credit-balance 400s. Rotation is done out-of-band via
+    `aws secretsmanager put-secret-value`. No-op if `value` is unset."""
     if not value:
-        return  # assume the secret was provisioned out-of-band
+        return  # assume the secret was provisioned / rotated out-of-band
     sm = boto3.client("secretsmanager", region_name=settings.region)
     try:
         sm.create_secret(Name=name, SecretString=value)
+        print(f"created secret {name}")
     except sm.exceptions.ResourceExistsException:
-        sm.put_secret_value(SecretId=name, SecretString=value)
+        print(f"secret {name} already exists — leaving it (rotate out-of-band)")
 
 
 def _parse_args() -> argparse.Namespace:
