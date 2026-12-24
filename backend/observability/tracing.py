@@ -193,7 +193,9 @@ def journey_span(
     exception the span is marked ERROR with an `exception` event, then the
     exception re-raises.
     """
-    span = _tracer().start_span(name, kind=kind, attributes=redact_attributes(attributes))
+    attrs = redact_attributes(attributes)
+    _add_index_aliases(attrs)
+    span = _tracer().start_span(name, kind=kind, attributes=attrs)
     try:
         with trace.use_span(span, end_on_exit=True, record_exception=True, set_status_on_exception=True):
             yield span
@@ -202,10 +204,24 @@ def journey_span(
         raise
 
 
+# X-Ray can't filter an annotation key containing dots, so for the fields the
+# admin Traces page searches we also emit a dot-free alias and index THAT
+# (indexed_attributes in the collector). Keep in sync with infra/ecs.py.
+_INDEX_ALIASES = {"epistemy.session.id": "epistemy_session_id"}
+
+
+def _add_index_aliases(attrs: dict) -> None:
+    for dotted, alias in _INDEX_ALIASES.items():
+        if dotted in attrs:
+            attrs[alias] = attrs[dotted]
+
+
 def set_journey_attributes(**attributes: _AttrValue) -> None:
     """Set additional allowlisted attributes on the currently active span."""
     span = trace.get_current_span()
-    for key, value in redact_attributes(attributes).items():
+    attrs = redact_attributes(attributes)
+    _add_index_aliases(attrs)
+    for key, value in attrs.items():
         span.set_attribute(key, value)
 
 

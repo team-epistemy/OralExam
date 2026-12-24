@@ -104,10 +104,11 @@ def _collector_container(region: str, log_group: str) -> Dict:
         "exporters:\n"
         "  awsxray:\n"
         f"    region: {region}\n"
-        # Index these business attrs as X-Ray annotations so the admin Traces page
-        # can search by them. X-Ray annotation keys can't contain dots, so the
-        # exporter maps e.g. epistemy.session.id -> annotation.epistemy_session_id.
-        "    indexed_attributes: [epistemy.session.id, epistemy.role, epistemy.course.id, epistemy.exam.id]\n"
+        # Index the dot-free session alias as an X-Ray annotation so the admin
+        # Traces page can search by it. X-Ray can't filter annotation keys with
+        # dots, so the app emits epistemy_session_id alongside epistemy.session.id
+        # (see _INDEX_ALIASES in backend/observability) and we index the alias.
+        "    indexed_attributes: [epistemy_session_id]\n"
         "service:\n"
         "  pipelines:\n"
         "    traces:\n"
