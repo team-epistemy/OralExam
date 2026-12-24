@@ -26,3 +26,5 @@ opentelemetry-instrumentation-fastapi>=0.48b0
 opentelemetry-instrumentation-botocore>=0.48b0
 opentelemetry-instrumentation-psycopg2>=0.48b0
 opentelemetry-instrumentation-requests>=0.48b0
+# AWS X-Ray-compatible trace-id generator (OT-01); collector exports to X-Ray.
+opentelemetry-sdk-extension-aws>=2.0

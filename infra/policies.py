@@ -47,10 +47,21 @@ def task_permission_policy(bucket: str, queue_arn: str, key_arn: str) -> str:
         _bedrock_statement(),
         _cognito_statement(),
         _deploy_read_statement(),
+        _xray_statement(),
         {"Effect": "Allow", "Action": ["secretsmanager:GetSecretValue"],
          "Resource": "*"},
     ]
     return json.dumps({"Version": "2012-10-17", "Statement": statements})
+
+
+def _xray_statement() -> Dict:
+    """Let the ADOT collector sidecar ship spans to AWS X-Ray (OT-01). These
+    X-Ray APIs are not resource-scoped, so Resource is '*' per AWS guidance."""
+    return {"Effect": "Allow",
+            "Action": ["xray:PutTraceSegments", "xray:PutTelemetryRecords",
+                       "xray:GetSamplingRules", "xray:GetSamplingTargets",
+                       "xray:GetSamplingStatisticSummaries"],
+            "Resource": "*"}
 
 
 def _deploy_read_statement() -> Dict:
