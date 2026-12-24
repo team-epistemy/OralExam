@@ -117,3 +117,13 @@ def test_gen_ai_span_errors_on_llm_failure(spans):
 
     span = next(s for s in spans.get_finished_spans() if s.name == "chat claude-sonnet-4-6")
     assert span.status.status_code == StatusCode.ERROR
+
+
+def test_session_id_gets_a_dotfree_index_alias(spans):
+    # X-Ray can't filter dotted annotation keys, so a dot-free alias is emitted.
+    with journey_span("exam.turn", attributes={"epistemy.session.id": "sess-xyz"}):
+        pass
+    span = next(s for s in spans.get_finished_spans() if s.name == "exam.turn")
+    attrs = dict(span.attributes)
+    assert attrs["epistemy.session.id"] == "sess-xyz"
+    assert attrs["epistemy_session_id"] == "sess-xyz"   # the indexed alias
