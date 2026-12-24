@@ -5,6 +5,7 @@ TODO(prod): Extract route handlers into domain service classes to improve testab
 from __future__ import annotations
 
 import contextlib
+import contextvars
 import functools
 import logging
 import os
@@ -7271,12 +7272,10 @@ def _register_delivery(app: FastAPI, deps) -> None:
                              _json.dumps(prelim)),
                         )
                     repo.conn.commit()
-                    threading.Thread(
-                        target=_run_hybrid_eds_bg,
-                        args=(settings, org_id, course_id, caller.user_id, session_id,
-                              question_index, actual_turn_id, question_id, question_text,
-                              expected_path, ctx, h_answered, h_adequate, h_feedback, h_probe),
-                        daemon=True).start()
+                    _bg_thread(_run_hybrid_eds_bg, settings, org_id, course_id, caller.user_id,
+                               session_id, question_index, actual_turn_id, question_id,
+                               question_text, expected_path, ctx, h_answered, h_adequate,
+                               h_feedback, h_probe)
                     # Can't-answer: after one probe on a non-answer, offer to move on.
                     h_offer_move_on = (
                         not h_answered and not move_on
@@ -8735,6 +8734,15 @@ def _traced(name, attributes=None, kind=SpanKind.INTERNAL):
                 return fn(*args, **kwargs)
         return wrapper
     return deco
+
+
+def _bg_thread(target, *args) -> None:
+    """Spawn a daemon thread that runs `target` inside the CURRENT context, so
+    spans it creates (e.g. the background grading LLM call) nest under the active
+    request span instead of appearing as detached trace roots. Without this,
+    OTel's contextvars don't cross the thread boundary (OT trace-nesting fix)."""
+    ctx = contextvars.copy_context()
+    threading.Thread(target=lambda: ctx.run(target, *args), daemon=True).start()
 
 
 
