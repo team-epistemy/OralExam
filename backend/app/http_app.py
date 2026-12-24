@@ -9041,13 +9041,21 @@ def _ecs_deployment_status(settings) -> dict:
 _WINDOW_SECONDS = {"15m": 900, "1h": 3600, "6h": 21600, "24h": 86400}
 
 
-def _xray_filter(kind: str) -> str:
-    """X-Ray filter expression for the admin Traces page quick-filters."""
-    if kind == "errors":
-        return 'service("epistemy-oralexam") { fault = true OR error = true }'
-    if kind == "slow":
-        return 'service("epistemy-oralexam") { responsetime > 3 }'
-    return 'service("epistemy-oralexam")'
+def _xray_filter(kind: str, session: str = "") -> str:
+    """X-Ray filter expression for the admin Traces page quick-filters.
+
+    Optional `session` filters to one exam session via the indexed annotation
+    (the awsxray exporter maps epistemy.session.id -> annotation.epistemy_session_id,
+    dots become underscores). Value is sanitized to id-safe chars to keep it out
+    of the filter-expression grammar."""
+    base = 'service("epistemy-oralexam")'
+    cond = {"errors": " { fault = true OR error = true }",
+            "slow": " { responsetime > 3 }"}.get(kind, "")
+    expr = base + cond
+    safe = "".join(c for c in (session or "") if c.isalnum() or c in "-_")
+    if safe:
+        expr += f' AND annotation.epistemy_session_id = "{safe}"'
+    return expr
 
 
 def _span_tree(doc: dict) -> dict:
@@ -9083,10 +9091,11 @@ def _register_admin_traces(app: FastAPI, deps) -> None:
         return boto3.Session(region_name=settings.region).client("xray")
 
     @app.get(R.ADMIN_TRACES)
-    def admin_traces(window: str = "1h", filter: str = "all",
+    def admin_traces(window: str = "1h", filter: str = "all", session: str = "",
                      x_org_name: str = Header(...), x_user_id: str = Header("operator"),
                      x_role: str = Header("platform_admin")):
-        """Recent trace summaries for the dev service, with errors/slow filters."""
+        """Recent trace summaries for the dev service, with errors/slow filters and
+        an optional session-id search (indexed annotation)."""
         def _do():
             d = deps(); repo = _request_repo(d)
             try:
@@ -9097,7 +9106,7 @@ def _register_admin_traces(app: FastAPI, deps) -> None:
                 try:
                     resp = _xray(d["settings"]).get_trace_summaries(
                         StartTime=start, EndTime=now, TimeRangeType="Event",
-                        FilterExpression=_xray_filter(filter))
+                        FilterExpression=_xray_filter(filter, session))
                 except Exception as exc:  # X-Ray unreachable / no perms / no data
                     return {"available": False, "reason": str(exc)[:200], "traces": []}
                 traces = [{

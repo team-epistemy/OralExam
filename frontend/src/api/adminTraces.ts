@@ -31,8 +31,10 @@ export interface TraceDetail {
   spans: SpanNode[];
 }
 
-export function getTraces(window: string, filter: string): Promise<TracesResponse> {
-  return get(`/api/admin/traces?window=${encodeURIComponent(window)}&filter=${encodeURIComponent(filter)}`);
+export function getTraces(window: string, filter: string, session = ''): Promise<TracesResponse> {
+  const q = new URLSearchParams({ window, filter });
+  if (session) q.set('session', session);
+  return get(`/api/admin/traces?${q.toString()}`);
 }
 
 export function getTrace(traceId: string): Promise<TraceDetail> {

@@ -104,6 +104,10 @@ def _collector_container(region: str, log_group: str) -> Dict:
         "exporters:\n"
         "  awsxray:\n"
         f"    region: {region}\n"
+        # Index these business attrs as X-Ray annotations so the admin Traces page
+        # can search by them. X-Ray annotation keys can't contain dots, so the
+        # exporter maps e.g. epistemy.session.id -> annotation.epistemy_session_id.
+        "    indexed_attributes: [epistemy.session.id, epistemy.role, epistemy.course.id, epistemy.exam.id]\n"
         "service:\n"
         "  pipelines:\n"
         "    traces:\n"
