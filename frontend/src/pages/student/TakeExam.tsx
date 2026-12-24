@@ -1,10 +1,10 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useMutation } from '@tanstack/react-query';
-import { Send, Loader2, CheckCircle, ChevronLeft, ChevronRight, Clock, Mic, Volume2, VolumeX, BookOpen, MessageSquare, AlertTriangle, ShieldAlert } from 'lucide-react';
+import { Send, Loader2, CheckCircle, ChevronLeft, ChevronRight, Clock, Mic, Volume2, VolumeX, BookOpen, MessageSquare, AlertTriangle, ShieldAlert, Shuffle } from 'lucide-react';
 import { downloadTranscriptPdf, examTranscript } from '../../transcript';
 import { typeNoun, typeNounLower } from '../../assignmentType';
-import { startExamSession, submitAnswer, getSessionStatus, completeSession, getAssignmentCase, publishAssignment, discardDraft, getAnswerAudioUrl, uploadAnswerAudio, recordIntegrityEvent, type IntegrityEvent } from '../../api/exam';
+import { startExamSession, submitAnswer, getSessionStatus, completeSession, getAssignmentCase, publishAssignment, discardDraft, getAnswerAudioUrl, uploadAnswerAudio, recordIntegrityEvent, requestAlternateQuestion, type IntegrityEvent } from '../../api/exam';
 import type { CaseMaterial } from '../../api/exam';
 import { demoMeta, demoCase, demoStart, demoAnswer, demoComplete, demoTts } from '../../api/demo';
 import type { DemoAnswerResponse } from '../../api/demo';
@@ -35,6 +35,8 @@ interface QuestionState {
   // Grader's per-answer assessment (AnswerResponse.feedback). Never shown mid-exam
   // — surfaced only on the practice done-screen so students get formative feedback.
   feedback: string;
+  // The one-per-question alternate (or the stress swap) has been used here.
+  alternateUsed?: boolean;
 }
 
 type Phase = 'loading' | 'ready' | 'taking' | 'review' | 'done';
@@ -100,16 +102,22 @@ interface AssignmentMeta {
   text_first: boolean;
   // Optional per-answer time limit set by the professor; null/absent = no limit.
   answer_time_limit_seconds?: number | null;
+  // Completed attempts vs. the limit (professor-set, else practice 5 / others 1).
+  // Absent for demo links, which have their own server-side cap.
+  max_attempts?: number;
+  attempts_used?: number;
 }
 
 async function fetchAssignmentMeta(assignmentId: string): Promise<AssignmentMeta> {
-  const data = await get<{ config?: { time_limit_minutes?: number; max_questions?: number; answer_time_limit_seconds?: number | null }; assignment_type?: string; text_first?: boolean }>(`/api/assignments/${assignmentId}`);
+  const data = await get<{ config?: { time_limit_minutes?: number; max_questions?: number; answer_time_limit_seconds?: number | null }; assignment_type?: string; text_first?: boolean; max_attempts?: number; attempts_used?: number }>(`/api/assignments/${assignmentId}`);
   return {
     duration_minutes: data.config?.time_limit_minutes ?? null,
     question_count: data.config?.max_questions ?? null,
     assignment_type: data.assignment_type ?? 'assignment',
     text_first: data.text_first ?? true,
     answer_time_limit_seconds: data.config?.answer_time_limit_seconds ?? null,
+    max_attempts: data.max_attempts,
+    attempts_used: data.attempts_used,
   };
 }
 
@@ -682,6 +690,11 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
   // never practice, professor preview, or demo. A browser can't stop a second
   // device; this makes the copy-paste-to-another-tab route inconvenient and visible.
   const lockdown = !preview && !isDemo && !isPractice;
+  // Attempts left after the current one is counted (meta is refreshed on submit).
+  // Demo links keep their old behaviour (practice retake; the link caps attempts).
+  const attemptsLeft = meta?.max_attempts != null && meta?.attempts_used != null
+    ? Math.max(0, meta.max_attempts - meta.attempts_used) : null;
+  const canRetake = isDemo ? isPractice : (!preview && (attemptsLeft ?? 0) > 0);
 
   // Auto-speak the latest examiner line (question or probe) as it appears.
   useEffect(() => {
@@ -796,6 +809,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
         score: 0,
         edsComponents: null,
         feedback: '',
+        alternateUsed: !!q.alternate_used,
       }));
       // Cross-device resume (S-C-3.1): the backend returns the SAME active session
       // if one is already in progress. Rehydrate answered turns from the server so a
@@ -1102,20 +1116,8 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
       //    this slot. Replace the question in place, reset its conversation, and
       //    narrate the reassurance + new question. No score is committed here.
       if (data.replacement_question) {
-        const rq = data.replacement_question;
-        const reassure = data.probe || "No problem — let's try a different question.";
-        setQuestions((prev) => prev.map((q, i) =>
-          i === questionIndex ? { ...q, text: rq.text, topic: rq.topic } : q));
-        setQData((prev) => prev.map((q, i) => i === questionIndex ? {
-          ...q,
-          turns: [...q.turns,
-            { role: 'evaluator' as const, text: reassure },
-            { role: 'evaluator' as const, text: `Question ${questionIndex + 1}. ${rq.text}` }],
-          attempts: 0, attempted: false, done: false, score: 0, edsComponents: null,
-        } : q));
-        setDraft('');
-        spokenRef.current = '';   // let the auto-speak narrate the new question
-        scrollBottom();
+        replaceQuestion(questionIndex, data.replacement_question,
+          data.probe || "No problem — let's try a different question.");
         return;
       }
 
@@ -1330,6 +1332,49 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
 
   // ── Submit exam ────────────────────────────────────────────────────────────
 
+  // Swap the question at `questionIndex` in place (stress fallback or the
+  // student's "Alternate question"): reset its conversation and narrate the new
+  // one. Its earlier answers no longer count (the server marks them replaced).
+  const replaceQuestion = (questionIndex: number, rq: { text: string; topic: string }, reassure: string) => {
+    setQuestions((prev) => prev.map((q, i) =>
+      i === questionIndex ? { ...q, text: rq.text, topic: rq.topic } : q));
+    setQData((prev) => prev.map((q, i) => i === questionIndex ? {
+      ...q,
+      turns: [...q.turns,
+        { role: 'evaluator' as const, text: reassure },
+        { role: 'evaluator' as const, text: `Question ${questionIndex + 1}. ${rq.text}` }],
+      attempts: 0, attempted: false, done: false, score: 0, edsComponents: null,
+      offerMoveOn: false, feedback: '', alternateUsed: true,
+    } : q));
+    setDraft('');
+    spokenRef.current = '';   // let the auto-speak narrate the new question
+    scrollBottom();
+  };
+
+  // "Alternate question": practice tests + assignments (never exams or demo
+  // links), once per question, only while that question is still open.
+  const [swapping, setSwapping] = useState(false);
+  const canAlternate = !isDemo && !!sessionId && phase === 'taking' && !!cur && !cur.done
+    && !cur.alternateUsed && (assignmentType === 'practice' || assignmentType === 'assignment');
+  const askAlternate = async () => {
+    if (!sessionId || swapping) return;
+    const answered = (cur?.turns || []).some((t) => t.role === 'student');
+    const msg = 'Switch to a different question on the same topic?'
+      + (answered ? ' Your answers to this question so far won’t count.' : '')
+      + ' You can do this once per question.';
+    if (!window.confirm(msg)) return;
+    setSwapping(true);
+    try {
+      stopSpeech();
+      const res = await requestAlternateQuestion(sessionId, current);
+      replaceQuestion(current, res.replacement_question, res.probe);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not get an alternate question. Please keep going with this one.');
+    } finally {
+      setSwapping(false);
+    }
+  };
+
   const submitExam = () => { stopSpeech(); stopMic(); setPhase('review'); };
   const confirmSubmit = async () => {
     stopSpeech();
@@ -1338,6 +1383,10 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
     }
     if (assignmentId && !preview) clearExamState(assignmentId);
     if (timerRef.current) clearInterval(timerRef.current);
+    // Refresh the attempt count so the done screen knows whether a retake is left.
+    if (assignmentId && !preview && !isDemo) {
+      try { setMeta(await fetchAssignmentMeta(assignmentId)); } catch { /* keep old meta */ }
+    }
     // Practice/preview: reveal the transcript (which now carries per-question
     // feedback) by default, so formative feedback is seen without a hunt.
     if (showDraftScores) setShowTranscript(true);
@@ -1615,9 +1664,17 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
           {statusList}
 
           <div className={`rounded-lg p-3 max-w-lg mx-auto mb-6 text-sm ${isPractice ? 'bg-parchment-dark border border-border text-navy' : 'bg-amber-50 border border-amber-200 text-ink-light'}`}>
-            {isPractice
-              ? 'This is a practice test — ungraded, and you can retake it as many times as you like.'
-              : 'Once you submit, your responses cannot be changed.'}
+            {(() => {
+              // attemptsLeft counts this in-progress attempt as still available.
+              const after = attemptsLeft != null ? attemptsLeft - 1 : null;
+              const retakeNote = isDemo || after == null ? ''
+                : after > 0 ? ` You can retake it ${after} more time${after === 1 ? '' : 's'}.`
+                : ' This is your last attempt.';
+              return isPractice
+                ? (isDemo ? 'This is a practice test — ungraded, and you can retake it as many times as you like.'
+                          : `This is a practice test — ungraded.${retakeNote}`)
+                : `Once you submit, your responses cannot be changed.${preview ? '' : retakeNote}`;
+            })()}
           </div>
 
           <div className="flex gap-3 justify-center flex-wrap">
@@ -1748,17 +1805,18 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
             </div>
           ) : (
             <div className="flex gap-3 justify-center flex-wrap">
-              {isPractice && (
+              {canRetake && (
                 <button
                   onClick={retake}
                   className="px-5 py-2 bg-navy text-white rounded-lg text-sm font-medium hover:bg-navy-light"
                 >
-                  Retake practice test
+                  Retake {typeLower}
+                  {!isDemo && attemptsLeft != null && ` (${attemptsLeft} left)`}
                 </button>
               )}
               <button
                 onClick={leaveExam}
-                className={`px-5 py-2 rounded-lg text-sm font-medium ${isPractice ? 'border border-border text-ink-light hover:bg-parchment/60' : 'bg-navy text-white hover:bg-navy-light'}`}
+                className={`px-5 py-2 rounded-lg text-sm font-medium ${canRetake ? 'border border-border text-ink-light hover:bg-parchment/60' : 'bg-navy text-white hover:bg-navy-light'}`}
               >
                 <ChevronLeft className="w-4 h-4 inline -mt-0.5 mr-1" />
                 Back to Dashboard
@@ -2045,6 +2103,19 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
                   )}
                 </button>
               </div>
+              {canAlternate && (
+                <div className="mt-2 flex justify-end">
+                  <button
+                    onClick={askAlternate}
+                    disabled={swapping || answerMutation.isPending}
+                    title="Stuck? Get a different question on the same topic (once per question)."
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-border px-3 py-1.5 text-xs font-medium text-ink-light hover:bg-parchment/60 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                  >
+                    {swapping ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Shuffle className="w-3.5 h-3.5" />}
+                    Alternate question
+                  </button>
+                </div>
+              )}
               {cur?.offerMoveOn && (
                 <div className="mt-2 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-parchment/60 px-3 py-2 text-xs text-ink-light">
                   <span className="flex-1">No pressure — give it one more try above, or move on.</span>

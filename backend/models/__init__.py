@@ -107,6 +107,8 @@ class Material(BaseModel):
     current_version_id: Optional[str] = None
     # Professor-chosen display position (UX only; NULL = never reordered).
     sort_order: Optional[int] = None
+    # Professor-assigned course week (0–30). Optional: unassigned = week 0.
+    week: int = Field(default=0, ge=0, le=30)
     created_at: datetime = Field(default_factory=_now)
     updated_at: datetime = Field(default_factory=_now)
 
@@ -235,6 +237,7 @@ class MaterialSummary(BaseModel):
     current_version_id: Optional[str]
     status: Optional[VersionStatus] = None
     source_type: Optional[SourceType] = None
+    week: int = 0
 
 
 class IngestMessage(BaseModel):

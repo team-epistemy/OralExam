@@ -27,6 +27,17 @@ export interface Material {
   current_version_id: string | null;
   status?: string;
   source_type?: string;
+  // Professor-assigned course week, 0–30. Unassigned materials are week 0.
+  week?: number;
+}
+
+export const MIN_WEEK = 0;
+export const MAX_WEEK = 30;
+
+// Assign an uploaded material to a course week (0–30). Organisational only.
+export async function setMaterialWeek(materialId: string, week: number): Promise<{ material_id: string; week: number }> {
+  return put<{ material_id: string; week: number }>(
+    `/api/materials/${encodeURIComponent(materialId)}/week`, { week });
 }
 
 export async function presignUpload(

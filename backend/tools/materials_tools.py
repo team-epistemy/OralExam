@@ -29,7 +29,9 @@ class MaterialsTools:
         if order_fn is not None:
             pos = {mid: i for i, mid in enumerate(order_fn(course_id))}
             materials = sorted(materials, key=lambda m: pos.get(m.material_id, len(pos)))
-        return [self._summary(m) for m in materials]
+        weeks_fn = getattr(self.repo, "material_weeks", None)
+        weeks = weeks_fn(course_id) if weeks_fn is not None else {}
+        return [self._summary(m, weeks.get(m.material_id)) for m in materials]
 
     def get_material(self, caller: Caller, material_id: str) -> MaterialSummary:
         """Material plus current-version detail, org-scoped."""
@@ -60,7 +62,7 @@ class MaterialsTools:
         if not self.is_member(caller, course_id):
             raise AuthorizationError("course membership required")
 
-    def _summary(self, material) -> MaterialSummary:
+    def _summary(self, material, week: Optional[int] = None) -> MaterialSummary:
         """Build a summary, resolving the current version's status."""
         status = None
         source_type = None
@@ -71,4 +73,5 @@ class MaterialsTools:
         return MaterialSummary(material_id=material.material_id,
                                display_name=material.display_name,
                                current_version_id=material.current_version_id,
-                               status=status, source_type=source_type)
+                               status=status, source_type=source_type,
+                               week=week if week is not None else getattr(material, "week", 0) or 0)

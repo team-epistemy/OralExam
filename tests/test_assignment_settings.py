@@ -42,3 +42,8 @@ def test_bounds_enforced():
         AssignmentSettingsRequest(time_limit_minutes=0)       # ge=1
     with pytest.raises(ValidationError):
         AssignmentSettingsRequest(max_attempts=0)             # ge=1
+
+
+def test_max_attempts_null_is_distinguishable_from_omitted():
+    assert "max_attempts" in AssignmentSettingsRequest(max_attempts=None).model_fields_set
+    assert "max_attempts" not in AssignmentSettingsRequest().model_fields_set

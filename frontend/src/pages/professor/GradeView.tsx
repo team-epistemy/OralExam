@@ -83,6 +83,7 @@ interface AssignmentDetail {
   status: string;
   created_at: string | null;
   deadline_at: string | null;
+  assignment_type?: 'practice' | 'assignment' | 'exam';
 }
 
 interface SessionGrade {
@@ -390,6 +391,7 @@ export default function GradeView() {
           deadlineAt={assignment?.deadline_at ?? null}
           timeLimit={(assignment?.config?.['time_limit_minutes'] as number | undefined) ?? null}
           maxAttempts={(assignment?.config?.['max_attempts'] as number | undefined) ?? null}
+          defaultAttempts={assignment?.assignment_type === 'practice' ? 5 : 1}
           saving={settingsMutation.isPending}
           onClose={() => setShowSettings(false)}
           onSave={(body) => settingsMutation.mutate(body)}
@@ -438,10 +440,12 @@ function toLocalInput(iso: string | null): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-function SettingsModal({ deadlineAt, timeLimit, maxAttempts, saving, onClose, onSave }: {
+function SettingsModal({ deadlineAt, timeLimit, maxAttempts, defaultAttempts, saving, onClose, onSave }: {
   deadlineAt: string | null;
   timeLimit: number | null;
   maxAttempts: number | null;
+  // Applied when Attempts is left blank: practice 5, assignment/exam 1 (backend DEFAULT_MAX_ATTEMPTS).
+  defaultAttempts: number;
   saving: boolean;
   onClose: () => void;
   onSave: (body: { deadline_at: string | null; time_limit_minutes: number | null; max_attempts: number | null }) => void;
@@ -479,8 +483,9 @@ function SettingsModal({ deadlineAt, timeLimit, maxAttempts, saving, onClose, on
             </label>
             <label className="block">
               <span className="text-xs font-medium text-gray-600">Attempts</span>
-              <input type="number" min={1} value={attempts} onChange={(e) => setAttempts(e.target.value)} placeholder="default"
+              <input type="number" min={1} max={500} value={attempts} onChange={(e) => setAttempts(e.target.value)} placeholder={`default (${defaultAttempts})`}
                      className="mt-1 w-full border border-gray-300 rounded-lg px-3 py-2 text-sm" />
+              <span className="text-[11px] text-gray-400">Max times a student can take it. Blank = {defaultAttempts}.</span>
             </label>
           </div>
         </div>

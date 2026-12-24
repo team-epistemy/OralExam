@@ -7,12 +7,12 @@ import { Breadcrumbs } from '../../components/Breadcrumbs';
 import { OverflowMenu } from '../../components/OverflowMenu';
 import { useToast } from '../../components/Toast';
 import type { Material } from '../../api/materials';
-import { listMaterials, reorderMaterials } from '../../api/materials';
+import { listMaterials, reorderMaterials, setMaterialWeek, MIN_WEEK, MAX_WEEK } from '../../api/materials';
 import { createStudentsBatch, dropCourseStudent, resetStudentPassword, createJoinLink } from '../../api/students';
 import { listStudents, deleteCourse, getSyllabus, type Syllabus } from '../../api/courses';
 import { DEFAULT_ORG, appPath } from '../../config';
 import { getCoursePerformance, getCourseDrill, getCourseParticipation, summarizeClassView, orderDrillSeries, type TopicStat } from '../../api/performance';
-import { isActAs } from '../../lib/actAs';
+import { isActAs, getActAs, syncActAsEditable } from '../../lib/actAs';
 import { listFlags, createFlag } from '../../api/flags';
 import { getGapNote } from '../../api/gapNote';
 import DocumentViewerModal from '../../components/DocumentViewerModal';
@@ -33,6 +33,8 @@ interface Course {
   code?: string;
   description?: string;
   join_code?: string;
+  // Pilot: platform admins may edit this course while on (every change logged).
+  admin_support?: boolean;
 }
 
 type Tab = 'graph' | 'assignments' | 'students' | 'people' | 'performance';
@@ -69,12 +71,32 @@ export default function CourseDetail() {
   }, [searchParams]);
   const queryClient = useQueryClient();
   const toast = useToast();
-  const actAs = isActAs(courseId);  // admin act-as (P-S-5.2): read + test, no edits
-
   const { data: course } = useQuery({
     queryKey: ['course', courseId],
     queryFn: () => get<Course>(`/api/courses/${courseId}`),
     enabled: !!courseId,
+  });
+
+  // Admin act-as: mirror the course's admin_support flag so every isActAs() check
+  // (here and in the tabs) shows edit controls while support is on. The re-render
+  // bump makes the change visible immediately.
+  const [, bumpActAs] = useState(0);
+  useEffect(() => {
+    if (courseId && course && syncActAsEditable(courseId, !!course.admin_support)) {
+      bumpActAs((n) => n + 1);
+    }
+  }, [courseId, course]);
+  const actAs = isActAs(courseId);  // read-only admin act-as (P-S-5.2): read + test, no edits
+  const adminActing = getActAs()?.course_id === courseId;  // any admin act-as on this course
+
+  const adminSupport = useMutation({
+    mutationFn: (enabled: boolean) =>
+      put<{ admin_support: boolean }>(`/api/courses/${courseId}/admin-support`, { enabled }),
+    onSuccess: (res) => {
+      queryClient.setQueryData<Course>(['course', courseId], (c) => (c ? { ...c, admin_support: res.admin_support } : c));
+      toast.success(res.admin_support ? 'Admin support turned on for this course' : 'Admin support turned off');
+    },
+    onError: () => toast.error('Could not change admin support. Please try again.'),
   });
 
   // Name-based list returns the REAL material_id (+ status); the courseId-only
@@ -127,6 +149,23 @@ export default function CourseDetail() {
           is demoted into an overflow menu so it can't be hit by accident. */}
       <div className="flex items-center justify-between gap-3">
         <Breadcrumbs items={[{ label: 'Courses', to: '/professor/dashboard' }, { label: course?.name || 'Course' }]} />
+        <div className="flex-1" />
+        {/* Admin view only for now (pilot): professors don't see the toggle. */}
+        {course && adminActing && (
+          <label
+            className="inline-flex items-center gap-2 text-xs text-gray-600 cursor-pointer select-none"
+            title="While on, platform admins can make changes to this course to help you (uploads, students, assignment settings, grading). Every admin change is logged. Turn off any time."
+          >
+            <input
+              type="checkbox"
+              className="rounded border-gray-300"
+              checked={!!course.admin_support}
+              disabled={adminSupport.isPending}
+              onChange={(e) => adminSupport.mutate(e.target.checked)}
+            />
+            Allow admin support
+          </label>
+        )}
         {!actAs && (
           <OverflowMenu
             label="Course actions"
@@ -296,6 +335,26 @@ export function MaterialsTab({ materials, courseId, courseName, syllabus, queryC
       }
     },
   });
+  // Professor-assigned week (0–30, optional; unassigned = week 0). Optimistic.
+  const weekMutation = useMutation({
+    mutationFn: ({ id, week }: { id: string; week: number }) => setMaterialWeek(id, week),
+    onMutate: async ({ id, week }) => {
+      await queryClient.cancelQueries({ queryKey: materialsKey });
+      const prev = queryClient.getQueryData<Material[]>(materialsKey);
+      if (prev) {
+        queryClient.setQueryData<Material[]>(materialsKey,
+          prev.map((m) => (materialId(m) === id ? { ...m, week } : m)));
+      }
+      return { prev };
+    },
+    onError: (_err, _vars, ctx) => {
+      if (ctx?.prev) queryClient.setQueryData(materialsKey, ctx.prev);
+      toast.error('Could not save the week. Please try again.');
+    },
+    onSettled: () => queryClient.invalidateQueries({ queryKey: ['materials', courseId] }),
+  });
+  const weekOptions = Array.from({ length: MAX_WEEK - MIN_WEEK + 1 }, (_, k) => MIN_WEEK + k);
+
   const moveMaterial = (i: number, dir: -1 | 1) => {
     const j = i + dir;
     if (j < 0 || j >= listedMaterials.length) return;
@@ -338,6 +397,19 @@ export function MaterialsTab({ materials, courseId, courseName, syllabus, queryC
         <p className="text-sm font-medium text-gray-900 truncate">{name}</p>
         <p className="text-xs text-gray-500">{material.created_at ? new Date(material.created_at).toLocaleDateString() : ''}</p>
       </div>
+      {actAs ? (
+        <span className="text-xs text-gray-500 shrink-0">Week {material.week ?? 0}</span>
+      ) : (
+        <select
+          value={material.week ?? 0}
+          onChange={(e) => weekMutation.mutate({ id: mvid, week: Number(e.target.value) })}
+          aria-label={`Week for ${name}`}
+          title="Which course week this material belongs to (optional — defaults to Week 0)"
+          className="shrink-0 border border-gray-300 rounded-md px-2 py-1 text-xs text-gray-700 bg-white focus:outline-none focus:ring-2 focus:ring-blue-500"
+        >
+          {weekOptions.map((w) => <option key={w} value={w}>Week {w}</option>)}
+        </select>
+      )}
       {/* Status + graph action are mutually exclusive:
           - graph built            → "Ready" badge + view-graph button
           - build in progress      → "Building graph" chip only (no trigger)
@@ -463,6 +535,11 @@ export function MaterialsTab({ materials, courseId, courseName, syllabus, queryC
               {listedMaterials.length > 1 && (
                 <p className="px-5 pt-2 text-xs text-gray-400">
                   Use the arrows to reorder. This only changes how the list is shown — not the concept graph.
+                </p>
+              )}
+              {!actAs && (
+                <p className="px-5 pt-1 text-xs text-gray-400">
+                  Pick a week (0–30) for each material. Optional — anything unassigned is Week 0.
                 </p>
               )}
               <div className="divide-y divide-gray-100">{listedMaterials.map(renderRow)}</div>
