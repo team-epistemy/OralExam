@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from typing import Iterable, Optional
 
+from backend.observability import SpanKind, journey_span, set_journey_attributes
 from epistemy_plus.recording import RecordingManifest
 from epistemy_plus.transcription import Transcriber, TranscriptionRequest, TranscriptionResult
 
@@ -24,14 +25,24 @@ def transcribe_exam(manifest: RecordingManifest, audio_ref: str, transcriber: Tr
                     professor_voice_id: str = "") -> TranscriptionResult:
     """Transcribe a COMPLETE recording. ``audio_ref`` is the assembled exam audio the
     adapter reads. Raises PipelineError if the recording is still missing chunks or has
-    no declared end, so a partial exam is never transcribed (and never scored)."""
-    if not manifest.is_complete():
-        missing = manifest.missing()
-        detail = (f"missing chunks {missing}" if missing else "no end declared")
-        raise PipelineError(f"recording {manifest.exam_id} is not complete ({detail})")
-    req = TranscriptionRequest(
-        audio_ref=audio_ref,
-        drug_terms=list(drug_terms or []),
-        professor_voice_id=professor_voice_id,
-    )
-    return transcriber.transcribe(req)
+    no declared end, so a partial exam is never transcribed (and never scored).
+
+    OT-06: the whole run is the `plus.transcription.pipeline` root span (CONSUMER —
+    it processes a recording produced earlier); the model call is a nested
+    `transcribe.exam` span. A refused (incomplete) recording marks the root ERROR.
+    """
+    with journey_span("plus.transcription.pipeline", kind=SpanKind.CONSUMER,
+                      attributes={"epistemy.exam.id": manifest.exam_id}):
+        if not manifest.is_complete():
+            missing = manifest.missing()
+            detail = (f"missing chunks {missing}" if missing else "no end declared")
+            raise PipelineError(f"recording {manifest.exam_id} is not complete ({detail})")
+        req = TranscriptionRequest(
+            audio_ref=audio_ref,
+            drug_terms=list(drug_terms or []),
+            professor_voice_id=professor_voice_id,
+        )
+        with journey_span("transcribe.exam", attributes={"epistemy.exam.id": manifest.exam_id}):
+            result = transcriber.transcribe(req)
+        set_journey_attributes(**{"epistemy.turn.count": len(result.segments)})
+        return result

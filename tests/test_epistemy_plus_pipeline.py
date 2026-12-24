@@ -46,3 +46,44 @@ def test_drug_terms_default_to_empty_when_omitted():
     # Must not raise when drug_terms is None; the request just carries no bias terms.
     out = transcribe_exam(_complete_manifest(), "ref", StubTranscriber())
     assert out.model == "stub"
+
+
+# ── OT-06: the transcription-pipeline span tree ──────────────────────────────
+def _span_exporter():
+    from opentelemetry import trace
+    from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+    from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+    from backend.observability import configure_tracing
+    configure_tracing()
+    exp = InMemorySpanExporter()
+    trace.get_tracer_provider().add_span_processor(SimpleSpanProcessor(exp))
+    exp.clear()
+    return exp
+
+
+def test_pipeline_emits_consumer_root_with_nested_transcribe_span():
+    from opentelemetry.trace import SpanKind
+    exp = _span_exporter()
+    audio = "a/e1.webm"
+    stub = StubTranscriber(scripts={audio: [
+        TranscriptSegment("ten mg warfarin", 0.0, 2.0, SPEAKER_STUDENT, 0.9)]})
+    transcribe_exam(_complete_manifest(), audio, stub)
+
+    spans = exp.get_finished_spans()
+    root = next(s for s in spans if s.name == "plus.transcription.pipeline")
+    child = next(s for s in spans if s.name == "transcribe.exam")
+    assert root.kind == SpanKind.CONSUMER
+    assert dict(root.attributes)["epistemy.exam.id"] == "e1"
+    assert dict(root.attributes)["epistemy.turn.count"] == 1
+    assert child.parent is not None and child.parent.span_id == root.context.span_id
+
+
+def test_incomplete_recording_marks_pipeline_span_error():
+    from opentelemetry.trace import StatusCode
+    exp = _span_exporter()
+    m = RecordingManifest(exam_id="e1")
+    m.ack(0); m.ack(2); m.declare_end(2)   # chunk 1 missing
+    with pytest.raises(PipelineError):
+        transcribe_exam(m, "ref", StubTranscriber())
+    root = next(s for s in exp.get_finished_spans() if s.name == "plus.transcription.pipeline")
+    assert root.status.status_code == StatusCode.ERROR
