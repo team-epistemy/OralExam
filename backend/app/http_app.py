@@ -2547,6 +2547,7 @@ def _register_course_ops(app: FastAPI, deps) -> None:
     def course_performance(course_id: str, x_org_name: str = Header(...),
                            x_user_id: str = Header("operator"), x_role: str = Header("professor")):
         """Anonymized class performance on this course's practice tests."""
+        @_traced("professor.review", {"epistemy.role": x_role, "epistemy.course.id": course_id})
         def _do():
             d = deps(); repo = _request_repo(d)
             try:
@@ -2561,6 +2562,7 @@ def _register_course_ops(app: FastAPI, deps) -> None:
     def course_performance_drill(course_id: str, x_org_name: str = Header(...),
                                  x_user_id: str = Header("operator"), x_role: str = Header("professor")):
         """Sub-topic class mastery tracked across modules (class-view drill, P-P-1.4)."""
+        @_traced("subtopic.drilldown", {"epistemy.role": x_role, "epistemy.course.id": course_id})
         def _do():
             d = deps(); repo = _request_repo(d)
             try:
@@ -2980,6 +2982,7 @@ def _register_course_ops(app: FastAPI, deps) -> None:
         nothing and returns them, so re-running never duplicates."""
         import uuid as _uuid
 
+        @_traced("professor.course_setup", {"epistemy.role": x_role, "epistemy.course.id": course_id})
         def _do():
             d = deps(); repo = _request_repo(d)
             try:
@@ -4384,6 +4387,7 @@ def _register_graph(app: FastAPI, deps) -> None:
         polling until the new version (with conceptual + case-based questions)
         becomes active.
         """
+        @_traced("concept_graph.build", {"epistemy.role": x_role, "epistemy.course.id": course_id})
         def _do():
             d = deps()
             repo = _request_repo(d)
@@ -4935,6 +4939,7 @@ def _register_questions(app: FastAPI, deps) -> None:
         """Synchronous question generation via Qwen3 32B on Bedrock Converse."""
         import json as _json, uuid as _uuid
 
+        @_traced("questions.generate", {"epistemy.role": x_role, "epistemy.course.id": course_id})
         def _do():
             d = deps()
             repo = _request_repo(d)
@@ -5954,6 +5959,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
         x_role: str = Header("professor"),
     ):
         """Create an assignment with an inline list of question_ids."""
+        @_traced("professor.create_assignment", {"epistemy.role": x_role, "epistemy.course.id": course_id})
         def _do():
             d = deps()
             repo = _request_repo(d)
