@@ -247,6 +247,14 @@ def migrate() -> None:
             print(f"applying {migration_035.name} ...")
             cur.execute(migration_035.read_text())
 
+        # Epistemy+ pilot: recording manifest (exam_recording). Lives in the
+        # epistemy_plus package; owner-run + grant + FORCE RLS. Idempotent.
+        migration_epx_001 = (pathlib.Path(__file__).resolve().parent.parent.parent
+                             / "epistemy_plus" / "db" / "migration_epx_001_exam_recording.sql")
+        if migration_epx_001.exists():
+            print(f"applying {migration_epx_001.name} ...")
+            cur.execute(migration_epx_001.read_text())
+
     conn.commit()
     print("all schemas applied")
 

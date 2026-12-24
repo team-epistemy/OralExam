@@ -2070,6 +2070,9 @@ def _register_routes(app: FastAPI, deps) -> None:
     _register_admin_testing(app, deps)
     _register_demo(app, deps)
     _register_scheduler(app, deps)
+    # Epistemy+ pilot (chunked-upload shell), mounted on this app; reuses its plumbing.
+    from epistemy_plus.api import register_epistemy_plus
+    register_epistemy_plus(app, deps, _request_repo, _release_repo, factory, _guard)
 
 
 class CourseCreateRequest(BaseModel):
