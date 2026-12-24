@@ -172,7 +172,25 @@ def _register_task(ecs_c, settings, image, core, found, log_group) -> str:
     return ecs.register_task_def(
         ecs_c, settings.service_name, image, core["task_role"],
         core["exec_role"], settings.region, log_group,
-        env=_task_env(settings, core, found))
+        env=_task_env(settings, core, found), secrets=_task_secrets(settings))
+
+
+def _task_secrets(settings: Settings) -> list:
+    """ECS-injected signing secrets (value stays out of the task def). Each is created
+    from the deploy host's env if present, then referenced by ARN; a secret that
+    exists in neither place is skipped so provisioning never fails on a missing one."""
+    sm = boto3.client("secretsmanager", region_name=settings.region)
+    specs = [("EPISTEMY_JOIN_SESSION_SECRET", settings.join_session_secret_name),
+             ("EPISTEMY_SCHEDULER_SECRET", settings.scheduler_secret_name)]
+    out = []
+    for env_var, name in specs:
+        _ensure_secret(settings, os.getenv(env_var), name)
+        try:
+            arn = sm.describe_secret(SecretId=name)["ARN"]
+        except sm.exceptions.ResourceNotFoundException:
+            continue   # not provisioned yet — wire it later with infra.wire_secrets
+        out.append({"name": env_var, "valueFrom": arn})
+    return out
 
 
 def _task_env(settings: Settings, core: dict, found: dict) -> list:

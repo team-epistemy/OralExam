@@ -127,9 +127,12 @@ export async function getTurnAudio(turnId: string): Promise<{ status: string; ur
 // Report a client-side integrity event (tab switch, paste, …) during an exam.
 // Detection only + non-punitive; fire-and-forget from the caller.
 export type IntegrityEvent =
-  | 'tab_hidden' | 'window_blur' | 'paste' | 'copy' | 'context_menu' | 'fullscreen_exit';
-export async function recordIntegrityEvent(sessionId: string, event: IntegrityEvent): Promise<void> {
-  await post(`/api/sessions/${sessionId}/integrity`, { event });
+  | 'tab_hidden' | 'window_blur' | 'paste' | 'copy' | 'context_menu' | 'fullscreen_exit'
+  | 'navigate_away';
+// `detail` carries optional context (e.g. the destination URL for navigate_away),
+// stored server-side for professor review where the browser exposes it.
+export async function recordIntegrityEvent(sessionId: string, event: IntegrityEvent, detail?: string): Promise<void> {
+  await post(`/api/sessions/${sessionId}/integrity`, { event, detail });
 }
 
 export async function getSessionStatus(sessionId: string): Promise<SessionStatus> {
@@ -153,6 +156,9 @@ export interface ExamResult {
   questions_answered: number;
   feedback: string;
   components?: EDSComponents | null;
+  // Weakest sub-topics, named specifically (S-C-5.3); empty until a grade is released
+  // on graded items. Lowest-first, at most two.
+  focus_areas?: string[];
   question_results: {
     question_id: string;
     question_text: string;

@@ -1,9 +1,13 @@
 import { useState, useEffect } from 'react';
 import { useParams } from 'react-router-dom';
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query';
-import { Users, BarChart3, CheckCircle2, ChevronDown, ChevronUp, X, Save, Loader2, AlertTriangle } from 'lucide-react';
+import { Users, BarChart3, CheckCircle2, ChevronDown, ChevronUp, X, Save, Loader2, AlertTriangle, Mail, CalendarClock } from 'lucide-react';
 import { get, post } from '../../api/client';
+import { getDeadlineDigest } from '../../api/deadlineDigest';
+import { updateAssignmentSettings } from '../../api/assignments';
 import { getTurnAudio, type QuestionSource } from '../../api/exam';
+import { orderSessionsLowestFirst } from '../../lib/roster';
+import { isActAs } from '../../lib/actAs';
 import QuestionSourceLine from '../../components/QuestionSourceLine';
 import { Breadcrumbs } from '../../components/Breadcrumbs';
 import { useToast } from '../../components/Toast';
@@ -42,21 +46,32 @@ interface SessionSummary {
   overall_eds: number | null;
   completed_at: string | null;
   anonymized?: boolean;
-  integrity_flags?: Record<string, number>;
+  integrity_flags?: Record<string, number | string[]>;
+  concept_summary?: string;                 // P-P-3.1: "Strong on X; needs work on Y."
+  mastery_band?: string;
+  weak_topics?: string[];
 }
 
 // Compact "3 tab-switches · 2 pastes" summary from the integrity counts.
 const INTEGRITY_LABELS: Record<string, string> = {
   tab_hidden: 'tab-switch', window_blur: 'left window', paste: 'paste',
   copy: 'copy', context_menu: 'right-click', fullscreen_exit: 'left fullscreen',
+  navigate_away: 'left the portal',
 };
-function integritySummary(flags?: Record<string, number>): string {
+// integrity_flags holds numeric counters plus navigate_destinations (a string[]).
+type IntegrityFlags = Record<string, number | string[]>;
+function integritySummary(flags?: IntegrityFlags): string {
   if (!flags) return '';
   const parts = Object.entries(flags)
-    .filter(([, n]) => n > 0)
+    .filter((e): e is [string, number] => typeof e[1] === 'number' && e[1] > 0)
     .sort((a, b) => b[1] - a[1])
     .map(([k, n]) => `${n} ${INTEGRITY_LABELS[k] || k}${n > 1 && !/s$/.test(INTEGRITY_LABELS[k] || k) ? 's' : ''}`);
   return parts.join(' · ');
+}
+// Off-portal destinations logged during the exam (S-C-4.2), for professor review.
+function navigateDestinations(flags?: IntegrityFlags): string[] {
+  const d = flags?.['navigate_destinations'];
+  return Array.isArray(d) ? d : [];
 }
 
 interface AssignmentDetail {
@@ -67,6 +82,7 @@ interface AssignmentDetail {
   config: Record<string, unknown>;
   status: string;
   created_at: string | null;
+  deadline_at: string | null;
 }
 
 interface SessionGrade {
@@ -179,6 +195,8 @@ export default function GradeView() {
   const toast = useToast();
   const [expandedSession, setExpandedSession] = useState<string | null>(null);
   const [showReleasePreview, setShowReleasePreview] = useState(false);
+  const [showDigest, setShowDigest] = useState(false);
+  const [showSettings, setShowSettings] = useState(false);
 
   const { data: assignment, isLoading: loadingAssignment } = useQuery({
     queryKey: ['assignment', assignmentId],
@@ -197,6 +215,25 @@ export default function GradeView() {
     queryKey: ['assignment-sessions', assignmentId],
     queryFn: () => get<SessionSummary[]>(`/api/assignments/${assignmentId}/sessions`),
     enabled: !!assignmentId,
+  });
+
+  // Deadline-digest preview (P-P-4.2) — fetched lazily when the professor opens it.
+  const { data: digest, isLoading: loadingDigest } = useQuery({
+    queryKey: ['deadline-digest', assignment?.course_id, assignmentId],
+    queryFn: () => getDeadlineDigest(assignment!.course_id, assignmentId!),
+    enabled: showDigest && !!assignment?.course_id && !!assignmentId,
+  });
+
+  // Deadline / time-limit / attempts settings (P-S-4.1).
+  const settingsMutation = useMutation({
+    mutationFn: (body: { deadline_at?: string | null; time_limit_minutes?: number | null; max_attempts?: number | null }) =>
+      updateAssignmentSettings(assignmentId!, body),
+    onSuccess: () => {
+      queryClient.invalidateQueries({ queryKey: ['assignment', assignmentId] });
+      toast.success('Settings saved');
+      setShowSettings(false);
+    },
+    onError: () => toast.error('Could not save settings'),
   });
 
   const releaseMutation = useMutation({
@@ -243,14 +280,36 @@ export default function GradeView() {
           <h1 className="text-xl font-bold text-gray-900">{assignment?.title || 'Assignment Grades'}</h1>
           <p className="text-sm text-gray-500 mt-1">Review responses, adjust grades &amp; comments, then release.</p>
         </div>
-        <button
-          onClick={() => setShowReleasePreview(true)}
-          disabled={completedSessions.length === 0}
-          className="inline-flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
-        >
-          <CheckCircle2 className="w-4 h-4" />
-          Release Grades
-        </button>
+        <div className="flex items-center gap-2">
+          {!isActAs() && (
+          <button
+            onClick={() => setShowSettings(true)}
+            className="inline-flex items-center gap-2 px-4 py-2 border border-gray-300 text-gray-700 rounded-lg text-sm font-medium hover:bg-gray-50 transition-colors"
+            title="Set the deadline, time limit, and attempts"
+          >
+            <CalendarClock className="w-4 h-4" />
+            Deadline &amp; settings
+          </button>
+          )}
+          <button
+            onClick={() => setShowDigest(true)}
+            className="inline-flex items-center gap-2 px-4 py-2 border border-gray-300 text-gray-700 rounded-lg text-sm font-medium hover:bg-gray-50 transition-colors"
+            title="Preview the deadline summary emailed to instructors"
+          >
+            <Mail className="w-4 h-4" />
+            Preview deadline email
+          </button>
+          {!isActAs() && (
+          <button
+            onClick={() => setShowReleasePreview(true)}
+            disabled={completedSessions.length === 0}
+            className="inline-flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
+          >
+            <CheckCircle2 className="w-4 h-4" />
+            Release Grades
+          </button>
+          )}
+        </div>
       </div>
 
       {releaseMutation.isSuccess && (
@@ -301,7 +360,7 @@ export default function GradeView() {
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
-              {sessions.map((session) => (
+              {orderSessionsLowestFirst(sessions).map((session) => (
                 <SessionRow
                   key={session.session_id}
                   session={session}
@@ -325,6 +384,114 @@ export default function GradeView() {
           releasing={releaseMutation.isPending}
         />
       )}
+
+      {showSettings && (
+        <SettingsModal
+          deadlineAt={assignment?.deadline_at ?? null}
+          timeLimit={(assignment?.config?.['time_limit_minutes'] as number | undefined) ?? null}
+          maxAttempts={(assignment?.config?.['max_attempts'] as number | undefined) ?? null}
+          saving={settingsMutation.isPending}
+          onClose={() => setShowSettings(false)}
+          onSave={(body) => settingsMutation.mutate(body)}
+        />
+      )}
+
+      {showDigest && (
+        <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4" onClick={() => setShowDigest(false)}>
+          <div className="bg-white rounded-xl shadow-xl max-w-lg w-full" onClick={(e) => e.stopPropagation()}>
+            <div className="flex items-center justify-between px-5 py-4 border-b border-gray-100">
+              <h3 className="text-sm font-semibold text-gray-900 flex items-center gap-2">
+                <Mail className="w-4 h-4 text-gray-500" /> Deadline email preview
+              </h3>
+              <button onClick={() => setShowDigest(false)} className="text-gray-400 hover:text-gray-600"><X className="w-4 h-4" /></button>
+            </div>
+            <div className="p-5">
+              {loadingDigest || !digest ? (
+                <div className="flex items-center gap-2 text-sm text-gray-500 py-6 justify-center">
+                  <Loader2 className="w-4 h-4 animate-spin" /> Building preview…
+                </div>
+              ) : (
+                <>
+                  <p className="text-xs text-gray-400 mb-1">Subject</p>
+                  <p className="text-sm font-medium text-gray-900 mb-4">{digest.subject}</p>
+                  <p className="text-xs text-gray-400 mb-1">Body</p>
+                  <pre className="text-sm text-gray-700 whitespace-pre-wrap font-sans bg-gray-50 rounded-lg p-3 border border-gray-100">{digest.body}</pre>
+                  <p className="text-[11px] text-gray-400 mt-3">
+                    This is what instructors receive within an hour of the deadline. Scheduled sending ships with the email infra.
+                  </p>
+                </>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ISO (UTC) → value for a <input type="datetime-local"> in the viewer's local tz.
+function toLocalInput(iso: string | null): string {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return '';
+  const p = (n: number) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+function SettingsModal({ deadlineAt, timeLimit, maxAttempts, saving, onClose, onSave }: {
+  deadlineAt: string | null;
+  timeLimit: number | null;
+  maxAttempts: number | null;
+  saving: boolean;
+  onClose: () => void;
+  onSave: (body: { deadline_at: string | null; time_limit_minutes: number | null; max_attempts: number | null }) => void;
+}) {
+  const [deadline, setDeadline] = useState(toLocalInput(deadlineAt));
+  const [limit, setLimit] = useState(timeLimit != null ? String(timeLimit) : '');
+  const [attempts, setAttempts] = useState(maxAttempts != null ? String(maxAttempts) : '');
+
+  const save = () => onSave({
+    // local datetime → UTC ISO; empty clears the deadline
+    deadline_at: deadline ? new Date(deadline).toISOString() : null,
+    time_limit_minutes: limit ? Number(limit) : null,
+    max_attempts: attempts ? Number(attempts) : null,
+  });
+
+  return (
+    <div className="fixed inset-0 bg-black/40 flex items-center justify-center z-50 p-4" onClick={onClose}>
+      <div className="bg-white rounded-xl shadow-xl max-w-md w-full" onClick={(e) => e.stopPropagation()}>
+        <div className="flex items-center justify-between px-5 py-4 border-b border-gray-100">
+          <h3 className="text-sm font-semibold text-gray-900">Deadline &amp; settings</h3>
+          <button onClick={onClose} className="text-gray-400 hover:text-gray-600"><X className="w-4 h-4" /></button>
+        </div>
+        <div className="p-5 space-y-4">
+          <label className="block">
+            <span className="text-xs font-medium text-gray-600">Deadline</span>
+            <input type="datetime-local" value={deadline} onChange={(e) => setDeadline(e.target.value)}
+                   className="mt-1 w-full border border-gray-300 rounded-lg px-3 py-2 text-sm" />
+            <span className="text-[11px] text-gray-400">In your local time. Clear it to remove the deadline. Drives reminders + auto-submit once the scheduler is live.</span>
+          </label>
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block">
+              <span className="text-xs font-medium text-gray-600">Time limit (min)</span>
+              <input type="number" min={1} value={limit} onChange={(e) => setLimit(e.target.value)} placeholder="untimed"
+                     className="mt-1 w-full border border-gray-300 rounded-lg px-3 py-2 text-sm" />
+            </label>
+            <label className="block">
+              <span className="text-xs font-medium text-gray-600">Attempts</span>
+              <input type="number" min={1} value={attempts} onChange={(e) => setAttempts(e.target.value)} placeholder="default"
+                     className="mt-1 w-full border border-gray-300 rounded-lg px-3 py-2 text-sm" />
+            </label>
+          </div>
+        </div>
+        <div className="flex justify-end gap-2 px-5 py-4 border-t border-gray-100">
+          <button onClick={onClose} className="px-4 py-2 text-sm text-gray-600 hover:text-gray-900">Cancel</button>
+          <button onClick={save} disabled={saving}
+                  className="inline-flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 disabled:opacity-50">
+            {saving ? <><Loader2 className="w-4 h-4 animate-spin" /> Saving…</> : 'Save settings'}
+          </button>
+        </div>
+      </div>
     </div>
   );
 }
@@ -353,11 +520,20 @@ function SessionRow({
       <tr className="hover:bg-gray-50 cursor-pointer transition-colors" onClick={onToggle}>
         <td className="px-5 py-3">
           <p className="text-sm font-medium text-gray-900">{session.student_email}</p>
+          {session.concept_summary && (
+            <p className="mt-0.5 text-xs text-gray-500">{session.concept_summary}</p>
+          )}
           {integritySummary(session.integrity_flags) && (
             <span className="mt-0.5 inline-flex items-center gap-1 text-[11px] font-medium text-amber-700"
                   title="Client-side integrity signals during the exam — detection only, review in context.">
               <AlertTriangle className="w-3 h-3" /> {integritySummary(session.integrity_flags)}
             </span>
+          )}
+          {navigateDestinations(session.integrity_flags).length > 0 && (
+            <p className="mt-0.5 text-[11px] text-amber-700/80 break-all"
+               title="Off-portal destinations logged during the exam (where the browser exposed them).">
+              left to: {navigateDestinations(session.integrity_flags).join(', ')}
+            </p>
           )}
         </td>
         <td className="px-5 py-3">{statusBadge(session.status)}</td>
@@ -492,6 +668,7 @@ function GradeEditor({
   queryClient: ReturnType<typeof useQueryClient>;
 }) {
   const toast = useToast();
+  const actAs = isActAs();  // admin act-as: grades are read-only
   const [score, setScore] = useState('');
   const [comment, setComment] = useState('');
   const [error, setError] = useState('');
@@ -543,7 +720,8 @@ function GradeEditor({
           <input
             type="number" min={0} max={100} value={score}
             onChange={(e) => setScore(e.target.value)}
-            className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+            disabled={actAs}
+            className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-gray-50 disabled:text-gray-500"
             placeholder="e.g. 75"
           />
         </div>
@@ -553,13 +731,15 @@ function GradeEditor({
             value={comment}
             onChange={(e) => setComment(e.target.value)}
             rows={3}
-            className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 resize-y"
+            disabled={actAs}
+            className="w-full px-3 py-1.5 border border-gray-300 rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 resize-y disabled:bg-gray-50 disabled:text-gray-500"
             placeholder="Summarize strengths, gaps, and next steps for this student…"
           />
         </div>
       </div>
       {error && <p className="text-xs text-red-600">{error}</p>}
       <div className="flex items-center gap-3">
+        {!actAs && (
         <button
           onClick={handleSave}
           disabled={mutation.isPending}
@@ -568,6 +748,7 @@ function GradeEditor({
           {mutation.isPending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
           {mutation.isPending ? 'Saving…' : 'Save'}
         </button>
+        )}
         {saved && <span className="text-xs text-green-600">Saved</span>}
         {released && <span className="text-[11px] text-gray-400">Edits update what the student sees.</span>}
       </div>

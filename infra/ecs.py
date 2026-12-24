@@ -36,31 +36,36 @@ def ensure_log_group(logs, name: str) -> None:
 
 def register_task_def(ecs, family: str, image: str, role_arn: str,
                       exec_arn: str, region: str, log_group: str,
-                      env: List[Dict] = None) -> str:
-    """Register a Fargate task def running HTTP and worker containers."""
+                      env: List[Dict] = None, secrets: List[Dict] = None) -> str:
+    """Register a Fargate task def running HTTP and worker containers. `secrets` is an
+    ECS secret-injection list ({name, valueFrom}) applied to both containers so the
+    plaintext value never enters the task-def JSON."""
     resp = ecs.register_task_definition(
         family=family, networkMode="awsvpc",
         requiresCompatibilities=["FARGATE"], cpu="512", memory="1024",
         executionRoleArn=exec_arn, taskRoleArn=role_arn,
-        containerDefinitions=_containers(image, region, log_group, env or []))
+        containerDefinitions=_containers(image, region, log_group, env or [], secrets or []))
     return resp["taskDefinition"]["taskDefinitionArn"]
 
 
 def _containers(image: str, region: str, log_group: str,
-                env: List[Dict]) -> List[Dict]:
+                env: List[Dict], secrets: List[Dict] = None) -> List[Dict]:
     """HTTP process (port 8080) plus the SQS worker process."""
     return [
-        _container("http", image, region, log_group, ["serve"], env, port=8080),
-        _container("worker", image, region, log_group, ["worker"], env),
+        _container("http", image, region, log_group, ["serve"], env, port=8080, secrets=secrets),
+        _container("worker", image, region, log_group, ["worker"], env, secrets=secrets),
     ]
 
 
 def _container(name: str, image: str, region: str, log_group: str,
-               command: List[str], env: List[Dict], port: int = None) -> Dict:
-    """Build one container definition with env and awslogs configured."""
+               command: List[str], env: List[Dict], port: int = None,
+               secrets: List[Dict] = None) -> Dict:
+    """Build one container definition with env, secrets, and awslogs configured."""
     spec = {"name": name, "image": image, "essential": True,
             "command": command, "environment": env,
             "logConfiguration": _log_config(region, log_group, name)}
+    if secrets:
+        spec["secrets"] = secrets
     if port:
         spec["portMappings"] = [{"containerPort": port, "protocol": "tcp"}]
     return spec
