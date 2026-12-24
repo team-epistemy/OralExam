@@ -46,11 +46,13 @@ function TraceDetail({ traceId }: { traceId: string }) {
 export default function AdminTraces() {
   const [window, setWindow] = useState<string>('1h');
   const [filter, setFilter] = useState<string>('all');
+  const [sessionInput, setSessionInput] = useState<string>('');
+  const [session, setSession] = useState<string>('');
   const [open, setOpen] = useState<string | null>(null);
 
   const { data, isLoading, isFetching, refetch } = useQuery({
-    queryKey: ['admin-traces', window, filter],
-    queryFn: () => getTraces(window, filter),
+    queryKey: ['admin-traces', window, filter, session],
+    queryFn: () => getTraces(window, filter, session),
   });
 
   return (
@@ -82,6 +84,13 @@ export default function AdminTraces() {
             </button>
           ))}
         </div>
+        <form onSubmit={(e) => { e.preventDefault(); setSession(sessionInput.trim()); }} className="flex items-center gap-1.5">
+          <input value={sessionInput} onChange={(e) => setSessionInput(e.target.value)}
+            placeholder="session id…"
+            className="px-2.5 py-1.5 text-sm border border-gray-200 rounded-lg w-44" />
+          <button type="submit" className="px-3 py-1.5 text-sm bg-white border border-gray-200 rounded-lg text-gray-600 hover:bg-gray-50">Search</button>
+          {session && <button type="button" onClick={() => { setSession(''); setSessionInput(''); }} className="text-xs text-gray-400 hover:text-gray-700">clear</button>}
+        </form>
       </div>
 
       {isLoading && <div className="text-sm text-gray-500 flex items-center gap-1.5"><Loader2 className="w-4 h-4 animate-spin" /> loading traces…</div>}
