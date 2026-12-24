@@ -3,6 +3,7 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Loader2, Trash2, UserPlus } from 'lucide-react';
 import { useToast } from '../../components/Toast';
 import { addMember, listMembers, removeMember, type MemberRole } from '../../api/members';
+import { isActAs } from '../../lib/actAs';
 
 const ROLE_LABEL: Record<MemberRole, string> = { instructor: 'Instructor', gsi: 'GSI' };
 const ROLE_BADGE: Record<MemberRole, string> = {
@@ -21,6 +22,7 @@ export default function CoursePeople({ courseId }: { courseId: string }) {
   const [email, setEmail] = useState('');
   const [role, setRole] = useState<MemberRole>('instructor');
   const [confirming, setConfirming] = useState<string | null>(null);
+  const actAs = isActAs(courseId);  // admin act-as: staff list is view-only
 
   const queryKey = ['course-members', courseId];
   const { data: members = [], isLoading, error: loadError } = useQuery({
@@ -58,6 +60,7 @@ export default function CoursePeople({ courseId }: { courseId: string }) {
 
   return (
     <div className="space-y-4">
+      {!actAs && (
       <div className="bg-white rounded-xl border border-gray-200 p-5 space-y-3">
         <div>
           <h3 className="text-sm font-medium text-gray-700">Add someone</h3>
@@ -96,6 +99,7 @@ export default function CoursePeople({ courseId }: { courseId: string }) {
           <p role="alert" className="text-xs text-red-600">{errMsg(add.error, 'Could not add this person.')}</p>
         )}
       </div>
+      )}
 
       <div className="bg-white rounded-xl border border-gray-200 p-5">
         <h3 className="text-sm font-medium text-gray-700">People ({members.length})</h3>
@@ -117,7 +121,7 @@ export default function CoursePeople({ courseId }: { courseId: string }) {
                     <span className={`px-2 py-0.5 rounded-full text-xs font-medium ${ROLE_BADGE[m.role] ?? 'bg-gray-100 text-gray-700'}`}>
                       {ROLE_LABEL[m.role] ?? m.role}
                     </span>
-                    {isConfirming ? (
+                    {!actAs && (isConfirming ? (
                       <div className="flex items-center gap-2">
                         <span className="text-xs text-gray-600">Remove?</span>
                         <button
@@ -145,7 +149,7 @@ export default function CoursePeople({ courseId }: { courseId: string }) {
                       >
                         <Trash2 className="w-4 h-4" />
                       </button>
-                    )}
+                    ))}
                   </div>
                   {isConfirming && remove.isError && (
                     <p role="alert" className="text-xs text-red-600 mt-1">{errMsg(remove.error, 'Could not remove this person.')}</p>

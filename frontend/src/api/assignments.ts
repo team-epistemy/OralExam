@@ -1,5 +1,16 @@
 import { get, post } from './client';
 
+// Deadline window / time limit / attempts (P-S-4.1). Omitted fields are left
+// unchanged; deadline_at = null/"" clears the deadline.
+export interface AssignmentSettings {
+  deadline_at?: string | null;
+  time_limit_minutes?: number | null;
+  max_attempts?: number | null;
+}
+export function updateAssignmentSettings(assignmentId: string, body: AssignmentSettings) {
+  return post<{ status: string } & AssignmentSettings>(`/api/assignments/${assignmentId}/settings`, body);
+}
+
 export interface Assignment {
   id: string;
   course_id: string;

@@ -16,6 +16,7 @@ from __future__ import annotations
 from typing import Optional
 
 from backend.api.service import AuthorizationError
+from backend.models import Role  # import-light enum (no fastapi)
 
 COURSE_ROLES = ("instructor", "gsi")
 # Roles with full course scope today. Narrow this per-action later for GSIs.
@@ -52,12 +53,21 @@ def course_role(cur, course_id: str, email: str) -> Optional[str]:
 
 
 def require_course_access(cur, caller, course_id: Optional[str],
-                          roles=FULL_ACCESS_ROLES) -> str:
+                          roles=FULL_ACCESS_ROLES, allow_admin: bool = False) -> str:
     """Raise AuthorizationError (-> 403) unless the caller holds one of `roles` on
     the course. Returns the role. A missing course is indistinguishable from a
-    course the caller can't see (no existence leak)."""
+    course the caller can't see (no existence leak).
+
+    ``allow_admin`` is the P-S-5.2 act-as opt-in: when True, a platform_admin
+    reaches the course for view/test without being a member (returns the sentinel
+    role 'platform_admin'). It is OFF by default, so every destructive route that
+    does not pass it keeps blocking admins — admins get view + test, not
+    impersonation. RLS still scopes the admin to their own org, and professors are
+    always created in the admin's org, so this never crosses a tenant boundary."""
     if not course_id:
         raise AuthorizationError("course not found or not accessible")
+    if allow_admin and getattr(caller, "role", None) == Role.PLATFORM_ADMIN:
+        return "platform_admin"
     role = course_role(cur, course_id, caller.user_id)
     if role not in roles:
         raise AuthorizationError("course not found or not accessible")
@@ -74,10 +84,10 @@ def course_id_for(cur, kind: str, entity_id: str) -> Optional[str]:
 
 
 def require_entity_access(cur, caller, kind: str, entity_id: str,
-                          roles=FULL_ACCESS_ROLES) -> str:
+                          roles=FULL_ACCESS_ROLES, allow_admin: bool = False) -> str:
     """Resolve the entity's course and require access to it. Returns the course_id."""
     course_id = course_id_for(cur, kind, entity_id)
-    require_course_access(cur, caller, course_id, roles)
+    require_course_access(cur, caller, course_id, roles, allow_admin=allow_admin)
     return course_id
 
 

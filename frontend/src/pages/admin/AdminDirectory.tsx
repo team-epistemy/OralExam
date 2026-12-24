@@ -1,10 +1,12 @@
 import { useState } from 'react';
+import { useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import {
   Users, ChevronDown, ChevronRight, BookOpen, GraduationCap, Loader2,
-  AlertTriangle, UserCog, RefreshCw,
+  AlertTriangle, UserCog, RefreshCw, ExternalLink,
 } from 'lucide-react';
-import { listProfessors, type DirCourse, type DirProfessor } from '../../api/adminProfessors';
+import { listProfessors, actAsCourse, type DirCourse, type DirProfessor } from '../../api/adminProfessors';
+import { setActAs } from '../../lib/actAs';
 
 function StatusChip({ status }: { status: string }) {
   const tone = status === 'active' ? 'bg-green-50 text-green-700'
@@ -15,27 +17,49 @@ function StatusChip({ status }: { status: string }) {
 
 function CourseRow({ c }: { c: DirCourse }) {
   const [open, setOpen] = useState(false);
+  const [opening, setOpening] = useState(false);
+  const navigate = useNavigate();
+
+  async function openAsAdmin(e: React.MouseEvent) {
+    e.stopPropagation();
+    setOpening(true);
+    try {
+      const res = await actAsCourse(c.course_id);     // audited on the server
+      setActAs({ course_id: res.course_id, course_name: res.course_name });
+      navigate(`/professor/courses/${c.course_id}`);
+    } catch {
+      setOpening(false);
+    }
+  }
+
   return (
     <div className="border-t border-gray-100 first:border-0">
-      <button
-        onClick={() => setOpen((v) => !v)}
-        className="w-full flex items-center gap-2 py-1.5 px-2 text-sm text-left hover:bg-gray-50 rounded"
-      >
-        {c.students.length > 0
-          ? (open ? <ChevronDown className="w-3.5 h-3.5 text-gray-400" /> : <ChevronRight className="w-3.5 h-3.5 text-gray-400" />)
-          : <span className="w-3.5" />}
-        <BookOpen className="w-3.5 h-3.5 text-navy/60 shrink-0" />
-        <span className="flex-1 min-w-0 truncate text-gray-800">{c.course_name}</span>
-        <span className="text-xs text-gray-500 inline-flex items-center gap-1">
-          <GraduationCap className="w-3.5 h-3.5" /> {c.student_count}
-        </span>
-        {c.mismatch && (
-          <span className="text-[10px] text-amber-700 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5 inline-flex items-center gap-1"
-                title={`Authoritative enrollment (${c.student_count}) differs from the professor-facing roster mirror (${c.roster_count}).`}>
-            <AlertTriangle className="w-3 h-3" /> roster {c.roster_count}
+      <div className="w-full flex items-center gap-2 py-1.5 px-2 text-sm hover:bg-gray-50 rounded">
+        <button onClick={() => setOpen((v) => !v)} className="flex items-center gap-2 min-w-0 flex-1 text-left">
+          {c.students.length > 0
+            ? (open ? <ChevronDown className="w-3.5 h-3.5 text-gray-400" /> : <ChevronRight className="w-3.5 h-3.5 text-gray-400" />)
+            : <span className="w-3.5" />}
+          <BookOpen className="w-3.5 h-3.5 text-navy/60 shrink-0" />
+          <span className="flex-1 min-w-0 truncate text-gray-800">{c.course_name}</span>
+          <span className="text-xs text-gray-500 inline-flex items-center gap-1">
+            <GraduationCap className="w-3.5 h-3.5" /> {c.student_count}
           </span>
-        )}
-      </button>
+          {c.mismatch && (
+            <span className="text-[10px] text-amber-700 bg-amber-50 border border-amber-200 rounded px-1.5 py-0.5 inline-flex items-center gap-1"
+                  title={`Authoritative enrollment (${c.student_count}) differs from the professor-facing roster mirror (${c.roster_count}).`}>
+              <AlertTriangle className="w-3 h-3" /> roster {c.roster_count}
+            </span>
+          )}
+        </button>
+        <button
+          onClick={openAsAdmin}
+          disabled={opening}
+          title="Open this course as admin — view the dashboard and test the checks (read + test only; audited)"
+          className="text-[11px] text-navy hover:text-gold inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-navy/5 shrink-0"
+        >
+          {opening ? <Loader2 className="w-3 h-3 animate-spin" /> : <ExternalLink className="w-3 h-3" />} view/test
+        </button>
+      </div>
       {open && c.students.length > 0 && (
         <ul className="pl-9 pr-2 pb-2 space-y-0.5">
           {c.students.map((s) => (

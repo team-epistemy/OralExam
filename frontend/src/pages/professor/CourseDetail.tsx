@@ -1,17 +1,20 @@
 import { useState, useEffect, useRef, lazy, Suspense } from 'react';
 import { useParams, Link, useSearchParams } from 'react-router-dom';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { FileText, Network, ClipboardList, Upload, Trash2, AlertTriangle, Eye, Loader2, Users, Copy, Check, Save, KeyRound, ChevronDown, ChevronRight, BarChart3, BookOpen, Pencil, XCircle, UserCog, ArrowUp, ArrowDown } from 'lucide-react';
+import { FileText, Network, ClipboardList, Upload, Trash2, AlertTriangle, Eye, Loader2, Users, Copy, Check, Save, KeyRound, ChevronDown, ChevronRight, BarChart3, BookOpen, Pencil, XCircle, Flag, UserCog, ArrowUp, ArrowDown, Link2 } from 'lucide-react';
 import { get, post, put, del } from '../../api/client';
 import { Breadcrumbs } from '../../components/Breadcrumbs';
 import { OverflowMenu } from '../../components/OverflowMenu';
 import { useToast } from '../../components/Toast';
 import type { Material } from '../../api/materials';
 import { listMaterials, reorderMaterials } from '../../api/materials';
-import { createStudentsBatch, dropCourseStudent, resetStudentPassword } from '../../api/students';
+import { createStudentsBatch, dropCourseStudent, resetStudentPassword, createJoinLink } from '../../api/students';
 import { listStudents, deleteCourse, getSyllabus, type Syllabus } from '../../api/courses';
 import { DEFAULT_ORG, appPath } from '../../config';
-import { getCoursePerformance, type TopicStat } from '../../api/performance';
+import { getCoursePerformance, getCourseDrill, getCourseParticipation, summarizeClassView, orderDrillSeries, type TopicStat } from '../../api/performance';
+import { isActAs } from '../../lib/actAs';
+import { listFlags, createFlag } from '../../api/flags';
+import { getGapNote } from '../../api/gapNote';
 import DocumentViewerModal from '../../components/DocumentViewerModal';
 import DocumentGraphModal from '../../components/DocumentGraphModal';
 import CoursePeople from './CoursePeople';
@@ -66,6 +69,7 @@ export default function CourseDetail() {
   }, [searchParams]);
   const queryClient = useQueryClient();
   const toast = useToast();
+  const actAs = isActAs(courseId);  // admin act-as (P-S-5.2): read + test, no edits
 
   const { data: course } = useQuery({
     queryKey: ['course', courseId],
@@ -123,10 +127,12 @@ export default function CourseDetail() {
           is demoted into an overflow menu so it can't be hit by accident. */}
       <div className="flex items-center justify-between gap-3">
         <Breadcrumbs items={[{ label: 'Courses', to: '/professor/dashboard' }, { label: course?.name || 'Course' }]} />
-        <OverflowMenu
-          label="Course actions"
-          actions={[{ label: 'Remove course', onSelect: handleRemoveCourse, icon: Trash2, danger: true }]}
-        />
+        {!actAs && (
+          <OverflowMenu
+            label="Course actions"
+            actions={[{ label: 'Remove course', onSelect: handleRemoveCourse, icon: Trash2, danger: true }]}
+          />
+        )}
       </div>
 
       {/* Course header */}
@@ -179,7 +185,12 @@ export default function CourseDetail() {
       )}
       {activeTab === 'students' && <StudentsTab courseId={courseId!} />}
       {activeTab === 'people' && <CoursePeople courseId={courseId!} />}
-      {activeTab === 'performance' && <PerformanceTab courseId={courseId!} />}
+      {activeTab === 'performance' && (
+        <>
+          <ParticipationPanel courseId={courseId!} />
+          <PerformanceTab courseId={courseId!} />
+        </>
+      )}
     </div>
   );
 }
@@ -194,6 +205,7 @@ export function MaterialsTab({ materials, courseId, courseName, syllabus, queryC
   const [buildingIds, setBuildingIds] = useState<Set<string>>(new Set());
   const [listOpen, setListOpen] = useState(true);   // uploaded-materials list is collapsible
   const toast = useToast();
+  const actAs = isActAs(courseId);  // admin act-as: materials are view-only
 
   // Which documents have a per-document concept graph (mapping 1) → material_version_id -> concept_count.
   const { data: docGraphData } = useQuery({
@@ -309,7 +321,7 @@ export function MaterialsTab({ materials, courseId, courseName, syllabus, queryC
     return (
     <div key={mvid || i} className="flex items-center gap-4 px-5 py-3">
       {/* Reorder — up/down buttons (no drag-and-drop dependency) */}
-      <div className="flex flex-col -my-1">
+      <div className={`flex flex-col -my-1 ${actAs ? 'hidden' : ''}`}>
         <button onClick={() => moveMaterial(i, -1)} disabled={i === 0} title="Move up"
           aria-label={`Move ${name} up`}
           className="p-0.5 text-gray-400 hover:text-gray-700 disabled:opacity-25 disabled:cursor-not-allowed rounded transition-colors">
@@ -367,10 +379,12 @@ export function MaterialsTab({ materials, courseId, courseName, syllabus, queryC
       >
         <Eye className="w-4 h-4" />
       </button>
-      <OverflowMenu
-        label="Material actions"
-        actions={[{ label: 'Delete material', onSelect: () => handleDelete(mvid), icon: Trash2, danger: true }]}
-      />
+      {!actAs && (
+        <OverflowMenu
+          label="Material actions"
+          actions={[{ label: 'Delete material', onSelect: () => handleDelete(mvid), icon: Trash2, danger: true }]}
+        />
+      )}
     </div>
     );
   };
@@ -396,36 +410,40 @@ export function MaterialsTab({ materials, courseId, courseName, syllabus, queryC
           >
             <Eye className="w-4 h-4" /> View
           </button>
-        ) : (
+        ) : !actAs ? (
           <Link
             to={`/professor/upload?syllabus=1&course=${encodeURIComponent(courseName)}&courseId=${courseId}`}
             className="inline-flex items-center gap-1.5 text-sm text-blue-600 hover:underline shrink-0"
           >
             <Upload className="w-4 h-4" /> Upload syllabus
           </Link>
-        )}
+        ) : null}
       </div>
 
-      <div className="flex justify-end">
-        <Link
-          to={`/professor/upload?course=${encodeURIComponent(courseName)}&courseId=${courseId}`}
-          className="inline-flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 transition-colors"
-        >
-          <Upload className="w-4 h-4" />
-          Upload Material
-        </Link>
-      </div>
+      {!actAs && (
+        <div className="flex justify-end">
+          <Link
+            to={`/professor/upload?course=${encodeURIComponent(courseName)}&courseId=${courseId}`}
+            className="inline-flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 transition-colors"
+          >
+            <Upload className="w-4 h-4" />
+            Upload Material
+          </Link>
+        </div>
+      )}
       {listedMaterials.length === 0 ? (
         <div className="bg-white rounded-xl border border-gray-200 p-8 text-center">
           <FileText className="w-8 h-8 text-gray-300 mx-auto mb-3" />
           <p className="text-sm text-gray-500">No materials uploaded yet</p>
           <p className="text-xs text-gray-400 mt-1 mb-4">Upload course materials to build the concept graph that questions come from.</p>
-          <Link
-            to={`/professor/upload?course=${encodeURIComponent(courseName)}&courseId=${courseId}`}
-            className="inline-flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 transition-colors"
-          >
-            <Upload className="w-4 h-4" /> Upload materials
-          </Link>
+          {!actAs && (
+            <Link
+              to={`/professor/upload?course=${encodeURIComponent(courseName)}&courseId=${courseId}`}
+              className="inline-flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 transition-colors"
+            >
+              <Upload className="w-4 h-4" /> Upload materials
+            </Link>
+          )}
         </div>
       ) : (
         <div className="bg-white rounded-xl border border-gray-200">
@@ -473,6 +491,7 @@ export function MaterialsTab({ materials, courseId, courseName, syllabus, queryC
 function GraphTab({ courseId }: { courseId: string }) {
   const queryClient = useQueryClient();
   const toast = useToast();
+  const actAs = isActAs(courseId);  // admin act-as: graph is view-only (no rebuild/edit)
   const { data: graphData, isLoading } = useQuery({
     queryKey: ['course-graph', courseId],
     queryFn: () => get<any>(`/api/courses/${courseId}/graph`),
@@ -601,13 +620,15 @@ function GraphTab({ courseId }: { courseId: string }) {
                 if these concepts still look wrong, rebuild manually.
               </p>
             </div>
-            <button
-              onClick={() => rebuildMutation.mutate()}
-              disabled={rebuildMutation.isPending}
-              className="flex-shrink-0 px-3 py-1.5 bg-amber-600 text-white rounded-lg text-xs font-medium hover:bg-amber-700 disabled:opacity-50"
-            >
-              {rebuildMutation.isPending ? 'Rebuilding...' : 'Rebuild now'}
-            </button>
+            {!actAs && (
+              <button
+                onClick={() => rebuildMutation.mutate()}
+                disabled={rebuildMutation.isPending}
+                className="flex-shrink-0 px-3 py-1.5 bg-amber-600 text-white rounded-lg text-xs font-medium hover:bg-amber-700 disabled:opacity-50"
+              >
+                {rebuildMutation.isPending ? 'Rebuilding...' : 'Rebuild now'}
+              </button>
+            )}
           </div>
         )}
 
@@ -656,18 +677,21 @@ function GraphTab({ courseId }: { courseId: string }) {
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={3} d="M5 13l4 4L19 7" />
                 </svg>
                 {c.label}
-                <button
-                  onClick={() => removeConcept(c.id)}
-                  className="ml-0.5 hover:bg-blue-700 rounded-full w-4 h-4 flex items-center justify-center text-white/80 hover:text-white transition-colors"
-                  title="Remove concept"
-                >
-                  &times;
-                </button>
+                {!actAs && (
+                  <button
+                    onClick={() => removeConcept(c.id)}
+                    className="ml-0.5 hover:bg-blue-700 rounded-full w-4 h-4 flex items-center justify-center text-white/80 hover:text-white transition-colors"
+                    title="Remove concept"
+                  >
+                    &times;
+                  </button>
+                )}
               </span>
             ))}
           </div>
 
           {/* Add a concept input */}
+          {!actAs && (
           <div className="flex gap-2 mt-4">
             <input
               type="text"
@@ -685,8 +709,10 @@ function GraphTab({ courseId }: { courseId: string }) {
               + Add
             </button>
           </div>
+          )}
 
           {/* Count footer + Save */}
+          {!actAs && (
           <div className="mt-4 pt-3 border-t border-gray-100 flex items-center justify-between gap-3">
             <p className="text-xs text-gray-500">{concepts.length} concept{concepts.length === 1 ? '' : 's'} selected</p>
             <div className="flex items-center gap-3">
@@ -707,6 +733,7 @@ function GraphTab({ courseId }: { courseId: string }) {
               </button>
             </div>
           </div>
+          )}
         </div>
         )}
 
@@ -721,6 +748,7 @@ function GraphTab({ courseId }: { courseId: string }) {
       <p className="text-sm text-gray-500 max-w-md mx-auto">
         The concept graph builds automatically after you upload materials. If you've already added materials, you can build it now.
       </p>
+      {!actAs && (
       <button
         onClick={() => rebuildMutation.mutate()}
         disabled={rebuildMutation.isPending}
@@ -730,6 +758,7 @@ function GraphTab({ courseId }: { courseId: string }) {
           ? <><Loader2 className="w-4 h-4 animate-spin" /> Building…</>
           : <><Network className="w-4 h-4" /> Build concept graph</>}
       </button>
+      )}
     </div>
   );
 }
@@ -740,6 +769,7 @@ function AssignmentsTab({ assignments, courseId, courseName, materials, syllabus
   queryClient: ReturnType<typeof useQueryClient>;
 }) {
   const toast = useToast();
+  const actAs = isActAs(courseId);  // admin act-as: no create/edit/close/delete
 
   const handleClose = async (assignmentId: string) => {
     if (!confirm('Close this assignment? Students will no longer be able to start new exams.')) return;
@@ -785,13 +815,15 @@ function AssignmentsTab({ assignments, courseId, courseName, materials, syllabus
             <span className="inline-flex items-center justify-center w-6 h-6 rounded-full bg-blue-600 text-white text-xs font-bold">2</span>
             <h2 className="text-sm font-semibold text-gray-900">Create an assignment</h2>
           </div>
-          <Link
-            to={`/professor/assignments/new?course=${courseId}`}
-            className="inline-flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 transition-colors"
-          >
-            <ClipboardList className="w-4 h-4" />
-            Create Assignment
-          </Link>
+          {!actAs && (
+            <Link
+              to={`/professor/assignments/new?course=${courseId}`}
+              className="inline-flex items-center gap-2 px-4 py-2 bg-blue-600 text-white rounded-lg text-sm font-medium hover:bg-blue-700 transition-colors"
+            >
+              <ClipboardList className="w-4 h-4" />
+              Create Assignment
+            </Link>
+          )}
         </div>
       {assignments.length === 0 ? (
         <div className="bg-white rounded-xl border border-gray-200 p-8 text-center">
@@ -814,7 +846,7 @@ function AssignmentsTab({ assignments, courseId, courseName, materials, syllabus
               <StatusBadge status={a.status || 'active'} />
               {/* Draft assignments were started but never published — the primary
                   action is to resume editing them, not to preview/grade. */}
-              {a.status === 'draft' && (
+              {a.status === 'draft' && !actAs && (
                 <Link
                   to={`/professor/assignments/new?course=${courseId}&draft=${a.assignment_id || a.id}`}
                   className="inline-flex items-center gap-1 text-xs px-3 py-1 bg-blue-600 text-white rounded-lg hover:bg-blue-700 transition-colors"
@@ -844,15 +876,17 @@ function AssignmentsTab({ assignments, courseId, courseName, materials, syllabus
                   View Grades
                 </Link>
               )}
-              <OverflowMenu
-                label="Assignment actions"
-                actions={[
-                  ...(a.status === 'active'
-                    ? [{ label: 'Close assignment', onSelect: () => handleClose(a.assignment_id || a.id), icon: XCircle }]
-                    : []),
-                  { label: 'Delete assignment', onSelect: () => handleDelete(a.assignment_id || a.id), icon: Trash2, danger: true },
-                ]}
-              />
+              {!actAs && (
+                <OverflowMenu
+                  label="Assignment actions"
+                  actions={[
+                    ...(a.status === 'active'
+                      ? [{ label: 'Close assignment', onSelect: () => handleClose(a.assignment_id || a.id), icon: XCircle }]
+                      : []),
+                    { label: 'Delete assignment', onSelect: () => handleDelete(a.assignment_id || a.id), icon: Trash2, danger: true },
+                  ]}
+                />
+              )}
             </div>
           ))}
         </div>
@@ -875,6 +909,8 @@ function StudentsTab({ courseId }: { courseId: string }) {
   const [csvNote, setCsvNote] = useState('');
   const [dropping, setDropping] = useState<string | null>(null);
   const [resetting, setResetting] = useState<string | null>(null);
+  const [linking, setLinking] = useState<string | null>(null);
+  const actAs = isActAs(courseId);  // admin act-as: roster is view-only
   const queryClient = useQueryClient();
   const toast = useToast();
 
@@ -897,6 +933,23 @@ function StudentsTab({ courseId }: { courseId: string }) {
       toast.error(`Could not remove ${email}. Please try again.`);
     } finally {
       setDropping(null);
+    }
+  };
+
+  // Mint a credential-free join link and copy it to the clipboard to share with the
+  // student — one click, no password, lands straight in the first check (S-E-1.1).
+  const handleJoinLink = async (email: string) => {
+    setLinking(email);
+    setErrors([]);
+    try {
+      const res = await createJoinLink(courseId, email);
+      await navigator.clipboard?.writeText(res.url);
+      toast.success(`Join link for ${email} copied to clipboard`);
+    } catch {
+      setErrors((e) => [...e, `Could not create a join link for ${email}.`]);
+      toast.error(`Could not create a join link for ${email}.`);
+    } finally {
+      setLinking(null);
     }
   };
 
@@ -993,6 +1046,7 @@ function StudentsTab({ courseId }: { courseId: string }) {
 
   return (
     <div className="space-y-4">
+      {!actAs && (
       <div className="bg-white rounded-xl border border-gray-200 p-5 space-y-3">
         <div>
           <h3 className="text-sm font-medium text-gray-700">Add Students</h3>
@@ -1035,6 +1089,7 @@ function StudentsTab({ courseId }: { courseId: string }) {
         </div>
         {csvNote && <p className="text-xs text-gray-500">{csvNote}</p>}
       </div>
+      )}
 
       {errors.length > 0 && (
         <div className="p-3 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700 space-y-1">
@@ -1049,6 +1104,17 @@ function StudentsTab({ courseId }: { courseId: string }) {
             {enrolled.map((s) => (
               <div key={s.email} className="flex items-center gap-3 py-2">
                 <span className="flex-1 min-w-0 truncate text-sm text-gray-900">{s.email}</span>
+                {!actAs && (
+                <button
+                  onClick={() => handleJoinLink(s.email)}
+                  disabled={linking === s.email}
+                  className="p-1.5 text-navy hover:bg-navy/5 rounded transition-colors disabled:opacity-50"
+                  title="Copy a one-click join link (no password) to share with this student"
+                >
+                  {linking === s.email ? <Loader2 className="w-4 h-4 animate-spin" /> : <Link2 className="w-4 h-4" />}
+                </button>
+                )}
+                {!actAs && (
                 <button
                   onClick={() => handleReset(s.email)}
                   disabled={resetting === s.email}
@@ -1057,6 +1123,8 @@ function StudentsTab({ courseId }: { courseId: string }) {
                 >
                   {resetting === s.email ? <Loader2 className="w-4 h-4 animate-spin" /> : <KeyRound className="w-4 h-4" />}
                 </button>
+                )}
+                {!actAs && (
                 <button
                   onClick={() => handleDrop(s.email)}
                   disabled={dropping === s.email}
@@ -1065,6 +1133,7 @@ function StudentsTab({ courseId }: { courseId: string }) {
                 >
                   {dropping === s.email ? <Loader2 className="w-4 h-4 animate-spin" /> : <Trash2 className="w-4 h-4" />}
                 </button>
+                )}
               </div>
             ))}
           </div>
@@ -1123,11 +1192,147 @@ const ASPECT_COLOR: Record<string, string> = {
   recall: 'bg-blue-500', application: 'bg-purple-500', depth: 'bg-amber-500', authenticity: 'bg-green-500',
 };
 
+// Gap note for a weak sub-topic (P-P-2.1): likely cause + evidence, fetched lazily
+// when the topic's drill is open. Isolated so each weak topic fetches its own note.
+function GapNotePanel({ courseId, conceptId }: { courseId: string; conceptId: string }) {
+  const { data: note, isLoading } = useQuery({
+    queryKey: ['gap-note', courseId, conceptId],
+    queryFn: () => getGapNote(courseId, conceptId),
+    enabled: !!courseId && !!conceptId,
+    staleTime: 5 * 60 * 1000,
+  });
+
+  if (isLoading) {
+    return <p className="text-xs text-gray-400 py-2 mt-2 border-t border-gray-100">Analyzing the gap…</p>;
+  }
+  if (!note) return null;
+
+  return (
+    <div className="mt-3 pt-3 border-t border-gray-100">
+      <p className="text-[11px] uppercase tracking-wide text-rose-400 mb-1">Gap note — likely cause</p>
+      <p className="text-sm text-gray-800 font-medium mb-2">{note.headline}</p>
+
+      {note.prereq_causes.length > 0 && (
+        <div className="mb-2">
+          <p className="text-[11px] text-gray-400 mb-1">Weak prerequisites</p>
+          <ul className="flex flex-wrap gap-1.5">
+            {note.prereq_causes.map((p) => (
+              <li key={p.label} className="inline-flex items-center gap-1 rounded-full bg-rose-50 border border-rose-100 px-2 py-0.5 text-[11px] text-rose-700">
+                {p.label} <span className="text-rose-400">{_pct(p.mastery)}</span>
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
+      {note.error_clusters.length > 0 ? (
+        <div className="space-y-2">
+          <p className="text-[11px] text-gray-400">Recurring reasoning errors</p>
+          {note.error_clusters.slice(0, 3).map((c) => (
+            <div key={c.cause} className="rounded-lg bg-gray-50 border border-gray-100 px-3 py-2">
+              <div className="flex items-center justify-between">
+                <span className="text-xs font-medium text-gray-800">{c.cause}</span>
+                <span className="text-[11px] text-gray-500 tabular-nums">{c.students} student{c.students === 1 ? '' : 's'}</span>
+              </div>
+              {c.evidence.length > 0 && (
+                <ul className="mt-1 space-y-1">
+                  {c.evidence.map((ex, i) => (
+                    <li key={i} className="text-[11px] text-gray-500 italic border-l-2 border-gray-200 pl-2">“{ex}”</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          ))}
+        </div>
+      ) : note.clustering_unavailable ? (
+        <p className="text-[11px] text-gray-400 italic">Error analysis unavailable right now — prerequisite trace shown above.</p>
+      ) : note.prereq_causes.length === 0 ? (
+        <p className="text-[11px] text-gray-400 italic">No single cause stands out yet ({note.evidence_count} weak response{note.evidence_count === 1 ? '' : 's'} examined).</p>
+      ) : null}
+    </div>
+  );
+}
+
+// Participation pull (T-I-1.1): unique starters / completers / repeat users,
+// separable per check and over time. Shown above the practice-test analytics.
+function ParticipationPanel({ courseId }: { courseId: string }) {
+  const { data } = useQuery({
+    queryKey: ['course-participation', courseId],
+    queryFn: () => getCourseParticipation(courseId),
+    enabled: !!courseId,
+  });
+  if (!data || data.totals.checks === 0) return null;
+  const t = data.totals;
+  return (
+    <div className="bg-white rounded-xl border border-gray-200 p-5 mb-4">
+      <div className="flex items-baseline justify-between mb-3">
+        <h3 className="text-sm font-semibold text-gray-900">Participation</h3>
+        <span className="text-xs text-gray-500 tabular-nums">
+          {t.unique_students} student{t.unique_students === 1 ? '' : 's'} ·{' '}
+          {t.returning_students} returning across checks
+        </span>
+      </div>
+      <div className="overflow-x-auto">
+        <table className="w-full text-sm">
+          <thead>
+            <tr className="text-left text-xs text-gray-500 border-b border-gray-100">
+              <th className="py-1.5 pr-3 font-medium">Check</th>
+              <th className="py-1.5 px-3 font-medium text-right">Started</th>
+              <th className="py-1.5 px-3 font-medium text-right">Completed</th>
+              <th className="py-1.5 px-3 font-medium text-right">Completion</th>
+              <th className="py-1.5 pl-3 font-medium text-right" title="Students who started this check more than once">Repeat</th>
+            </tr>
+          </thead>
+          <tbody>
+            {data.checks.map((c) => (
+              <tr key={c.assignment_id} className="border-b border-gray-50 last:border-0">
+                <td className="py-1.5 pr-3 text-gray-900">{c.assignment_title || 'Untitled check'}</td>
+                <td className="py-1.5 px-3 text-right tabular-nums text-gray-700">{c.starters}</td>
+                <td className="py-1.5 px-3 text-right tabular-nums text-gray-700">{c.completers}</td>
+                <td className="py-1.5 px-3 text-right tabular-nums text-gray-700">{Math.round(c.completion_rate * 100)}%</td>
+                <td className="py-1.5 pl-3 text-right tabular-nums text-gray-700">{c.repeat}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
 function PerformanceTab({ courseId }: { courseId: string }) {
+  const actAs = isActAs(courseId);  // admin act-as: analytics are view-only (no flagging)
   const { data, isLoading } = useQuery({
     queryKey: ['course-performance', courseId],
     queryFn: () => getCoursePerformance(courseId),
     enabled: !!courseId,
+  });
+  // Drill-down: clicking a topic reveals its mastery across modules (P-P-1.4).
+  const [drillTopic, setDrillTopic] = useState<string | null>(null);
+  const { data: drill } = useQuery({
+    queryKey: ['course-drill', courseId],
+    queryFn: () => getCourseDrill(courseId),
+    enabled: !!courseId && drillTopic !== null,
+  });
+
+  // Topics flagged to revisit (P-P-4.1).
+  const queryClient = useQueryClient();
+  const toast = useToast();
+  const { data: flagData } = useQuery({
+    queryKey: ['course-flags', courseId],
+    queryFn: () => listFlags(courseId),
+    enabled: !!courseId,
+  });
+  const flags = flagData?.flags ?? [];
+  const flaggedIds = new Set(flags.map((f) => f.concept_id));
+  const flagMutation = useMutation({
+    mutationFn: (t: TopicStat) =>
+      createFlag(courseId, { concept_id: t.concept_id ?? t.label, label: t.label }),
+    onSuccess: (_res, t) => {
+      queryClient.invalidateQueries({ queryKey: ['course-flags', courseId] });
+      toast.success(`Flagged "${t.label}" to revisit`);
+    },
+    onError: () => toast.error('Could not flag this topic'),
   });
 
   if (isLoading) {
@@ -1154,6 +1359,56 @@ function PerformanceTab({ courseId }: { courseId: string }) {
         <h3 className="text-sm font-semibold text-gray-900">Class performance</h3>
         <span className="text-xs text-gray-500">Anonymized · n = {n} student{n === 1 ? '' : 's'}</span>
       </div>
+
+      {/* Participation warning + top gaps / class-even note (P-P-5.2 / 1.1 / 1.2) */}
+      {(() => {
+        const s = summarizeClassView(data);
+        return (
+          <>
+            {s.participationWarning && (
+              <div className="rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-xs text-amber-800">
+                {s.participationWarning}
+              </div>
+            )}
+            {s.even ? (
+              <div className="rounded-lg bg-blue-50 border border-blue-100 px-3 py-2 text-xs text-blue-800">
+                {s.evenMessage}
+              </div>
+            ) : s.gaps.length > 0 ? (
+              <div className="bg-white rounded-xl border border-gray-200 p-5">
+                <h4 className="text-xs font-bold uppercase tracking-wide text-gray-400 mb-2">Top gaps to discuss</h4>
+                <ol className="space-y-1">
+                  {s.gaps.map((t) => (
+                    <li key={t.label} className="flex items-center justify-between text-sm">
+                      <span className="text-gray-800">{t.label}</span>
+                      <span className="text-xs text-rose-600">{_pct(t.pct_mastered ?? 0)} mastered</span>
+                    </li>
+                  ))}
+                </ol>
+              </div>
+            ) : null}
+          </>
+        );
+      })()}
+
+      {/* Flagged to revisit (P-P-4.1) */}
+      {flags.length > 0 && (
+        <div className="bg-white rounded-xl border border-amber-200 p-5">
+          <h4 className="text-xs font-bold uppercase tracking-wide text-amber-600 mb-2 flex items-center gap-1.5">
+            <Flag className="w-3.5 h-3.5" fill="currentColor" /> Flagged to revisit
+          </h4>
+          <ul className="flex flex-wrap gap-2">
+            {flags.map((f) => (
+              <li key={f.flag_id} className="inline-flex items-center gap-1.5 rounded-full bg-amber-50 border border-amber-200 px-3 py-1 text-xs text-amber-800">
+                {f.label ?? f.concept_id}
+              </li>
+            ))}
+          </ul>
+          <p className="text-[11px] text-gray-400 mt-2">
+            These carry over to the GSI section view once that role ships.
+          </p>
+        </div>
+      )}
 
       {/* Cognitive aspects */}
       <div className="bg-white rounded-xl border border-gray-200 p-5">
@@ -1215,20 +1470,77 @@ function PerformanceTab({ courseId }: { courseId: string }) {
               <div className="space-y-3">
                 {data.topics.map((t) => {
                   const b = bandOf(t);
+                  const open = drillTopic === t.label;
+                  const sub = drill?.subtopics.find((s) => s.label === t.label);
+                  const flagged = flaggedIds.has(t.concept_id ?? t.label);
                   return (
-                    <div key={t.label} className="flex items-center gap-3">
-                      <span className="text-sm text-gray-700 w-44 flex-shrink-0 truncate" title={t.label}>{t.label}</span>
-                      <div className="flex-1 h-2.5 bg-gray-100 rounded-full overflow-hidden relative">
-                        <div className="absolute inset-y-0 left-0 rounded-full bg-gray-300" style={{ width: _pct(t.pct_named ?? t.pct_students) }} />
-                        <div className={`absolute inset-y-0 left-0 rounded-full ${fill[b]}`} style={{ width: _pct(t.pct_mastered ?? 0) }} />
-                      </div>
-                      {t.low_evidence ? (
-                        <span className="text-[11px] text-gray-400 w-28 text-right italic" title={`only ${t.n_attempted} response(s)`}>not enough evidence</span>
-                      ) : (
-                        <span className="text-xs font-mono w-28 text-right tabular-nums">
-                          <span className={`${textc[b]} font-semibold`}>{_pct(t.pct_mastered ?? 0)}</span>
-                          <span className="text-gray-400"> / {_pct(t.pct_named ?? t.pct_students)}</span>
+                    <div key={t.label}>
+                     <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setDrillTopic(open ? null : t.label)}
+                        title="Show mastery across modules"
+                        className="flex-1 min-w-0 flex items-center gap-3 text-left rounded px-1 py-0.5 hover:bg-gray-50"
+                      >
+                        <span className="text-sm text-gray-700 w-44 flex-shrink-0 truncate flex items-center gap-1">
+                          {open ? <ChevronDown className="w-3 h-3 text-gray-400" /> : <ChevronRight className="w-3 h-3 text-gray-300" />}
+                          <span className="truncate" title={t.label}>{t.label}</span>
                         </span>
+                        <div className="flex-1 h-2.5 bg-gray-100 rounded-full overflow-hidden relative">
+                          <div className="absolute inset-y-0 left-0 rounded-full bg-gray-300" style={{ width: _pct(t.pct_named ?? t.pct_students) }} />
+                          <div className={`absolute inset-y-0 left-0 rounded-full ${fill[b]}`} style={{ width: _pct(t.pct_mastered ?? 0) }} />
+                        </div>
+                        {t.low_evidence ? (
+                          <span className="text-[11px] text-gray-400 w-28 text-right italic" title={`only ${t.n_attempted} response(s)`}>not enough evidence</span>
+                        ) : (
+                          <span className="text-xs font-mono w-28 text-right tabular-nums">
+                            <span className={`${textc[b]} font-semibold`}>{_pct(t.pct_mastered ?? 0)}</span>
+                            <span className="text-gray-400"> / {_pct(t.pct_named ?? t.pct_students)}</span>
+                          </span>
+                        )}
+                      </button>
+                      {!actAs && (
+                      <button
+                        type="button"
+                        disabled={flagged || flagMutation.isPending}
+                        onClick={() => flagMutation.mutate(t)}
+                        title={flagged ? 'Already flagged to revisit' : 'Flag this topic to revisit'}
+                        aria-label={flagged ? `${t.label} flagged to revisit` : `Flag ${t.label} to revisit`}
+                        className={`flex-shrink-0 p-1 rounded hover:bg-gray-100 ${flagged ? 'text-amber-500 cursor-default' : 'text-gray-300 hover:text-amber-500'}`}
+                      >
+                        <Flag className="w-3.5 h-3.5" fill={flagged ? 'currentColor' : 'none'} />
+                      </button>
+                      )}
+                     </div>
+                      {open && (
+                        <div className="mt-1 ml-5 pl-3 border-l-2 border-gray-100">
+                          {!drill ? (
+                            <p className="text-xs text-gray-400 py-1">Loading trend…</p>
+                          ) : !sub || sub.by_module.length === 0 ? (
+                            <p className="text-xs text-gray-400 py-1">No cross-module data for this topic yet.</p>
+                          ) : (
+                            <div className="py-1">
+                              <p className="text-[11px] uppercase tracking-wide text-gray-400 mb-2">Mastery across modules</p>
+                              <div className="flex items-end gap-2">
+                                {orderDrillSeries(sub, drill.modules).map((m) => {
+                                  const mb = m.pct_mastered >= 0.7 ? 'well_understood' : m.pct_mastered >= 0.4 ? 'developing' : 'needs_revision';
+                                  return (
+                                    <div key={m.module} className="flex flex-col items-center gap-1 w-16">
+                                      <div className="w-full h-16 bg-gray-100 rounded flex items-end overflow-hidden" title={`${_pct(m.pct_mastered)} mastered · n=${m.n_students}`}>
+                                        <div className={`w-full ${fill[mb]}`} style={{ height: _pct(m.pct_mastered) }} />
+                                      </div>
+                                      <span className="text-[10px] text-gray-500 truncate w-full text-center" title={m.module}>{m.module}</span>
+                                      <span className="text-[10px] font-mono text-gray-600">{_pct(m.pct_mastered)}</span>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            </div>
+                          )}
+                          {b === 'needs_revision' && !t.low_evidence && (
+                            <GapNotePanel courseId={courseId} conceptId={t.concept_id ?? t.label} />
+                          )}
+                        </div>
                       )}
                     </div>
                   );

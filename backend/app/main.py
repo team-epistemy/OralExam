@@ -220,6 +220,33 @@ def migrate() -> None:
             print(f"applying {migration_031.name} ...")
             cur.execute(migration_031.read_text())
 
+        # Our payoff/scheduler migrations, renumbered to 032–034 to sit after the
+        # co-instructors line's 030/031 (avoids the filename clash).
+
+        # Always apply migration_032 (topic_flag table, P-P-4.1; idempotent)
+        migration_032 = db_dir / "migration_032_topic_flag.sql"
+        if migration_032.exists():
+            print(f"applying {migration_032.name} ...")
+            cur.execute(migration_032.read_text())
+
+        # Always apply migration_033 (assignment deadline digest cols, P-P-4.2; idempotent)
+        migration_033 = db_dir / "migration_033_deadline_digest.sql"
+        if migration_033.exists():
+            print(f"applying {migration_033.name} ...")
+            cur.execute(migration_033.read_text())
+
+        # Always apply migration_034 (scheduled_notice reminder ledger, S-C-3.3; idempotent)
+        migration_034 = db_dir / "migration_034_scheduled_notice.sql"
+        if migration_034.exists():
+            print(f"applying {migration_034.name} ...")
+            cur.execute(migration_034.read_text())
+
+        # Always apply migration_035 (join_link credential-free student links, S-E-1.1; idempotent)
+        migration_035 = db_dir / "migration_035_join_link.sql"
+        if migration_035.exists():
+            print(f"applying {migration_035.name} ...")
+            cur.execute(migration_035.read_text())
+
         # Epistemy+ pilot: recording manifest (exam_recording). Lives in the
         # epistemy_plus package; owner-run + grant + FORCE RLS. Idempotent.
         migration_epx_001 = (pathlib.Path(__file__).resolve().parent.parent.parent
@@ -326,12 +353,28 @@ def seed_cohort() -> None:
            topic_profile=topic_profile)
 
 
+def scheduler_tick() -> None:
+    """Run one deadline-scheduler tick headless (P-P-4.2 / S-C-3.2 / S-C-3.3).
+
+    The EventBridge Scheduler → ECS RunTask entry point. Does the same work as the
+    HTTP /internal/scheduler/tick endpoint, directly against the app DB — no shared
+    secret is needed because it runs inside the VPC as a one-off task, not over the
+    network. Idempotent; safe to run on any cadence."""
+    from datetime import datetime, timezone
+    from backend.app import factory
+    from backend.app.http_app import _run_scheduler_tick
+    settings = load_settings()
+    repo = factory.build_repo(settings)
+    summary = _run_scheduler_tick(repo, settings, datetime.now(timezone.utc))
+    print(f"scheduler-tick: {summary}")
+
+
 def main() -> None:
     """Dispatch on the first CLI argument."""
     command = sys.argv[1] if len(sys.argv) > 1 else "serve"
     {"serve": serve, "worker": worker, "migrate": migrate,
      "clean": clean, "bootstrap": bootstrap, "smoke": smoke,
-     "seed-cohort": seed_cohort}.get(command, serve)()
+     "seed-cohort": seed_cohort, "scheduler-tick": scheduler_tick}.get(command, serve)()
 
 
 if __name__ == "__main__":

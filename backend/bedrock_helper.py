@@ -15,6 +15,7 @@ from typing import Optional
 
 from backend.config import Settings
 from backend.constants import LLM_MODEL_ID
+from backend.observability import gen_ai_span, record_gen_ai_usage
 
 logger = logging.getLogger(__name__)
 
@@ -101,17 +102,26 @@ def call_bedrock(
     should degrade gracefully (e.g. to a stored bank) rather than surface an error.
     """
     anthropic_provider = getattr(settings, "llm_provider", "anthropic") == "anthropic"
+    effective_model = model or (
+        getattr(settings, "anthropic_model", "claude-sonnet-4-6") if anthropic_provider
+        else getattr(settings, "llm_model", LLM_MODEL_ID)
+    )
+    system = "anthropic" if anthropic_provider else "aws.bedrock"
     last_err: Optional[Exception] = None
     attempts = max(1, retries)
-    for attempt in range(attempts):
-        try:
-            if anthropic_provider:
-                return _call_anthropic(settings, system_prompt, user_message, max_tokens, timeout, model)
-            return _call_bedrock_converse(settings, system_prompt, user_message, max_tokens, temperature, timeout, model)
-        except (json.JSONDecodeError, ValueError) as exc:
-            last_err = exc
-            logger.warning("LLM JSON parse failed (attempt %d/%d): %s", attempt + 1, attempts, exc)
-    raise last_err  # exhausted retries
+    # One GenAI CLIENT span per logical call; JSON-reparse retries are events on
+    # it, and any exhausted-retry failure marks the span ERROR (OT-04).
+    with gen_ai_span(effective_model, system=system, max_tokens=max_tokens) as span:
+        for attempt in range(attempts):
+            try:
+                if anthropic_provider:
+                    return _call_anthropic(settings, system_prompt, user_message, max_tokens, timeout, model)
+                return _call_bedrock_converse(settings, system_prompt, user_message, max_tokens, temperature, timeout, model)
+            except (json.JSONDecodeError, ValueError) as exc:
+                last_err = exc
+                span.add_event("gen_ai.json_reparse", {"attempt": attempt + 1})
+                logger.warning("LLM JSON parse failed (attempt %d/%d): %s", attempt + 1, attempts, exc)
+        raise last_err  # exhausted retries
 
 
 def _call_anthropic(
@@ -129,6 +139,12 @@ def _call_anthropic(
         system=system_prompt,
         messages=[{"role": "user", "content": user_message}],
     )
+    usage = getattr(message, "usage", None)
+    record_gen_ai_usage(
+        input_tokens=getattr(usage, "input_tokens", None),
+        output_tokens=getattr(usage, "output_tokens", None),
+        finish_reasons=[message.stop_reason] if getattr(message, "stop_reason", None) else None,
+    )
     raw = "".join(b.text for b in message.content if b.type == "text").strip()
     return parse_llm_json(raw)
 
@@ -145,6 +161,12 @@ def _call_bedrock_converse(
         system=[{"text": system_prompt}],
         messages=[{"role": "user", "content": [{"text": user_message}]}],
         inferenceConfig={"maxTokens": max_tokens, "temperature": temperature},
+    )
+    usage = response.get("usage", {})
+    record_gen_ai_usage(
+        input_tokens=usage.get("inputTokens"),
+        output_tokens=usage.get("outputTokens"),
+        finish_reasons=[response["stopReason"]] if response.get("stopReason") else None,
     )
     raw = response["output"]["message"]["content"][0]["text"].strip()
     return parse_llm_json(raw)

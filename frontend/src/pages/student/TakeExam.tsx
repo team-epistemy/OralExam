@@ -1,7 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { useMutation } from '@tanstack/react-query';
-import { Send, Loader2, CheckCircle, ChevronLeft, ChevronRight, Clock, Mic, Volume2, VolumeX, BookOpen, MessageSquare, ShieldAlert } from 'lucide-react';
+import { Send, Loader2, CheckCircle, ChevronLeft, ChevronRight, Clock, Mic, Volume2, VolumeX, BookOpen, MessageSquare, AlertTriangle, ShieldAlert } from 'lucide-react';
 import { downloadTranscriptPdf, examTranscript } from '../../transcript';
 import { typeNoun, typeNounLower } from '../../assignmentType';
 import { startExamSession, submitAnswer, getSessionStatus, completeSession, getAssignmentCase, publishAssignment, discardDraft, getAnswerAudioUrl, uploadAnswerAudio, recordIntegrityEvent, type IntegrityEvent } from '../../api/exam';
@@ -797,9 +797,29 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
         edsComponents: null,
         feedback: '',
       }));
+      // Cross-device resume (S-C-3.1): the backend returns the SAME active session
+      // if one is already in progress. Rehydrate answered turns from the server so a
+      // student resuming on another device picks up at the last prompt with nothing
+      // lost — localStorage (per-device) is no longer the only resume path.
+      let qd = initialQData;
+      let startCurrent = 0;
+      if (!preview && !isDemo) {
+        try {
+          const status = await getSessionStatus(res.session_id);
+          const answered = new Set(status.turns.filter((t) => t.answered).map((t) => t.index));
+          if (answered.size > 0) {
+            qd = initialQData.map((d, i) => answered.has(i)
+              ? { ...d, attempts: 1, attempted: true, done: true,
+                  feedback: 'Answered earlier — your response was saved.' }
+              : d);
+            startCurrent = Math.min(status.current_turn ?? 0, initialQData.length - 1);
+          }
+        } catch { /* no prior progress reachable — start fresh */ }
+      }
       setSessionId(res.session_id);
       setQuestions(res.questions);
-      setQData(initialQData);
+      setQData(qd);
+      setCurrent(startCurrent);
       setGraphNodes([]); setGraphEdges([]); setLitNodes([]); setLitEdges([]);
       setStartTime(now);
       setDurationMinutes(dur);
@@ -809,8 +829,8 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
         version: EXAM_STATE_VERSION,
         sessionId: res.session_id,
         questions: res.questions,
-        qData: initialQData,
-        current: 0,
+        qData: qd,
+        current: startCurrent,
         startTime: now,
         durationMinutes: dur,
       });
@@ -874,32 +894,63 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
     if (!ok) setPersistWarning(true);
   }, [assignmentId, sessionId, questions, qData, current, phase, startTime, durationMinutes, preview]);
 
+  // When the student leaves the exam tab and comes back, we block the exam behind
+  // a notice until they acknowledge (S-C-4.1). awayCountRef tracks how many times.
+  const [showAwayNotice, setShowAwayNotice] = useState(false);
+  const awayCountRef = useRef(0);
+  // Recording-consent gate on the first screen (S-E-2.1): the student must
+  // acknowledge the disclosure before the check can start.
+  const [consented, setConsented] = useState(false);
+
   // ── Exam integrity logging (detect-and-flag) ───────────────────────────────
   // Authenticated exams only, during the attempt: report tab switches, window
-  // blur, paste/copy, context-menu, and fullscreen-exit so the professor can see
-  // them in GradeView. Detection only — a browser can't block other apps — and
-  // non-punitive. Each event type is throttled so a flurry counts once.
+  // blur, paste/copy, context-menu, fullscreen-exit, and off-portal navigation so
+  // the professor can see them in GradeView. Detection only — a browser can't stop
+  // other apps — and non-punitive. Each event type is throttled so a flurry counts
+  // once. On returning from a tab-switch we also notify the student and block the
+  // exam behind an overlay until they acknowledge (S-C-4.1).
   useEffect(() => {
     if (preview || isDemo || !sessionId || phase !== 'taking') return;
     const last: Record<string, number> = {};
-    const report = (event: IntegrityEvent) => {
+    const report = (event: IntegrityEvent, detail?: string) => {
       const now = Date.now();
       if (last[event] && now - last[event] < 2000) return;   // throttle per type
       last[event] = now;
-      void recordIntegrityEvent(sessionId, event).catch(() => {});
+      void recordIntegrityEvent(sessionId, event, detail).catch(() => {});
     };
-    const onVis = () => { if (document.hidden) report('tab_hidden'); };
+    let wasHidden = false;
+    const onVis = () => {
+      if (document.hidden) {
+        wasHidden = true;
+        report('tab_hidden');
+      } else if (wasHidden) {
+        wasHidden = false;
+        awayCountRef.current += 1;
+        setShowAwayNotice(true);   // block the exam on return until acknowledged
+      }
+    };
     const onBlur = () => report('window_blur');
     const onPaste = () => report('paste');
     const onCopy = () => report('copy');
     const onCtx = () => report('context_menu');
     const onFs = () => { if (!document.fullscreenElement) report('fullscreen_exit'); };
+    // Off-portal navigation: capture clicks on links that leave this origin and log
+    // the destination where the browser exposes it (S-C-4.2).
+    const onClick = (e: MouseEvent) => {
+      const a = (e.target as HTMLElement | null)?.closest?.('a[href]') as HTMLAnchorElement | null;
+      if (!a) return;
+      try {
+        const url = new URL(a.href, window.location.href);
+        if (url.origin !== window.location.origin) report('navigate_away', url.href);
+      } catch { /* non-URL href — ignore */ }
+    };
     document.addEventListener('visibilitychange', onVis);
     window.addEventListener('blur', onBlur);
     document.addEventListener('paste', onPaste);
     document.addEventListener('copy', onCopy);
     document.addEventListener('contextmenu', onCtx);
     document.addEventListener('fullscreenchange', onFs);
+    document.addEventListener('click', onClick, true);
     return () => {
       document.removeEventListener('visibilitychange', onVis);
       window.removeEventListener('blur', onBlur);
@@ -907,6 +958,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
       document.removeEventListener('copy', onCopy);
       document.removeEventListener('contextmenu', onCtx);
       document.removeEventListener('fullscreenchange', onFs);
+      document.removeEventListener('click', onClick, true);
     };
   }, [preview, isDemo, sessionId, phase]);
 
@@ -1470,14 +1522,34 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
           </p>
         </div>
 
+        {/* What to expect + privacy disclosure and recording consent (S-E-2.1).
+            Skipped for a professor preview / demo dry-run. */}
+        {!preview && !isDemo && (
+        <div className="bg-white rounded-xl border border-border p-4 mb-4 text-sm text-ink-light">
+          <p className="text-xs font-semibold uppercase tracking-wide text-muted mb-2">What to expect</p>
+          <ul className="space-y-1.5 list-disc pl-5">
+            <li>This {typeNounLower(meta?.assignment_type)} is {isPractice ? 'practice — it is not graded' : 'part of your coursework'}; answer in your own words.</li>
+            <li>It takes about {mins ? `${mins} minute${mins === 1 ? '' : 's'}` : 'as long as you need (untimed)'}, across {qCount ?? 'a few'} question{qCount === 1 ? '' : 's'}.</li>
+            <li>Your instructor can see your responses, a transcript, and a mastery summary of your results (not shared with other students).</li>
+            <li>If you answer by voice, your audio is recorded and transcribed. Recordings and transcripts are stored securely for your instructor to review and retained for the course; you can always type instead.</li>
+          </ul>
+          <label className="flex items-start gap-2 mt-3 pt-3 border-t border-border cursor-pointer">
+            <input type="checkbox" checked={consented} onChange={(e) => setConsented(e.target.checked)}
+                   className="mt-0.5 h-4 w-4 rounded border-border text-navy focus:ring-navy" />
+            <span className="text-sm text-ink">I understand, and I consent to my voice answers being recorded and transcribed for this {typeNounLower(meta?.assignment_type)}.</span>
+          </label>
+        </div>
+        )}
+
         {error && (
           <div className="p-3 mb-4 bg-red-50 border border-red-200 rounded-lg text-sm text-red-700">{error}</div>
         )}
 
         <button
           onClick={beginExam}
-          disabled={starting}
-          className="w-full flex items-center justify-center gap-2 py-3 bg-navy text-white rounded-lg text-sm font-semibold hover:bg-navy-light disabled:opacity-50 transition-colors"
+          disabled={starting || (!consented && !preview && !isDemo)}
+          title={!consented && !preview && !isDemo ? 'Please acknowledge the notice above to begin' : undefined}
+          className="w-full flex items-center justify-center gap-2 py-3 bg-navy text-white rounded-lg text-sm font-semibold hover:bg-navy-light disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
         >
           {starting ? <><Loader2 className="w-4 h-4 animate-spin" /> Starting…</> : `Start ${typeLabel} →`}
         </button>
@@ -1702,6 +1774,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
 
   return (
     <div className="max-w-7xl mx-auto flex flex-col min-h-[80vh]">
+      {/* Lockdown-mode violation overlay (co-instructors): graded exams only. */}
       {lockViolation && (
         <div role="alertdialog" aria-modal="true" className="fixed inset-0 z-[100] bg-navy/95 flex items-center justify-center p-6">
           <div className="bg-white rounded-xl max-w-md w-full p-6 text-center shadow-xl">
@@ -1716,6 +1789,29 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
             </p>
             <button onClick={returnToExam} className="px-4 py-2 bg-navy text-white rounded-lg text-sm font-medium hover:bg-navy/90">
               Return to {typeLower}
+            </button>
+          </div>
+        </div>
+      )}
+      {/* Non-punitive "you left" notice (S-C-4.1): practice only — in graded exams
+          the lockdown overlay above supersedes it (!lockdown keeps them from stacking). */}
+      {showAwayNotice && !lockdown && !preview && !isDemo && (
+        <div className="fixed inset-0 z-50 bg-navy/80 backdrop-blur-sm flex items-center justify-center p-4"
+             role="alertdialog" aria-modal="true" aria-labelledby="away-title">
+          <div className="bg-white rounded-xl shadow-xl max-w-md w-full p-6 text-center">
+            <AlertTriangle className="w-10 h-10 text-amber-500 mx-auto mb-3" />
+            <h2 id="away-title" className="text-lg font-bold text-gray-900 mb-2">You left the exam</h2>
+            <p className="text-sm text-gray-600 mb-1">
+              Switching away from this tab during a check is recorded for your instructor.
+              Your answers are safe — please stay on this page until you finish.
+            </p>
+            {awayCountRef.current > 1 && (
+              <p className="text-xs text-amber-700 mb-1">This has happened {awayCountRef.current} times.</p>
+            )}
+            <button
+              onClick={() => setShowAwayNotice(false)}
+              className="mt-4 inline-flex items-center justify-center px-5 py-2 bg-navy text-white rounded-lg text-sm font-medium hover:bg-navy/90">
+              Return to exam
             </button>
           </div>
         </div>

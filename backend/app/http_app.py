@@ -5,6 +5,7 @@ TODO(prod): Extract route handlers into domain service classes to improve testab
 from __future__ import annotations
 
 import contextlib
+import functools
 import logging
 import os
 import re
@@ -21,6 +22,9 @@ from pydantic import BaseModel, Field
 from starlette.responses import StreamingResponse
 
 from backend.config import load_settings
+from backend.observability import (
+    SpanKind, add_journey_event, journey_span, set_journey_attributes,
+)
 from backend.constants import (
     MAX_CHUNKS_FOR_GRAPH, MAX_CHUNKS_FOR_GENERATION,
     MAX_QUESTION_COUNT, MAX_ANSWER_LENGTH, LLM_MAX_TOKENS_GENERATION,
@@ -38,6 +42,10 @@ from backend.graph.layout import neighbors as graph_neighbors
 from backend.questions.exam_builder import build_variants, assemble_questions
 from backend.app import factory, routes as R
 from backend.app.emails import parse_emails as _parse_emails
+from backend.app.emails import build_deadline_digest as _build_deadline_digest
+from backend.app.emails import build_reminder as _build_reminder
+from backend.app.scheduler import plan_deadline_actions as _plan_deadline_actions
+from backend.app.email_send import send_email as _send_email
 from backend.app.syllabus_parser import parse_syllabus as _parse_syllabus, normalize_date as _normalize_date
 from backend.app.syllabus_mapper import map_pdf_bytes_to_sessions as _map_pdf_to_sessions
 from backend.app.exam_questions import (
@@ -52,7 +60,11 @@ from backend.app.concept_graph import (
 )
 from backend.app.graph_curation import apply_curation
 from backend.app import question_sources as _qsrc
-from backend.app.performance import aggregate_performance
+from backend.app.performance import (aggregate_performance, session_summary, drill_subtopics,
+                                      participation_metrics)
+from backend.app.join_links import evaluate_join_link as _join_status
+from backend.app.session_token import mint as _mint_session
+from backend.app.gap_notes import prereq_trace as _prereq_trace, cluster_errors as _cluster_errors, compose_gap_note as _compose_gap_note, GAP_TARGET as _GAP_TARGET, upstream_concepts as _upstream_concepts
 from backend.db.postgres import PostgresRepository
 from backend.app import course_access as _ca
 
@@ -66,24 +78,27 @@ logger = logging.getLogger(__name__)
 # They raise AuthorizationError (-> 403 via _guard). A missing entity looks the
 # same as one the caller can't see (no existence leak).
 
-def _require_course_access(repo, caller, course_id) -> str:
+def _require_course_access(repo, caller, course_id, allow_admin: bool = False) -> str:
     """403 unless the caller is a member of `course_id`. Returns the course_id.
-    A malformed id is treated like an inaccessible course (403, not a DB 500)."""
+    A malformed id is treated like an inaccessible course (403, not a DB 500).
+    `allow_admin=True` lets a platform_admin through for act-as view/test (P-S-5.2);
+    OFF by default so destructive routes keep blocking admins."""
     import uuid as _uuid
     try:
         _uuid.UUID(str(course_id))
     except (TypeError, ValueError):
         raise AuthorizationError("course not found or not accessible")
     with repo.conn.cursor() as cur:
-        _ca.require_course_access(cur, caller, str(course_id))
+        _ca.require_course_access(cur, caller, str(course_id), allow_admin=allow_admin)
     return str(course_id)
 
 
-def _require_entity_access(repo, caller, kind: str, entity_id) -> str:
+def _require_entity_access(repo, caller, kind: str, entity_id, allow_admin: bool = False) -> str:
     """403 unless the caller is a member of the course owning the entity
-    (`kind` is a course_access._ENTITY_TABLES key). Returns its course_id."""
+    (`kind` is a course_access._ENTITY_TABLES key). Returns its course_id.
+    `allow_admin=True` opts into platform_admin act-as (P-S-5.2)."""
     with repo.conn.cursor() as cur:
-        return _ca.require_entity_access(cur, caller, kind, str(entity_id))
+        return _ca.require_entity_access(cur, caller, kind, str(entity_id), allow_admin=allow_admin)
 
 
 def _require_exam_session_access(repo, caller, session_id) -> str:
@@ -271,6 +286,7 @@ def _require_grade_access(repo, caller, grade_id) -> str:
 _PUBLIC_PATH_PREFIXES = (
     "/api/auth/config", "/api/auth/invitations/redeem",
     "/api/demo/",  # credential-free demo links; endpoints self-authenticate via token
+    "/api/join/",  # credential-free student join links (S-E-1.1); self-authenticate via token
     "/health", "/config", "/app", "/static",
     "/docs", "/openapi.json", "/redoc", "/favicon",
 )
@@ -1223,7 +1239,10 @@ def _install_auth_middleware(app: FastAPI, deps) -> None:
     """
     from starlette.concurrency import run_in_threadpool
     from backend.auth.token import TokenError
-    from backend.auth.identity import IdentityError
+    from backend.auth.identity import IdentityError, Identity
+    from backend.app.session_token import (looks_like_session_token,
+                                           verify as _verify_session, SessionTokenError)
+    import time as _time
 
     @app.middleware("http")
     async def enforce_auth(request, call_next):
@@ -1237,8 +1256,18 @@ def _install_auth_middleware(app: FastAPI, deps) -> None:
             return JSONResponse(status_code=401,
                 content={"detail": "Authentication required. Sign in again."})
         try:
-            identity = await run_in_threadpool(deps()["resolver"].resolve, token)
-        except (TokenError, IdentityError):
+            if looks_like_session_token(token):
+                # Credential-free student join session (S-E-1.1): verify our own HMAC
+                # signature — no Cognito, no DB. Role is baked in as 'student', so a
+                # join token can never reach a professor/admin route.
+                settings = deps()["settings"]
+                secret = settings.join_session_secret or settings.scheduler_secret
+                payload = _verify_session(token, secret, int(_time.time()))
+                identity = Identity(user_id=payload["email"], org_id=payload["org_id"],
+                                    role=payload["role"], status="active")
+            else:
+                identity = await run_in_threadpool(deps()["resolver"].resolve, token)
+        except (TokenError, IdentityError, SessionTokenError):
             return JSONResponse(status_code=401,
                 content={"detail": "Session expired or invalid. Sign in again."})
 
@@ -1258,6 +1287,13 @@ def _install_auth_middleware(app: FastAPI, deps) -> None:
 def create_app() -> FastAPI:
     """Build the FastAPI app with all module routes wired to real components."""
     app = FastAPI(title="Epistemy — Content Ingestion & Assessment Platform")
+
+    # OpenTelemetry (OT-00): install the provider, then auto-instrument the app and
+    # its outbound clients so every request is a trace with HTTP/DB/Bedrock child
+    # spans. Export only fires when OTEL_EXPORTER_OTLP_ENDPOINT is set.
+    from backend.observability import configure_tracing, instrument_app
+    configure_tracing()
+    instrument_app(app)
 
     settings = load_settings()
     deps = _lazy_deps(settings)
@@ -1397,6 +1433,15 @@ def _release_repo(deps_cache: dict, repo: PostgresRepository) -> None:
 # math, probe target). A demo bug can never touch a real exam/session/grade — demo
 # sessions use throwaway anonymous student ids and are practice-mode only.
 DEMO_URL_BASE = "https://www.epistemy.ai/app/demo/"
+# Student join links (S-E-1.1) land on the SPA /join/<token> route, which resolves
+# the link and drops the student straight into their first check — no sign-in.
+JOIN_URL_BASE = "https://www.epistemy.ai/app/join/"
+
+
+class JoinLinkCreateRequest(BaseModel):
+    """POST body: mint a credential-free join link for one enrolled student (S-E-1.1)."""
+    student_email: str
+    days: int = Field(default=14, ge=1, le=120)
 
 
 class DemoLinkCreateRequest(BaseModel):
@@ -1857,6 +1902,152 @@ def _register_demo(app: FastAPI, deps) -> None:
         return _with_demo(token, _fn)
 
 
+def _course_instructor_emails(cur, org_id: str, created_by: str) -> list:
+    """Best-effort instructor email(s) for a course's deadline digest. Resolves the
+    assignment's creator to an email via auth.app_user (cognito_sub or email). Returns
+    [] if unresolvable (the digest is then skipped, not mis-sent)."""
+    if not created_by:
+        return []
+    if "@" in created_by:
+        return [created_by]
+    try:
+        cur.execute("SELECT to_regclass('auth.app_user')")
+        if cur.fetchone()[0] is None:
+            return []
+        cur.execute(
+            "SELECT email FROM auth.app_user WHERE cognito_sub = %s AND org_id = %s::uuid "
+            "AND role IN ('professor','platform_admin')",
+            (created_by, org_id))
+        return [r[0] for r in cur.fetchall() if r[0]]
+    except Exception:
+        return []
+
+
+def _run_scheduler_tick(repo, settings, now) -> dict:
+    """IO core of the deadline-scheduler tick (P-P-4.2 / S-C-3.2 / S-C-3.3), shared by
+    the HTTP endpoint and the `scheduler-tick` CLI (EventBridge Scheduler → ECS
+    RunTask). `repo` is a tenant-capable repo; `now` is tz-aware UTC. Idempotent:
+    digests gate on deadline_notified_at, auto-submit on status, reminders on the
+    scheduled_notice ledger. The WHAT lives in the tested pure planner. Returns the
+    run summary. See docs/deadline-scheduler-design.md."""
+    summary = {"orgs": 0, "digests": 0, "auto_submits": 0, "reminders": 0}
+
+    with repo.conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('public.scheduled_notice')")
+        has_ledger = cur.fetchone()[0] is not None
+        cur.execute("SELECT org_id FROM org")
+        org_ids = [str(r[0]) for r in cur.fetchall()]
+
+    for org_id in org_ids:
+        with repo.conn.cursor() as cur:
+            cur.execute("SELECT set_config('app.org_id', %s, false)", (org_id,))
+            cur.execute("""SELECT assignment_id, course_id, deadline_at,
+                                  deadline_notified_at, created_by, title
+                           FROM assignment WHERE deadline_at IS NOT NULL""")
+            arows = cur.fetchall()
+            if not arows:
+                continue
+            aids = [str(r[0]) for r in arows]
+            emails_by_course: dict = {}
+            cur.execute("SELECT to_regclass('public.enrollment')")
+            if cur.fetchone()[0] is not None:
+                cur.execute("SELECT course_id, student_email FROM enrollment WHERE org_id = %s::uuid",
+                            (org_id,))
+                for cid, em in cur.fetchall():
+                    if em:
+                        emails_by_course.setdefault(str(cid), []).append(em)
+            cur.execute("""SELECT session_id, assignment_id FROM exam_session
+                           WHERE assignment_id = ANY(%s::uuid[]) AND status = 'active'
+                                 AND NOT is_preview""", (aids,))
+            active = [{"session_id": str(s), "assignment_id": str(a)} for s, a in cur.fetchall()]
+            # P-P-4.3: reminders only go to students who have NOT completed.
+            # student_id on exam_session is the student's (lowercased) email,
+            # which is the same identity as enrollment.student_email.
+            cur.execute("""SELECT assignment_id, lower(student_id) FROM exam_session
+                           WHERE assignment_id = ANY(%s::uuid[]) AND status = 'completed'
+                                 AND NOT is_preview""", (aids,))
+            completed_by_asg: dict = {}
+            for aid_c, em_c in cur.fetchall():
+                if em_c:
+                    completed_by_asg.setdefault(str(aid_c), set()).add(em_c)
+            sent = set()
+            if has_ledger:
+                cur.execute("""SELECT assignment_id, recipient, offset_key FROM scheduled_notice
+                               WHERE assignment_id = ANY(%s::uuid[])""", (aids,))
+                sent = {(str(a), r, k) for a, r, k in cur.fetchall()}
+
+        assignments = [{"id": str(r[0]), "course_id": str(r[1]), "deadline_at": r[2],
+                        "notified_at": r[3], "created_by": r[4], "title": r[5],
+                        "recipients": [e for e in emails_by_course.get(str(r[1]), [])
+                                       if (e or "").strip().lower()
+                                       not in completed_by_asg.get(str(r[0]), set())]}
+                       for r in arows]
+        amap = {a["id"]: a for a in assignments}
+        plan = _plan_deadline_actions(now, assignments, active, sent)
+        summary["orgs"] += 1
+
+        # Auto-submit (S-C-3.2) — no email needed; works as soon as a deadline passes.
+        if plan["auto_submits"]:
+            with repo.conn.cursor() as cur:
+                cur.execute("""UPDATE exam_session SET status = 'completed'
+                               WHERE session_id = ANY(%s::uuid[]) AND status = 'active'""",
+                            (plan["auto_submits"],))
+            repo.conn.commit()
+            summary["auto_submits"] += len(plan["auto_submits"])
+
+        # Reminders (S-C-3.3) — record in the ledger only once actually sent.
+        for rem in plan["reminders"]:
+            a = amap.get(rem["assignment_id"], {})
+            msg = _build_reminder(a.get("title") or "your check", rem["offset_key"])
+            res = _send_email(settings, rem["recipient"], msg["subject"], msg["body"])
+            if res.get("status") == "sent" and has_ledger:
+                with repo.conn.cursor() as cur:
+                    cur.execute("""INSERT INTO scheduled_notice
+                                   (assignment_id, recipient, offset_key, org_id)
+                                   VALUES (%s::uuid, %s, %s, %s::uuid)
+                                   ON CONFLICT DO NOTHING""",
+                                (rem["assignment_id"], rem["recipient"], rem["offset_key"], org_id))
+                repo.conn.commit()
+                summary["reminders"] += 1
+
+        # Instructor digest (P-P-4.2) — mark notified only once actually sent.
+        for aid in plan["digests"]:
+            a = amap[aid]
+            with repo.conn.cursor() as cur:
+                to = _course_instructor_emails(cur, org_id, a.get("created_by"))
+            if not to:
+                continue
+            digest = _query_assignment_digest(repo, org_id, a["course_id"], aid)
+            res = _send_email(settings, to, digest["subject"], digest["body"])
+            if res.get("status") == "sent":
+                with repo.conn.cursor() as cur:
+                    cur.execute("UPDATE assignment SET deadline_notified_at = NOW() "
+                                "WHERE assignment_id = %s::uuid", (aid,))
+                repo.conn.commit()
+                summary["digests"] += 1
+
+    return {"status": "ok", **summary}
+
+
+def _register_scheduler(app: FastAPI, deps) -> None:
+    """HTTP trigger for the deadline-scheduler tick (shared-secret, no user auth).
+    The same work also runs headless via the `scheduler-tick` CLI, invoked by
+    EventBridge Scheduler → ECS RunTask (see infra/scheduler_trigger.py)."""
+    @app.post(R.SCHEDULER_TICK)
+    def scheduler_tick(x_scheduler_secret: str = Header(None)):
+        def _do():
+            from datetime import datetime as _dt, timezone as _tz
+            d = deps(); repo = _request_repo(d); settings = d["settings"]
+            try:
+                secret = getattr(settings, "scheduler_secret", "") or ""
+                if not secret or x_scheduler_secret != secret:
+                    raise AuthorizationError("scheduler authentication required")
+                return _run_scheduler_tick(repo, settings, _dt.now(_tz.utc))
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
+
 def _register_routes(app: FastAPI, deps) -> None:
     """Attach all module endpoints."""
     _register_auth(app, deps)
@@ -1878,6 +2069,7 @@ def _register_routes(app: FastAPI, deps) -> None:
     _register_admin_simulations(app, deps)
     _register_admin_testing(app, deps)
     _register_demo(app, deps)
+    _register_scheduler(app, deps)
     # Epistemy+ pilot (chunked-upload shell), mounted on this app; reuses its plumbing.
     from epistemy_plus.api import register_epistemy_plus
     register_epistemy_plus(app, deps, _request_repo, _release_repo, factory, _guard)
@@ -1902,6 +2094,14 @@ class MaterialOrderRequest(BaseModel):
 class EnrollRequest(BaseModel):
     """POST body to enroll students by email (single or CSV-parsed list)."""
     emails: List[str] = Field(default_factory=list)
+
+
+class FlagCreateRequest(BaseModel):
+    """POST body to flag a topic to revisit (P-P-4.1)."""
+    concept_id: str
+    label: Optional[str] = None
+    note: Optional[str] = None
+    assignment_id: Optional[str] = None
 
 
 class SessionRequest(BaseModel):
@@ -2004,6 +2204,10 @@ def _start_is_preview(status, owner, caller_role, caller_user_id) -> bool:
     start; raise AuthorizationError for anything else. `owner` is the identity
     allowed to preview: start_exam passes the caller itself once course
     membership has been verified (co-instructors can dry-run each other's drafts)."""
+    # Admin act-as test runs are ALWAYS previews — even on an active assignment —
+    # so they never count against attempts or land in the professor's analytics.
+    if caller_role == Role.PLATFORM_ADMIN and owner == caller_user_id:
+        return True
     if status == "active":
         return False
     if (status == "draft" and caller_role == Role.PROFESSOR
@@ -2086,6 +2290,18 @@ def _register_course_ops(app: FastAPI, deps) -> None:
         caller = api.caller_for_org(x_user_id, x_role, x_org_name)
         if caller.role != Role.PROFESSOR:
             raise AuthorizationError("professor role required")
+        repo.set_tenant(caller.org_id)
+        return caller
+
+    def _pro_or_admin(x_user_id, x_role, x_org_name, repo, d):
+        """Role gate for act-as view/test routes (P-S-5.2): a professor (who must
+        still be a course member via _require_course_access) OR a platform_admin
+        (who passes the course gate only when it is called with allow_admin=True).
+        Use ONLY on non-destructive routes; destructive routes keep _pro."""
+        api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
+        caller = api.caller_for_org(x_user_id, x_role, x_org_name)
+        if caller.role not in (Role.PROFESSOR, Role.PLATFORM_ADMIN):
+            raise AuthorizationError("professor or platform_admin role required")
         repo.set_tenant(caller.org_id)
         return caller
 
@@ -2227,8 +2443,8 @@ def _register_course_ops(app: FastAPI, deps) -> None:
         def _do():
             d = deps(); repo = _request_repo(d)
             try:
-                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
-                _require_course_access(repo, caller, course_id)
+                caller = _pro_or_admin(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id, allow_admin=True)
                 _ensure_enrollment_table(repo)
                 with repo.conn.cursor() as cur:
                     cur.execute("""SELECT student_email, created_at FROM enrollment
@@ -2240,6 +2456,93 @@ def _register_course_ops(app: FastAPI, deps) -> None:
                 _release_repo(d, repo)
         return _guard(deps, _do)
 
+    @app.post(R.COURSE_JOIN_LINK, status_code=201)
+    def create_join_link(course_id: str, req: JoinLinkCreateRequest, x_org_name: str = Header(...),
+                         x_user_id: str = Header("operator"), x_role: str = Header("professor")):
+        """Mint a credential-free join link for one ENROLLED student (S-E-1.1). The link
+        opens that student's real check with no sign-in, so the token is per-student and
+        expiring. Only an enrolled email qualifies (the link carries a real identity)."""
+        def _do():
+            import secrets as _secrets
+            d = deps(); repo = _request_repo(d)
+            try:
+                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id)
+                email = (req.student_email or "").strip().lower()
+                if not email:
+                    raise AuthorizationError("student_email required")
+                _ensure_enrollment_table(repo)
+                with repo.conn.cursor() as cur:
+                    cur.execute("SELECT to_regclass('public.join_link')")
+                    if cur.fetchone()[0] is None:
+                        return {"status": "error", "message": "join_link table not present — run migration_035."}
+                    cur.execute("""SELECT 1 FROM enrollment WHERE course_id = %s::uuid
+                                   AND org_id = %s::uuid AND lower(student_email) = %s""",
+                                (course_id, caller.org_id, email))
+                    if not cur.fetchone():
+                        raise AuthorizationError("student is not enrolled in this course")
+                    token = _secrets.token_urlsafe(16)
+                    cur.execute("""INSERT INTO join_link (token, org_id, course_id, student_email, expires_at, created_by)
+                                   VALUES (%s, %s::uuid, %s::uuid, %s,
+                                           NOW() + (%s || ' days')::interval, %s)""",
+                                (token, caller.org_id, course_id, email, req.days, caller.user_id))
+                repo.conn.commit()
+                return {"token": token, "url": JOIN_URL_BASE + token,
+                        "student_email": email, "days": req.days}
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
+    @app.get(R.JOIN_RESOLVE)
+    def resolve_join_link(token: str):
+        """Public, token-scoped (S-E-1.1): resolve a student join link to its course and
+        the student's active checks so the SPA can drop them straight in — no session is
+        created here. Records first use but keeps the link usable so a check can resume."""
+        def _do():
+            from datetime import datetime as _dt, timezone as _tz
+            d = deps(); repo = _request_repo(d)
+            try:
+                with repo.conn.cursor() as cur:
+                    cur.execute("SELECT to_regclass('public.join_link')")
+                    if cur.fetchone()[0] is None:
+                        return {"status": "not_found", "message": "This link is not available."}
+                    cur.execute("""SELECT org_id, course_id, student_email, expires_at
+                                   FROM join_link WHERE token = %s""", (token,))
+                    row = cur.fetchone()
+                    status = _join_status(bool(row), row[3] if row else None, _dt.now(_tz.utc))
+                    if status != "ok":
+                        msg = {"not_found": "This link is invalid.",
+                               "expired": "This link has expired."}[status]
+                        return {"status": status, "message": msg}
+                    org_id, course_id, email = str(row[0]), str(row[1]), row[2]
+                    cur.execute("SELECT set_config('app.org_id', %s, false)", (org_id,))
+                    cur.execute("SELECT course_name FROM course WHERE course_id = %s::uuid", (course_id,))
+                    crow = cur.fetchone()
+                    cur.execute("""SELECT assignment_id, title FROM assignment
+                                   WHERE course_id = %s::uuid AND org_id = %s::uuid AND status = 'active'
+                                   ORDER BY created_at ASC""", (course_id, org_id))
+                    checks = [{"assignment_id": str(a), "title": t} for a, t in cur.fetchall()]
+                    cur.execute("UPDATE join_link SET used_at = COALESCE(used_at, NOW()) WHERE token = %s",
+                                (token,))
+                repo.conn.commit()
+                # Option B: mint a real app session (HMAC-signed, role=student, 6h) the
+                # SPA uses as its bearer token — the student becomes a normal
+                # authenticated user, so every existing student endpoint works unchanged.
+                import time as _t
+                settings = d["settings"]
+                secret = settings.join_session_secret or settings.scheduler_secret
+                if not secret:
+                    return {"status": "error", "message": "Join is not configured on the server."}
+                session_token = _mint_session(email, org_id, course_id, secret,
+                                               int(_t.time()), 6 * 3600)
+                return {"status": "ok", "session_token": session_token,
+                        "org_name": org_id, "course_id": course_id,
+                        "course_name": crow[0] if crow else None,
+                        "student_email": email, "role": "student", "checks": checks}
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
     @app.get(R.COURSE_PERFORMANCE)
     def course_performance(course_id: str, x_org_name: str = Header(...),
                            x_user_id: str = Header("operator"), x_role: str = Header("professor")):
@@ -2247,9 +2550,138 @@ def _register_course_ops(app: FastAPI, deps) -> None:
         def _do():
             d = deps(); repo = _request_repo(d)
             try:
+                caller = _pro_or_admin(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id, allow_admin=True)
+                return _query_course_performance(repo, caller.org_id, course_id)
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
+    @app.get(R.COURSE_PERFORMANCE_DRILL)
+    def course_performance_drill(course_id: str, x_org_name: str = Header(...),
+                                 x_user_id: str = Header("operator"), x_role: str = Header("professor")):
+        """Sub-topic class mastery tracked across modules (class-view drill, P-P-1.4)."""
+        def _do():
+            d = deps(); repo = _request_repo(d)
+            try:
+                caller = _pro_or_admin(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id, allow_admin=True)
+                return _query_course_drill(repo, caller.org_id, course_id)
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
+    @app.get(R.COURSE_PARTICIPATION)
+    def course_participation(course_id: str, x_org_name: str = Header(...),
+                             x_user_id: str = Header("operator"), x_role: str = Header("professor")):
+        """Participation pull (T-I-1.1): unique starters / completers / repeat users,
+        separable per check and across checks over time. Non-preview sessions only."""
+        def _do():
+            d = deps(); repo = _request_repo(d)
+            try:
+                caller = _pro_or_admin(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id, allow_admin=True)
+                with repo.conn.cursor() as cur:
+                    cur.execute(
+                        """SELECT es.assignment_id, a.title, a.created_at,
+                                  es.student_id, es.status
+                           FROM exam_session es
+                           JOIN assignment a ON a.assignment_id = es.assignment_id
+                           WHERE es.course_id = %s::uuid AND NOT es.is_preview""",
+                        (course_id,))
+                    rows = [{"assignment_id": r[0], "assignment_title": r[1],
+                             "created_at": r[2].isoformat() if r[2] else None,
+                             "student_id": r[3], "status": r[4]} for r in cur.fetchall()]
+                return participation_metrics(rows)
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
+    @app.post(R.COURSE_FLAGS)
+    def create_flag(course_id: str, req: FlagCreateRequest, x_org_name: str = Header(...),
+                    x_user_id: str = Header("operator"), x_role: str = Header("professor")):
+        """Flag a topic to revisit (P-P-4.1). Surfaced on the instructor view; the GSI
+        section view will pick it up once that role exists."""
+        def _do():
+            d = deps(); repo = _request_repo(d)
+            try:
                 caller = _pro(x_user_id, x_role, x_org_name, repo, d)
                 _require_course_access(repo, caller, course_id)
-                return _query_course_performance(repo, caller.org_id, course_id)
+                with repo.conn.cursor() as cur:
+                    cur.execute("SELECT to_regclass('public.topic_flag')")
+                    if cur.fetchone()[0] is None:
+                        return {"status": "error", "message": "topic_flag table not present — run migration_032."}
+                    flag_id = str(_uuid.uuid4())
+                    cur.execute(
+                        """INSERT INTO topic_flag
+                           (flag_id, org_id, course_id, assignment_id, concept_id, label, note, flagged_by)
+                           VALUES (%s::uuid, %s::uuid, %s::uuid, %s, %s, %s, %s, %s)""",
+                        (flag_id, caller.org_id, course_id, req.assignment_id,
+                         req.concept_id, req.label, req.note, caller.user_id),
+                    )
+                repo.conn.commit()
+                return {"status": "ok", "flag_id": flag_id, "concept_id": req.concept_id,
+                        "label": req.label}
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
+    @app.get(R.COURSE_FLAGS)
+    def list_flags(course_id: str, x_org_name: str = Header(...),
+                   x_user_id: str = Header("operator"), x_role: str = Header("professor")):
+        """List open topic flags for a course (P-P-4.1)."""
+        def _do():
+            d = deps(); repo = _request_repo(d)
+            try:
+                caller = _pro_or_admin(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id, allow_admin=True)
+                with repo.conn.cursor() as cur:
+                    cur.execute("SELECT to_regclass('public.topic_flag')")
+                    if cur.fetchone()[0] is None:
+                        return {"flags": []}
+                    cur.execute(
+                        """SELECT flag_id, concept_id, label, note, flagged_by, created_at
+                           FROM topic_flag
+                           WHERE course_id = %s::uuid AND org_id = %s::uuid AND resolved_at IS NULL
+                           ORDER BY created_at DESC""",
+                        (course_id, caller.org_id),
+                    )
+                    flags = [{"flag_id": str(r[0]), "concept_id": r[1], "label": r[2],
+                              "note": r[3], "flagged_by": r[4],
+                              "created_at": r[5].isoformat() if r[5] else None}
+                             for r in cur.fetchall()]
+                return {"flags": flags}
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
+    @app.get(R.ASSIGNMENT_DEADLINE_DIGEST)
+    def assignment_deadline_digest(course_id: str, assignment_id: str, x_org_name: str = Header(...),
+                                   x_user_id: str = Header("operator"), x_role: str = Header("professor")):
+        """Preview the deadline digest for an assignment (P-P-4.2). The send path and
+        scheduler are infra wired in a deploy PR; this lets instructors see the exact
+        completion / average / weakest-topic summary now."""
+        def _do():
+            d = deps(); repo = _request_repo(d)
+            try:
+                caller = _pro_or_admin(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id, allow_admin=True)
+                return _query_assignment_digest(repo, caller.org_id, course_id, assignment_id)
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
+    @app.get(R.TOPIC_GAP_NOTE)
+    def topic_gap_note(course_id: str, concept_id: str, x_org_name: str = Header(...),
+                       x_user_id: str = Header("operator"), x_role: str = Header("professor")):
+        """Gap note for a weak sub-topic (P-P-2.1): likely cause traced through weak
+        prerequisites + recurring reasoning errors, with counts and transcript evidence."""
+        def _do():
+            d = deps(); repo = _request_repo(d)
+            try:
+                caller = _pro_or_admin(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id, allow_admin=True)
+                return _query_topic_gap_note(repo, d["settings"], caller.org_id, course_id, concept_id)
             finally:
                 _release_repo(d, repo)
         return _guard(deps, _do)
@@ -2262,8 +2694,8 @@ def _register_course_ops(app: FastAPI, deps) -> None:
         def _do():
             d = deps(); repo = _request_repo(d)
             try:
-                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
-                _require_course_access(repo, caller, course_id)
+                caller = _pro_or_admin(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id, allow_admin=True)
                 with repo.conn.cursor() as cur:
                     has_scope = _session_scope_col(cur)
                     scope_col = ", in_scope_concepts" if has_scope else ""
@@ -2475,8 +2907,8 @@ def _register_course_ops(app: FastAPI, deps) -> None:
         def _do():
             d = deps(); repo = _request_repo(d)
             try:
-                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
-                _require_course_access(repo, caller, course_id)
+                caller = _pro_or_admin(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id, allow_admin=True)
                 _ensure_syllabus_table(repo)
                 with repo.conn.cursor() as cur:
                     cur.execute("SELECT material_id, material_version_id, file_name FROM course_syllabus WHERE course_id = %s::uuid", (course_id,))
@@ -3347,6 +3779,229 @@ def _query_course_performance(repo, org_id: str, course_id: str) -> dict:
     return aggregate_performance(rows, label_of, bar=0.5)
 
 
+def _query_course_drill(repo, org_id: str, course_id: str) -> dict:
+    """Sub-topic class mastery tracked across modules, for the class-view drill (P-P-1.4).
+
+    Module = the assignment (one knowledge check per module). Returns the per-sub-topic
+    cross-module series plus the module labels in chronological order.
+    """
+    graph = _query_graph_version(repo, org_id, course_id)
+    label_of: dict = {}
+    for c in (graph.get("concepts") or []):
+        lbl = c.get("label")
+        if lbl:
+            if c.get("id"):
+                label_of[str(c["id"])] = lbl
+            label_of[str(lbl)] = lbl
+
+    with repo.conn.cursor() as cur:
+        cur.execute(
+            """SELECT es.student_id, q.concept_ids, e.eds_components, a.title, a.created_at
+               FROM exam_session es
+               JOIN assignment a ON a.assignment_id = es.assignment_id
+               JOIN session_turn st ON st.session_id = es.session_id
+               JOIN evaluation e ON e.turn_id = st.turn_id
+               JOIN question q ON q.question_id = st.question_id
+               WHERE a.course_id = %s::uuid AND es.status = 'completed'
+                 AND NOT es.is_preview""",
+            (course_id,),
+        )
+        raw = cur.fetchall()
+
+    rows = [(r[0], r[1], r[2], r[3]) for r in raw]            # module = assignment title
+    # Module labels in chronological order (by first-seen created_at).
+    first_seen: dict = {}
+    for _sid, _cids, _comp, title, created in raw:
+        if title not in first_seen or (created and created < first_seen[title]):
+            first_seen[title] = created
+    modules = [t for t, _ in sorted(first_seen.items(), key=lambda kv: (kv[1] is None, kv[1]))]
+    return {"subtopics": drill_subtopics(rows, label_of, bar=0.5), "modules": modules}
+
+
+def _query_assignment_digest(repo, org_id: str, course_id: str, assignment_id: str) -> dict:
+    """Build the deadline digest for one assignment from live data (P-P-4.2).
+
+    Completion = distinct students with a completed (non-preview) session for this
+    assignment, over the course's enrolled roster; figures from aggregate_performance
+    scoped to this assignment. Returns the pure digest dict plus the raw counts so the
+    preview UI can show them. The actual send (SES) + scheduler land in a deploy PR.
+    """
+    graph = _query_graph_version(repo, org_id, course_id)
+    label_of: dict = {}
+    for c in (graph.get("concepts") or []):
+        lbl = c.get("label")
+        if lbl:
+            if c.get("id"):
+                label_of[str(c["id"])] = lbl
+            label_of[str(lbl)] = lbl
+
+    with repo.conn.cursor() as cur:
+        cur.execute(
+            "SELECT title FROM assignment WHERE assignment_id = %s::uuid AND course_id = %s::uuid",
+            (assignment_id, course_id),
+        )
+        trow = cur.fetchone()
+        if not trow:
+            raise AuthorizationError("assignment not found")
+        title = trow[0]
+
+        cur.execute(
+            """SELECT es.student_id, q.concept_ids, e.eds_components
+               FROM exam_session es
+               JOIN session_turn st ON st.session_id = es.session_id
+               JOIN evaluation e ON e.turn_id = st.turn_id
+               JOIN question q ON q.question_id = st.question_id
+               WHERE es.assignment_id = %s::uuid AND es.status = 'completed'
+                 AND NOT es.is_preview""",
+            (assignment_id,),
+        )
+        rows = cur.fetchall()
+
+        cur.execute(
+            """SELECT COUNT(DISTINCT es.student_id) FROM exam_session es
+               WHERE es.assignment_id = %s::uuid AND es.status = 'completed' AND NOT es.is_preview""",
+            (assignment_id,),
+        )
+        completed = cur.fetchone()[0] or 0
+
+        enrolled = 0
+        cur.execute("SELECT to_regclass('public.enrollment')")
+        if cur.fetchone()[0] is not None:
+            cur.execute(
+                "SELECT COUNT(*) FROM enrollment WHERE course_id = %s::uuid AND org_id = %s::uuid",
+                (course_id, org_id),
+            )
+            enrolled = cur.fetchone()[0] or 0
+
+    agg = aggregate_performance(rows, label_of, bar=0.5)
+    digest = _build_deadline_digest(title, completed=completed, enrolled=enrolled, agg=agg)
+    return {**digest, "assignment_id": assignment_id, "title": title,
+            "completed": completed, "enrolled": enrolled}
+
+
+# How many weak-answer excerpts to feed the categorizer, and how long each may be.
+_GAP_NOTE_MAX_EXCERPTS = 40
+_GAP_NOTE_EXCERPT_CHARS = 600
+
+
+def _categorize_concept_errors(settings, label: str, answers: list) -> list:
+    """LLM seam for P-P-2.1: bucket free-text weak answers into reasoning-error causes.
+
+    ``answers``: list of ``{student_id, excerpt}``. Returns rows of
+    ``{cause, excerpt, student_id}`` for cluster_errors to aggregate. Best-effort:
+    any failure (no client, bad JSON, timeout) returns ``[]`` so the gap note still
+    renders its deterministic prerequisite trace. The categorization quality is tuned
+    against an eval set, not asserted in unit tests.
+    """
+    if not answers:
+        return []
+    import json as _json
+    try:
+        from backend.bedrock_helper import _get_anthropic_client
+        client = _get_anthropic_client(settings)
+        numbered = "\n".join(
+            f"[{i}] {a['excerpt'][:_GAP_NOTE_EXCERPT_CHARS]}" for i, a in enumerate(answers))
+        system = (
+            "You analyze student exam answers about one concept and label the SINGLE most "
+            "salient reasoning error in each, if any. Use a SHORT shared cause label (3-6 words) "
+            "and reuse the exact same label across answers that share the error, so they cluster. "
+            "Answers that show no clear error get cause null. Return ONLY a JSON array of "
+            '{"i": <index>, "cause": <string|null>}, one per answer.')
+        user = f"Concept: {label}\n\nAnswers:\n{numbered}"
+        resp = client.with_options(timeout=30).messages.create(
+            model=HYBRID_PROBE_MODEL, max_tokens=1500,
+            system=system, messages=[{"role": "user", "content": user}])
+        text = "".join(getattr(b, "text", "") for b in resp.content).strip()
+        start, end = text.find("["), text.rfind("]")
+        if start == -1 or end == -1:
+            return []
+        labels = _json.loads(text[start:end + 1])
+        out = []
+        for item in labels:
+            cause = item.get("cause")
+            idx = item.get("i")
+            if cause and isinstance(idx, int) and 0 <= idx < len(answers):
+                out.append({"cause": str(cause).strip(), "excerpt": answers[idx]["excerpt"],
+                            "student_id": answers[idx]["student_id"]})
+        return out
+    except Exception as exc:  # noqa: BLE001 — degrade to the deterministic note
+        logger.warning("gap-note error categorization failed: %s", exc)
+        return []
+
+
+def _query_topic_gap_note(repo, settings, org_id: str, course_id: str, concept_id: str) -> dict:
+    """Assemble the gap note for one sub-topic (P-P-2.1): deterministic prerequisite
+    trace + mastery, plus LLM-clustered reasoning errors with transcript evidence."""
+    import json as _json
+    graph = _query_graph_version(repo, org_id, course_id)
+    label_of: dict = {}
+    for c in (graph.get("concepts") or []):
+        lbl = c.get("label")
+        if lbl:
+            if c.get("id"):
+                label_of[str(c["id"])] = lbl
+            label_of[str(lbl)] = lbl
+    relations = graph.get("relations") or graph.get("edges") or []
+
+    # Per-concept mastery (pct_mastered) across the course's completed tests.
+    with repo.conn.cursor() as cur:
+        cur.execute(
+            """SELECT es.student_id, q.concept_ids, e.eds_components
+               FROM exam_session es
+               JOIN assignment a ON a.assignment_id = es.assignment_id
+               JOIN session_turn st ON st.session_id = es.session_id
+               JOIN evaluation e ON e.turn_id = st.turn_id
+               JOIN question q ON q.question_id = st.question_id
+               WHERE a.course_id = %s::uuid AND es.status = 'completed' AND NOT es.is_preview""",
+            (course_id,),
+        )
+        perf_rows = cur.fetchall()
+
+    agg = aggregate_performance(perf_rows, label_of, bar=0.5)
+    mastery_of = {t["concept_id"]: t["pct_mastered"] for t in agg["topics"] if t.get("concept_id")}
+    # The clicked topic's mastery (0.0 if it has no graded evidence yet).
+    this_mastery = mastery_of.get(str(concept_id), 0.0)
+    label = label_of.get(str(concept_id), str(concept_id))
+
+    weak_prereqs = _prereq_trace(str(concept_id), relations, mastery_of, target=_GAP_TARGET)
+
+    # Weak transcript excerpts for THIS concept, to categorize reasoning errors.
+    with repo.conn.cursor() as cur:
+        cur.execute(
+            """SELECT es.student_id, st.student_answer, e.eds_components
+               FROM exam_session es
+               JOIN assignment a ON a.assignment_id = es.assignment_id
+               JOIN session_turn st ON st.session_id = es.session_id
+               JOIN evaluation e ON e.turn_id = st.turn_id
+               JOIN question q ON q.question_id = st.question_id
+               WHERE a.course_id = %s::uuid AND es.status = 'completed' AND NOT es.is_preview
+                 AND q.concept_ids::jsonb @> %s::jsonb
+                 AND st.student_answer IS NOT NULL AND length(trim(st.student_answer)) > 0""",
+            (course_id, _json.dumps([str(concept_id)])),
+        )
+        raw_answers = cur.fetchall()
+
+    # Keep the weaker answers (where errors live): node_score below the bar.
+    answers = []
+    for sid, ans, comp in raw_answers:
+        node = float((comp or {}).get("node_score") or 0) if isinstance(comp, dict) else 0.0
+        if node < 0.5:
+            answers.append({"student_id": sid, "excerpt": ans.strip()})
+    answers = answers[:_GAP_NOTE_MAX_EXCERPTS]
+
+    categorized = _categorize_concept_errors(settings, label, answers)
+    clusters = _cluster_errors(categorized)
+
+    note = _compose_gap_note(label, this_mastery, weak_prereqs, clusters,
+                             target=_GAP_TARGET, label_of=label_of)
+    note["concept_id"] = str(concept_id)
+    note["evidence_count"] = len(answers)
+    # True when weak answers existed but the categorizer returned nothing (LLM down /
+    # unconfigured) — so the UI can distinguish "no errors" from "couldn't analyze".
+    note["clustering_unavailable"] = bool(answers) and not categorized
+    return note
+
+
 def _withhold_unreleased(results: dict) -> dict:
     """Strip every score from a student's results until the professor releases them.
 
@@ -3358,6 +4013,7 @@ def _withhold_unreleased(results: dict) -> dict:
         "grade_released": False,
         "score": None,
         "components": None,
+        "focus_areas": [],   # derived from the withheld scores — hide until released
         "feedback": "Your professor hasn't released your grade yet.",
         "question_results": [
             {k: v for k, v in q.items() if k not in ("score", "components", "feedback")}
@@ -3400,7 +4056,8 @@ def _query_exam_results(repo, assignment_id: str, student_id: str,
     with repo.conn.cursor() as cur:
         cur.execute(
             """SELECT st.question_id, q.text, st.student_answer,
-                      COALESCE(e.eds_score, 0), e.raw_llm_output, e.eds_components
+                      COALESCE(e.eds_score, 0), e.raw_llm_output, e.eds_components,
+                      q.concept_ids
                FROM session_turn st
                JOIN question q ON q.question_id = st.question_id
                LEFT JOIN evaluation e ON e.turn_id = st.turn_id
@@ -3414,6 +4071,7 @@ def _query_exam_results(repo, assignment_id: str, student_id: str,
     comp_keys = ("node_score", "edge_score", "gen_score")
     comp_sums = {k: 0.0 for k in comp_keys}
     comp_n = 0
+    summary_turns = []   # (concept_ids, eds_components) → weakest sub-topics (S-C-5.3)
     for r in rows:
         if r[2]:
             answered += 1
@@ -3424,6 +4082,7 @@ def _query_exam_results(repo, assignment_id: str, student_id: str,
             comp_n += 1
             for k in comp_keys:
                 comp_sums[k] += float(comp.get(k) or 0)
+            summary_turns.append((r[6], comp))
         q_results.append({"question_id": str(r[0]), "question_text": r[1],
                           "answer": r[2] or "", "score": round(eds * 100),
                           "feedback": _extract_feedback(r[4]), "components": comp})
@@ -3449,12 +4108,36 @@ def _query_exam_results(repo, assignment_id: str, student_id: str,
         if comment:
             feedback = comment
 
+    # Weakest sub-topics named specifically (S-C-5.3) — from the session's per-concept
+    # EDS, mapped to the concept graph's labels so they read as sub-topics (e.g.
+    # "Bond Valuation") rather than a broad module name. Lowest-first, at most two.
+    focus_areas: list = []
+    if summary_turns:
+        label_of: dict = {}
+        try:
+            with repo.conn.cursor() as cur:
+                cur.execute("SELECT course_id, org_id FROM assignment WHERE assignment_id = %s::uuid",
+                            (assignment_id,))
+                arow = cur.fetchone()
+            if arow:
+                graph = _query_graph_version(repo, str(arow[1]), str(arow[0]))
+                for c in (graph.get("concepts") or []):
+                    lbl = c.get("label")
+                    if lbl:
+                        if c.get("id"):
+                            label_of[str(c["id"])] = lbl
+                        label_of[str(lbl)] = lbl
+        except Exception:
+            repo.conn.rollback()  # graph unavailable → fall back to raw concept ids
+        focus_areas = session_summary(summary_turns, label_of, bar=0.5).get("weak", [])
+
     out = {
         "session_id": session_id, "assignment_id": assignment_id, "status": srow[1],
         "score": overall, "total_questions": total, "questions_answered": answered,
         "feedback": feedback,
         "components": components,
         "question_results": q_results,
+        "focus_areas": focus_areas,
         "completed_at": srow[2].isoformat() if srow[2] else None,
         "grade_released": released or is_practice,
     }
@@ -3522,10 +4205,10 @@ def _register_graph(app: FastAPI, deps) -> None:
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in (Role.PROFESSOR, Role.PLATFORM_ADMIN):
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
-                _require_course_access(repo, caller, course_id)
+                _require_course_access(repo, caller, course_id, allow_admin=True)
                 with repo.conn.cursor() as cur:
                     cur.execute("SELECT to_regclass('public.document_concept')")
                     if cur.fetchone()[0] is None:
@@ -3606,10 +4289,10 @@ def _register_graph(app: FastAPI, deps) -> None:
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in (Role.PROFESSOR, Role.PLATFORM_ADMIN):
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
-                _require_entity_access(repo, caller, "material_version", material_version_id)
+                _require_entity_access(repo, caller, "material_version", material_version_id, allow_admin=True)
                 with repo.conn.cursor() as cur:
                     g = document_graph(cur, caller.org_id, material_version_id)
                     cur.execute("SELECT file_name FROM material_version WHERE material_version_id = %s::uuid",
@@ -4385,6 +5068,8 @@ def _register_questions(app: FastAPI, deps) -> None:
                 if not concepts:
                     return {"status": "error",
                             "message": "No concept graph found. Build the graph first."}
+                all_concepts = concepts
+                relations = graph.get("relations") or graph.get("edges") or []
 
                 if req.concept_ids:
                     sel = set(req.concept_ids)
@@ -4409,8 +5094,30 @@ def _register_questions(app: FastAPI, deps) -> None:
                 variant["title"] = variant["title"].split(" · ")[0]
                 variant["angle_label"] = None
                 variant["questions"] = assemble_questions(variant["distribution"], banks)
+
+                # S-R-1.2: when this check is scoped to a module, fold in one or two
+                # prerequisite prompts from earlier material (upstream in the concept
+                # graph) so retention of foundations is re-tested each module.
+                prereq_count = 0
+                if req.concept_ids:
+                    scope_ids = [c.get("id") or c.get("label", "") for c in concepts]
+                    prereq_ids = set(_upstream_concepts(scope_ids, relations, max_n=2))
+                    prereq_concepts = [c for c in all_concepts
+                                       if (c.get("id") in prereq_ids or c.get("label") in prereq_ids)]
+                    if prereq_concepts:
+                        pbanks = _concept_banks(prereq_concepts, req.difficulty)
+                        pdist = [{"id": c.get("id") or c.get("label", ""),
+                                  "label": c.get("label", ""), "count": 1} for c in prereq_concepts]
+                        prereq_qs = assemble_questions(pdist, pbanks)
+                        for q in prereq_qs:
+                            q["is_prerequisite"] = True
+                        variant["questions"] = variant["questions"] + prereq_qs
+                        prereq_count = len(prereq_qs)
+                # Attach source provenance to every question, prereq prompts included
+                # (co-instructors — do this after the prereq append so they get sources too).
                 _attach_question_sources(repo, course_id, variant["questions"])
                 return {"status": "completed", "concept_count": len(simple),
+                        "prerequisite_count": prereq_count,
                         "variants": [variant], "needs_rebuild": needs_rebuild}
             finally:
                 _release_repo(d, repo)
@@ -5203,12 +5910,29 @@ class AnswerAudioUrlRequest(BaseModel):
 # with arbitrary keys; a browser can only DETECT these, never block them.
 _INTEGRITY_EVENTS = frozenset({
     "tab_hidden", "window_blur", "paste", "copy", "context_menu", "fullscreen_exit",
+    "navigate_away",   # left the portal to another site (S-C-4.2)
 })
+
+# How many distinct off-portal destinations to retain per session (most recent).
+_NAVIGATE_DEST_CAP = 20
+
+
+class AssignmentSettingsRequest(BaseModel):
+    """POST body to set a check's deadline window, time limit, and attempts (P-S-4.1).
+
+    All optional — an omitted field is left unchanged. deadline_at is an ISO-8601
+    string, or null/"" to clear it (distinguished from omitted via model_fields_set)."""
+    deadline_at: Optional[str] = Field(default=None, max_length=64)
+    time_limit_minutes: Optional[int] = Field(default=None, ge=1, le=100000)
+    max_attempts: Optional[int] = Field(default=None, ge=1, le=500)
 
 
 class IntegrityEventRequest(BaseModel):
     """POST body to record one client-side integrity event for a session."""
     event: str = Field(..., max_length=32)
+    # Optional context — e.g. the destination URL for a navigate_away event, where
+    # the browser exposes it. Stored (capped, de-duped) for professor review.
+    detail: Optional[str] = Field(default=None, max_length=512)
 
 
 def _register_delivery(app: FastAPI, deps) -> None:
@@ -5394,9 +6118,12 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     cur.execute("""SELECT 1 FROM information_schema.columns
                                    WHERE table_name='assignment' AND column_name='assignment_type'""")
                     type_col = "assignment_type" if cur.fetchone() is not None else "'assignment'"
+                    cur.execute("""SELECT 1 FROM information_schema.columns
+                                   WHERE table_name='assignment' AND column_name='deadline_at'""")
+                    dl_col = "deadline_at" if cur.fetchone() is not None else "NULL::timestamptz"
                     cur.execute(
                         f"""SELECT assignment_id, course_id, title, question_set_id,
-                                  config, status, created_by, created_at, {type_col}
+                                  config, status, created_by, created_at, {type_col}, {dl_col}
                            FROM assignment WHERE assignment_id = %s::uuid""",
                         (assignment_id,),
                     )
@@ -5424,9 +6151,81 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     "created_by": row[6],
                     "created_at": row[7].isoformat() if row[7] else None,
                     "assignment_type": row[8] or "assignment",
+                    "deadline_at": row[9].isoformat() if row[9] else None,
                     # Org UI flag: does the student exam render the probe before TTS audio.
                     "text_first": get_text_first(repo, caller.org_id),
                 }
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
+    @app.post(R.ASSIGNMENT_SETTINGS)
+    def update_assignment_settings(
+        assignment_id: str,
+        req: "AssignmentSettingsRequest",
+        x_org_name: str = Header(...),
+        x_user_id: str = Header("operator"),
+        x_role: str = Header("professor"),
+    ):
+        """Set a check's deadline window, time limit, and attempts (P-S-4.1).
+
+        Persists to the assignment (survives logout) and applies to students: the
+        deadline drives the scheduler (digest / auto-submit / reminders) and the time
+        limit + attempts live in config. deadline_at accepts an ISO-8601 string or
+        null to clear it."""
+        import json as _json
+        from datetime import datetime as _dt
+
+        def _do():
+            d = deps(); repo = _request_repo(d)
+            try:
+                api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
+                caller = api.caller_for_org(x_user_id, x_role, x_org_name)
+                if caller.role != Role.PROFESSOR:
+                    raise AuthorizationError("professor role required")
+                repo.set_tenant(caller.org_id)
+                _require_entity_access(repo, caller, "assignment", assignment_id)
+
+                with repo.conn.cursor() as cur:
+                    cur.execute("SELECT config FROM assignment WHERE assignment_id = %s::uuid",
+                                (assignment_id,))
+                    crow = cur.fetchone()
+                    if not crow:
+                        raise AuthorizationError("assignment not found")
+                    config = crow[0] if isinstance(crow[0], dict) else _json.loads(crow[0] or "{}")
+
+                    # Merge the config knobs that were provided (None = leave as-is).
+                    if req.time_limit_minutes is not None:
+                        config["time_limit_minutes"] = req.time_limit_minutes
+                    if req.max_attempts is not None:
+                        config["max_attempts"] = req.max_attempts
+
+                    # Parse / clear the deadline. "" or null clears it.
+                    set_deadline = "deadline_at" in req.model_fields_set
+                    deadline_val = None
+                    if set_deadline and req.deadline_at:
+                        try:
+                            deadline_val = _dt.fromisoformat(req.deadline_at.replace("Z", "+00:00"))
+                        except ValueError:
+                            return {"status": "error", "message": "deadline_at must be ISO-8601"}
+
+                    try:
+                        if set_deadline:
+                            cur.execute(
+                                "UPDATE assignment SET config = %s::jsonb, deadline_at = %s WHERE assignment_id = %s::uuid",
+                                (_json.dumps(config), deadline_val, assignment_id))
+                        else:
+                            cur.execute(
+                                "UPDATE assignment SET config = %s::jsonb WHERE assignment_id = %s::uuid",
+                                (_json.dumps(config), assignment_id))
+                    except Exception:
+                        repo.conn.rollback()
+                        return {"status": "error", "message": "deadline_at column not present — run migration_033."}
+                repo.conn.commit()
+                return {"status": "ok",
+                        "deadline_at": deadline_val.isoformat() if deadline_val else None,
+                        "time_limit_minutes": config.get("time_limit_minutes"),
+                        "max_attempts": config.get("max_attempts")}
             finally:
                 _release_repo(d, repo)
         return _guard(deps, _do)
@@ -5443,17 +6242,17 @@ def _register_delivery(app: FastAPI, deps) -> None:
         Returns the same question payload as ASSIGNMENT_START (question text +
         derived topic + position) plus the meta needed to render the exam chrome
         and the case materials — but never creates an exam_session, submits an
-        answer, or grades anything. Professors only (tenant-scoped)."""
+        answer, or grades anything. Professors; admins may preview for act-as (P-S-5.2)."""
         def _do():
             d = deps()
             repo = _request_repo(d)
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in (Role.PROFESSOR, Role.PLATFORM_ADMIN):
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
-                _require_entity_access(repo, caller, "assignment", assignment_id)
+                _require_entity_access(repo, caller, "assignment", assignment_id, allow_admin=True)
 
                 with repo.conn.cursor() as cur:
                     cur.execute("""SELECT 1 FROM information_schema.columns
@@ -5542,17 +6341,17 @@ def _register_delivery(app: FastAPI, deps) -> None:
         x_user_id: str = Header("operator"),
         x_role: str = Header("professor"),
     ):
-        """List all exam sessions for an assignment (professor only)."""
+        """List all exam sessions for an assignment (professor; admin act-as read)."""
         def _do():
             d = deps()
             repo = _request_repo(d)
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in (Role.PROFESSOR, Role.PLATFORM_ADMIN):
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
-                _require_entity_access(repo, caller, "assignment", assignment_id)
+                _require_entity_access(repo, caller, "assignment", assignment_id, allow_admin=True)
 
                 with repo.conn.cursor() as cur:
                     cur.execute(
@@ -5613,10 +6412,49 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 except Exception:
                     repo.conn.rollback()
 
+                # Per-session concept-graph summary: a mastery band + a short
+                # "strong on X; needs work on Y" line against the concept graph
+                # (P-P-3.1). Reuses the tested performance helper; guarded so a
+                # missing/empty graph never breaks the roster.
+                summary_by_session = {}
+                try:
+                    course_id = None
+                    with repo.conn.cursor() as cur:
+                        cur.execute("SELECT course_id FROM assignment WHERE assignment_id = %s::uuid",
+                                    (assignment_id,))
+                        crow = cur.fetchone()
+                        course_id = str(crow[0]) if crow else None
+                    if course_id:
+                        graph = _query_graph_version(repo, caller.org_id, course_id)
+                        label_of = {}
+                        for c in (graph.get("concepts") or []):
+                            lbl = c.get("label")
+                            if lbl:
+                                if c.get("id"):
+                                    label_of[str(c["id"])] = lbl
+                                label_of[str(lbl)] = lbl
+                        turns_by_session = {}
+                        with repo.conn.cursor() as cur:
+                            cur.execute(
+                                """SELECT st.session_id, q.concept_ids, e.eds_components
+                                   FROM exam_session es
+                                   JOIN session_turn st ON st.session_id = es.session_id
+                                   JOIN evaluation e ON e.turn_id = st.turn_id
+                                   JOIN question q ON q.question_id = st.question_id
+                                   WHERE es.assignment_id = %s::uuid AND NOT es.is_preview""",
+                                (assignment_id,))
+                            for sid, cids, comp in cur.fetchall():
+                                turns_by_session.setdefault(str(sid), []).append((cids, comp))
+                        for sid, turns in turns_by_session.items():
+                            summary_by_session[sid] = session_summary(turns, label_of)
+                except Exception:
+                    repo.conn.rollback()
+
                 sessions = []
                 for r in rows:
                     overall_eds = round(float(r[5]) * 100, 1) if r[5] is not None else None
                     who = label_by_student.get(r[1], r[1]) if anon else r[1]
+                    summ = summary_by_session.get(str(r[0]), {})
                     sessions.append({
                         "session_id": str(r[0]),
                         "student_id": who,
@@ -5627,6 +6465,10 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         "completed_at": r[4].isoformat() if r[4] else None,
                         "anonymized": anon,
                         "integrity_flags": flags_by_session.get(str(r[0]), {}),
+                        # P-P-3.1: concept-graph summary + band for the per-student row
+                        "concept_summary": summ.get("summary", ""),
+                        "mastery_band": summ.get("band"),
+                        "weak_topics": summ.get("weak", []),
                     })
 
                 return sessions
@@ -5900,6 +6742,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
         Uses INSERT ... ON CONFLICT DO NOTHING to prevent duplicate active
         sessions from concurrent requests (race condition fix).
         """
+        @_traced("exam.start", {"epistemy.role": x_role, "epistemy.assignment.id": assignment_id})
         def _do():
             d = deps()
             repo = _request_repo(d)
@@ -5923,6 +6766,12 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     # Professors may only start (dry-run) assignments of courses they
                     # are a member of; any member may preview a co-instructor's draft.
                     _require_course_access(repo, caller, arow[1])
+                    owner = caller.user_id
+                elif caller.role == Role.PLATFORM_ADMIN:
+                    # Admin act-as (P-S-5.2): run the check to test it. Always a
+                    # preview (see _start_is_preview), so it never counts or shows
+                    # up in the professor's analytics.
+                    _require_course_access(repo, caller, arow[1], allow_admin=True)
                     owner = caller.user_id
                 elif caller.role == Role.STUDENT:
                     # Students start only exams of courses they are enrolled in;
@@ -6018,6 +6867,10 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 # the question's EDS union drops that turn.
                 _prefill_session_paths(repo, d["settings"], caller.org_id, qrows)
 
+                set_journey_attributes(**{
+                    "epistemy.session.id": session_id,
+                    "epistemy.turn.count": len(questions),
+                })
                 return {
                     "session_id": session_id,
                     "questions": questions,
@@ -6036,6 +6889,11 @@ def _register_delivery(app: FastAPI, deps) -> None:
         x_role: str = Header("student"),
     ):
         """Submit an answer: record in session_turn, evaluate via Bedrock Qwen3."""
+        @_traced("exam.turn", {
+            "epistemy.role": x_role,
+            "epistemy.session.id": session_id,
+            "epistemy.turn.index": req.question_index,
+        })
         def _do():
             d = deps()
             repo = _request_repo(d)
@@ -6243,6 +7101,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                                    "reasoning in your own words. Take your time and give it a go.")
 
                 if _looks_like_clarifying_question(req.answer_text):
+                    add_journey_event("exam.clarify_requested", **{"epistemy.turn.index": req.question_index})
                     return {"answered": False, "adequate": False, "feedback": "",
                             "probe": _clarify_reply(), "eds_delta": 0, "clarify": True}
 
@@ -6460,6 +7319,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 # so no EDS impact and the attempt isn't consumed. (sonnet path;
                 # the deterministic catch above covers hybrid.)
                 if clarify_flag:
+                    add_journey_event("exam.clarify_requested", **{"epistemy.turn.index": req.question_index})
                     return {"answered": False, "adequate": False, "feedback": "",
                             "probe": _clarify_reply(), "eds_delta": 0, "clarify": True}
 
@@ -6755,17 +7615,38 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     raise AuthorizationError("session not found")
                 if srow[0] != caller.user_id:
                     raise AuthorizationError("not your session")
-                # Atomic jsonb counter increment; guarded for an un-migrated DB.
+                import json as _json
                 try:
-                    with repo.conn.cursor() as cur:
-                        cur.execute(
-                            """UPDATE exam_session
-                               SET integrity_flags = jsonb_set(
-                                   COALESCE(integrity_flags, '{}'::jsonb),
-                                   %s::text[],
-                                   to_jsonb(COALESCE((integrity_flags->>%s)::int, 0) + 1))
-                               WHERE session_id = %s::uuid""",
-                            ([event], event, session_id))
+                    if event == "navigate_away":
+                        # Count + remember the destination (where the browser exposed
+                        # it). Read-modify-write so the capped, de-duped list stays
+                        # most-recent-last; per-session, so no contention in practice.
+                        dest = (req.detail or "").strip()[:500]
+                        with repo.conn.cursor() as cur:
+                            cur.execute(
+                                "SELECT COALESCE(integrity_flags, '{}'::jsonb) FROM exam_session WHERE session_id = %s::uuid",
+                                (session_id,))
+                            raw = cur.fetchone()[0]
+                            flags = raw if isinstance(raw, dict) else _json.loads(raw or "{}")
+                            flags["navigate_away"] = int(flags.get("navigate_away", 0) or 0) + 1
+                            if dest:
+                                dl = [d for d in (flags.get("navigate_destinations") or []) if d != dest]
+                                dl.append(dest)
+                                flags["navigate_destinations"] = dl[-_NAVIGATE_DEST_CAP:]
+                            cur.execute(
+                                "UPDATE exam_session SET integrity_flags = %s::jsonb WHERE session_id = %s::uuid",
+                                (_json.dumps(flags), session_id))
+                    else:
+                        # Atomic jsonb counter increment for the simple event types.
+                        with repo.conn.cursor() as cur:
+                            cur.execute(
+                                """UPDATE exam_session
+                                   SET integrity_flags = jsonb_set(
+                                       COALESCE(integrity_flags, '{}'::jsonb),
+                                       %s::text[],
+                                       to_jsonb(COALESCE((integrity_flags->>%s)::int, 0) + 1))
+                                   WHERE session_id = %s::uuid""",
+                                ([event], event, session_id))
                     repo.conn.commit()
                 except Exception:
                     repo.conn.rollback()  # column missing (pre-migration_029)
@@ -6902,6 +7783,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
         x_role: str = Header("student"),
     ):
         """Mark an exam session as completed (student submits)."""
+        @_traced("exam.submit", {"epistemy.role": x_role, "epistemy.session.id": session_id})
         def _do():
             d = deps()
             repo = _request_repo(d)
@@ -7081,6 +7963,8 @@ def _register_evaluation(app: FastAPI, deps) -> None:
                     raise AuthorizationError("session not found")
                 if caller.role == Role.PROFESSOR:
                     _require_course_access(repo, caller, srow[3])
+                elif caller.role == Role.PLATFORM_ADMIN:
+                    _require_course_access(repo, caller, srow[3], allow_admin=True)  # act-as
                 else:
                     _require_own_session(repo, caller, srow[1], srow[3])
 
@@ -7091,7 +7975,7 @@ def _register_evaluation(app: FastAPI, deps) -> None:
                 # hidden, so an answer can't be tied back to a specific student.
                 # The student viewing their own session always sees everything.
                 with repo.conn.cursor() as cur:
-                    anon = (caller.role == Role.PROFESSOR
+                    anon = (caller.role in (Role.PROFESSOR, Role.PLATFORM_ADMIN)
                             and _assignment_is_practice(cur, str(srow[2])))
 
                 with repo.conn.cursor() as cur:
@@ -7823,6 +8707,23 @@ def _guard(deps, fn):
         )
 
 
+def _traced(name, attributes=None, kind=SpanKind.INTERNAL):
+    """Wrap a handler's inner `_do` in a domain span (OT-05).
+
+    The wrapped function runs inside the span, so it can add more attributes with
+    set_journey_attributes()/events with add_journey_event(), and any gen_ai span
+    (from call_bedrock) nests underneath. `attributes` is a dict of already-dotted
+    allowlisted keys known up front; the helper redacts defensively.
+    """
+    def deco(fn):
+        @functools.wraps(fn)
+        def wrapper(*args, **kwargs):
+            with journey_span(name, kind=kind, attributes=attributes):
+                return fn(*args, **kwargs)
+        return wrapper
+    return deco
+
+
 
 # Shown when the evaluation LLM is unreachable and grading falls back to keyword
 # matching. Deliberately says the SYSTEM struggled, not the student: this path fires
@@ -8312,6 +9213,38 @@ def _register_admin_simulations(app: FastAPI, deps) -> None:
                     cols = [c[0] for c in cur.description]
                     turns = [dict(zip(cols, row)) for row in cur.fetchall()]
                 return {"turns": turns}
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
+    @app.post(R.ADMIN_COURSE_ACT_AS)
+    def admin_act_as_course(course_id: str, x_org_name: str = Header(...),
+                            x_user_id: str = Header("operator"),
+                            x_role: str = Header("platform_admin")):
+        """Begin an admin act-as session for a course (P-S-5.2): confirm the admin
+        may reach the course (view + test, not impersonation), write an audit record,
+        and return the course context the UI needs to open it. Every act-as entry is
+        logged to auth.audit_log so admin access to a professor's course is reviewable."""
+        def _do():
+            d = deps(); repo = _request_repo(d)
+            try:
+                api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
+                caller = _admin_caller(api, x_user_id, x_role, x_org_name)  # platform_admin only
+                repo.set_tenant(caller.org_id)
+                # Gate (also the structural X-1 check): allow_admin lets the admin pass
+                # without membership; a bad/foreign course id still 403s.
+                _require_course_access(repo, caller, course_id, allow_admin=True)
+                with repo.conn.cursor() as cur:
+                    cur.execute("SELECT course_name FROM course WHERE course_id = %s::uuid",
+                                (course_id,))
+                    row = cur.fetchone()
+                    if not row:
+                        raise AuthorizationError("course not found or not accessible")
+                    course_name = row[0]
+                    _ca._audit(cur, caller, "act_as", course_id, {"scope": "view+test"})
+                repo.conn.commit()
+                return {"course_id": str(course_id), "course_name": course_name,
+                        "org_name": x_org_name, "scope": "view+test", "acting_as": True}
             finally:
                 _release_repo(d, repo)
         return _guard(deps, _do)

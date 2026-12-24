@@ -85,6 +85,20 @@ export default function Results() {
             <div className="bg-blue-50 border border-blue-100 rounded-xl p-4 text-sm text-blue-900">{data.feedback}</div>
           )}
 
+          {/* Weakest sub-topics, named specifically (S-C-5.3) */}
+          {data.focus_areas && data.focus_areas.length > 0 && (
+            <div className="bg-amber-50 border border-amber-200 rounded-xl p-4">
+              <p className="text-sm font-semibold text-amber-900 mb-1">Focus areas to revisit</p>
+              <ul className="flex flex-wrap gap-2">
+                {data.focus_areas.map((t) => (
+                  <li key={t} className="inline-flex items-center rounded-full bg-white border border-amber-300 px-3 py-1 text-xs font-medium text-amber-800">
+                    {t}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
           {/* Per-question breakdown */}
           <div className="bg-white border border-gray-200 rounded-xl p-5">
             <h2 className="font-semibold text-gray-900 mb-3">Question breakdown</h2>

@@ -38,7 +38,9 @@ function renderAs(assignmentType: string) {
 // Take the assignment through to the taking phase, where the sidebar lives.
 async function takeAs(assignmentType: string) {
   renderAs(assignmentType);
-  fireEvent.click(await screen.findByRole('button', { name: /^start /i }));
+  await screen.findByRole('button', { name: /^start /i });
+  fireEvent.click(screen.getByRole('checkbox'));   // recording-consent gate (S-E-2.1)
+  fireEvent.click(screen.getByRole('button', { name: /^start /i }));
   await waitFor(() => expect(screen.getByPlaceholderText(/answer the question above/i)).toBeInTheDocument());
 }
 
@@ -73,6 +75,7 @@ describe('button labels name the item type', () => {
     renderAs('practice');
     expect(await screen.findByRole('button', { name: /start practice test/i })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /start exam/i })).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole('checkbox'));   // recording-consent gate (S-E-2.1)
     fireEvent.click(screen.getByRole('button', { name: /start practice test/i }));
     await waitFor(() => expect(screen.getByPlaceholderText(/answer the question above/i)).toBeInTheDocument());
     expect(screen.getAllByRole('button', { name: /submit practice test/i }).length).toBeGreaterThan(0);
@@ -81,6 +84,7 @@ describe('button labels name the item type', () => {
   it('an assignment starts and submits as an assignment', async () => {
     renderAs('assignment');
     expect(await screen.findByRole('button', { name: /start assignment/i })).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('checkbox'));   // recording-consent gate (S-E-2.1)
     fireEvent.click(screen.getByRole('button', { name: /start assignment/i }));
     await waitFor(() => expect(screen.getByPlaceholderText(/answer the question above/i)).toBeInTheDocument());
     expect(screen.getAllByRole('button', { name: /submit assignment/i }).length).toBeGreaterThan(0);
