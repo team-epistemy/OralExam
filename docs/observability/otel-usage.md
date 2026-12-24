@@ -8,13 +8,45 @@ day-to-day reference; the visual schematic is the companion overview.
 
 ## Where to look
 
-- **X-Ray console** (dev, us-west-2): CloudWatch → **X-Ray traces** → *Traces* and
-  *Service map*. The service shows up as **`epistemy-oralexam`**.
+- **Admin dashboard → Traces** *(easiest)*: in the app at **`/admin/traces`**
+  (platform_admin). No AWS login — filter, search, and drill into span trees right
+  in the product. See the next section.
+- **X-Ray console** *(power / raw)*: CloudWatch → **X-Ray traces** → *Traces* and
+  *Service map*. Needs AWS access. Service is **`epistemy-oralexam`** (dev,
+  us-west-2). Best for the service map + ad-hoc filter expressions.
 - **CloudWatch dashboard** (golden signals): dashboard **`epistemy-m3-dev-observability`**
   — ALB p95 latency, 5XX, requests, healthy hosts.
 - **Alarms**: `epistemy-m3-dev-latency-p95-high`, `epistemy-m3-dev-5xx-high`.
+- **CLI**: read-only `aws xray` recipes (bottom of this doc) — for scripts/CI.
 
-Nothing to install — if you can read the dev AWS account, you can read the traces.
+---
+
+## In the admin dashboard — no AWS needed
+
+Most investigation now happens in the app at **`/admin/traces`** (platform_admin
+only). The page calls the backend, which reads X-Ray with the task role — so an
+admin needs **only their app login**, not AWS console access.
+
+- **Quick filters**: **All · Errors · Slow (>3s)** across a **15m / 1h / 6h / 24h**
+  window. "Errors" surfaces faulted `gen_ai` / grading spans; "Slow" the laggy
+  journeys.
+- **Search one session**: type an `epistemy.session.id` into the search box to
+  pull up exactly one student's exam (backed by the indexed X-Ray annotation —
+  see "Make attributes searchable").
+- **Trace list**: each row is method · route · HTTP status · duration, with a red
+  dot on a faulted trace, newest first.
+- **Expand → span tree**: click a row to render the tree
+  (`SERVER → exam.turn → chat <model> …`) with durations, and any faulted span's
+  **provider error message surfaced inline**.
+
+**Typical flow:** set **Errors** → expand a red row → read the `gen_ai` span's
+message (e.g. the LLM provider error). Or **Slow** → expand → see which child
+span ate the time. Reach for the X-Ray console only when you want the service map
+or a filter expression the UI doesn't expose.
+
+Backend: `GET /api/admin/traces?window=&filter=&session=` and
+`GET /api/admin/traces/{id}` (`_register_admin_traces` in `http_app.py`),
+platform_admin-gated, reading X-Ray via the task role.
 
 ---
 
@@ -51,6 +83,10 @@ are redacted at the source.
 ---
 
 ## Three things you'll do most
+
+In the admin Traces page these are the **Errors** / **Slow** / session-search
+controls. Below are the equivalent **X-Ray console** filter expressions — the
+power form, for the service map or a custom query.
 
 ### 1. "Is grading failing / silently degraded?"
 The highest-value query. A failing LLM call is a **faulted `gen_ai` span**, not a
