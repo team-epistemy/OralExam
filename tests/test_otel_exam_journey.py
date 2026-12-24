@@ -17,6 +17,10 @@ from opentelemetry.sdk.trace.export import SimpleSpanProcessor
 from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
 from opentelemetry.trace import SpanKind
 
+# http_app pulls in fastapi; the CI unit-tests job installs only the lean
+# requirements.txt (no fastapi), so skip this module there rather than error
+# the whole collection. It still runs locally and in the full/image env.
+pytest.importorskip("fastapi")
 from backend.app.http_app import _traced
 from backend.observability import (
     add_journey_event,
