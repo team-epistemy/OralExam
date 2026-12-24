@@ -218,6 +218,31 @@ def add_journey_event(name: str, **attributes: _AttrValue) -> None:
     trace.get_current_span().add_event(name, attributes=redact_attributes(attributes))
 
 
+# ── Trace ↔ log correlation (OT-13) ──────────────────────────────────────────
+class _TraceContextFilter(logging.Filter):
+    """Stamp every log record with the active trace/span id, so a log line links
+    to its trace. Always sets the fields (``0`` when there's no active span) so a
+    formatter referencing them never raises — works with or without an exporter."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        ctx = trace.get_current_span().get_span_context()
+        record.otelTraceID = format(ctx.trace_id, "032x") if ctx and ctx.trace_id else "0"
+        record.otelSpanID = format(ctx.span_id, "016x") if ctx and ctx.span_id else "0"
+        return True
+
+
+def install_log_correlation() -> None:
+    """Attach the trace-context filter to the root logger's handlers (OT-13).
+
+    Call after logging is configured. Idempotent — re-adding is a no-op because we
+    skip handlers that already carry the filter.
+    """
+    root = logging.getLogger()
+    for handler in root.handlers:
+        if not any(isinstance(f, _TraceContextFilter) for f in handler.filters):
+            handler.addFilter(_TraceContextFilter())
+
+
 @contextmanager
 def gen_ai_span(
     model: str,
@@ -266,6 +291,7 @@ __all__ = [
     "journey_span",
     "set_journey_attributes",
     "add_journey_event",
+    "install_log_correlation",
     "gen_ai_span",
     "record_gen_ai_usage",
     "redact_attributes",
