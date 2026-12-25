@@ -10,7 +10,8 @@ import type { Material } from '../../api/materials';
 import { listMaterials, reorderMaterials } from '../../api/materials';
 import { createStudentsBatch, dropCourseStudent, resetStudentPassword, createJoinLink } from '../../api/students';
 import { listStudents, deleteCourse, getSyllabus, type Syllabus } from '../../api/courses';
-import { DEFAULT_ORG, appPath } from '../../config';
+import { DEFAULT_ORG, appPath, CAUSAL_BRANCHES } from '../../config';
+import CausalBranches from '../../components/CausalBranches';
 import { getCoursePerformance, getCourseDrill, getCourseParticipation, summarizeClassView, orderDrillSeries, type TopicStat } from '../../api/performance';
 import { isActAs } from '../../lib/actAs';
 import { listFlags, createFlag } from '../../api/flags';
@@ -1359,6 +1360,15 @@ function PerformanceTab({ courseId }: { courseId: string }) {
         <h3 className="text-sm font-semibold text-gray-900">Class performance</h3>
         <span className="text-xs text-gray-500">Anonymized · n = {n} student{n === 1 ? '' : 's'}</span>
       </div>
+
+      {/* Causal branches (P-P-2.x) — behind a flag until confirmed links exist.
+          Phase 3 replaces the heat-map + top gaps below with this. */}
+      {CAUSAL_BRANCHES && (
+        <CausalBranches
+          courseId={courseId}
+          renderGapNote={(conceptId) => <GapNotePanel courseId={courseId} conceptId={conceptId} />}
+        />
+      )}
 
       {/* Participation warning + top gaps / class-even note (P-P-5.2 / 1.1 / 1.2) */}
       {(() => {
