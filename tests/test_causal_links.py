@@ -103,3 +103,15 @@ def test_group_weeks():
     assert C.group_weeks(13) == [(1, 5), (6, 9), (10, 13)]
     assert C.group_weeks(8) == [(1, 4), (5, 8)]
     assert C.group_weeks(3) == [(1, 3)] and C.group_weeks(0) == []
+
+
+import datetime as _dt
+def test_weeks_from_sessions_groups_same_iso_week():
+    s = [{"session_date": _dt.date(2026, 1, 5), "created_at": 1, "in_scope_concepts": ["a", "b"]},
+         {"session_date": _dt.date(2026, 1, 7), "created_at": 2, "in_scope_concepts": ["b", "c"]},
+         {"session_date": _dt.date(2026, 1, 13), "created_at": 3, "in_scope_concepts": ["d"]}]
+    week_of, n = C.weeks_from_sessions(s)
+    assert week_of == {"a": 1, "b": 1, "c": 1, "d": 2} and n == 2   # b's first week wins
+
+def test_weeks_from_sessions_empty():
+    assert C.weeks_from_sessions([]) == ({}, 0)

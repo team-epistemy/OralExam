@@ -98,6 +98,7 @@ GRADES_RELEASE = "/api/assignments/{assignment_id}/grades/release"
 GRADE_OVERRIDE = "/api/grades/{grade_id}/override"
 
 # ── Admin: agent-cohort exam simulations ────────────────────────────────────
+COURSE_PERFORMANCE_BRANCHES = "/api/courses/{course_id}/performance/branches"  # GET causal-branches payload
 ADMIN_ACTIVE_TASKS = "/api/admin/active-tasks"                  # GET app background jobs + ECS deploy status
 ADMIN_TRACES = "/api/admin/traces"                              # GET recent X-Ray trace summaries (errors/slow filters)
 ADMIN_TRACE = "/api/admin/traces/{trace_id}"                    # GET one trace's span tree

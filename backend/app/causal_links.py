@@ -241,3 +241,29 @@ def build_branches(rows, concepts, relations, week_of=None, n_weeks=0,
             "groups": [{"from": a, "to": b} for a, b in group_weeks(n_weeks)],
             "topics": topics, "links": out_links,
             "review_first_overall": review_first_overall(results)}
+
+
+def weeks_from_sessions(sessions):
+    """Map concepts to 1-based week numbers from class sessions (brief Phase-1 step 5).
+
+    ``sessions``: iterable of ``{session_date, created_at, in_scope_concepts}`` (the
+    raw column shapes; ``session_date`` may be None). Ordered by (session_date,
+    created_at) with undated sessions last; sessions in the same ISO calendar week
+    share a number. A concept belongs to the FIRST week whose ``in_scope_concepts``
+    lists it. Returns ``(week_of, n_weeks)``.
+    """
+    def _key(s):
+        d = s.get("session_date")
+        return (0, d, s.get("created_at")) if d is not None else (1, s.get("created_at"))
+    ordered = sorted(sessions or [], key=_key)
+
+    week_of, n_weeks, prev = {}, 0, object()
+    for s in ordered:
+        d = s.get("session_date")
+        cal = d.isocalendar()[:2] if d is not None else ("undated", id(s))
+        if cal != prev:
+            n_weeks += 1
+            prev = cal
+        for c in (s.get("in_scope_concepts") or []):
+            week_of.setdefault(str(c), n_weeks)
+    return week_of, n_weeks
