@@ -118,3 +118,35 @@ def test_compose_above_target_is_not_flagged():
     note = compose_gap_note("IRR", mastery=0.8, weak_prereqs=[], clusters=[])
     assert note["below_target"] is False
     assert "at or above" in note["headline"]
+
+
+# ── reconciled wrappers (brief #1 edge-types, #2 id/label) ────────────────────
+from backend.app.gap_notes import prereq_trace_reconciled, upstream_concepts_reconciled
+
+# concepts carry id + label; graph edges use LABELS; questions/mastery use IDS.
+_CONCEPTS = [{"id": "tvm", "label": "TVM"}, {"id": "npv", "label": "NPV"},
+             {"id": "irr", "label": "IRR"}]
+_REL_LABELS = [
+    {"src": "TVM", "dst": "NPV", "edge_type": "PREREQUISITE_FOR"},
+    {"src": "NPV", "dst": "IRR", "edge_type": "ENABLES"},
+    {"src": "Finance", "dst": "IRR", "edge_type": "IS_A"},          # must NOT count
+]
+_MASTERY_IDS = {"tvm": 0.3, "npv": 0.4, "irr": 0.2}
+
+
+def test_reconciled_trace_matches_id_against_label_edges():
+    # Plain trace (id vs label edges) finds nothing — the bug the wrapper fixes.
+    assert prereq_trace("irr", _REL_LABELS, _MASTERY_IDS, target=0.6,
+                        edge_types={"PREREQUISITE_FOR", "ENABLES"}) == []
+    out = prereq_trace_reconciled("irr", _CONCEPTS, _REL_LABELS, _MASTERY_IDS, target=0.6)
+    assert [w["concept_id"] for w in out] == ["npv", "tvm"]   # nearest first, canonical ids
+
+
+def test_reconciled_trace_excludes_non_prerequisite_edges():
+    out = prereq_trace_reconciled("irr", _CONCEPTS, _REL_LABELS, _MASTERY_IDS, target=0.6)
+    assert all(w["concept_id"] != "Finance" for w in out)     # IS_A never a cause
+
+
+def test_reconciled_upstream_concepts_reconciles_and_filters():
+    out = upstream_concepts_reconciled(["irr"], _CONCEPTS, _REL_LABELS, max_n=5)
+    assert out == ["npv", "tvm"]                               # IS_A 'Finance' excluded

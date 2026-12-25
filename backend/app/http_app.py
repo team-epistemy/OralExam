@@ -65,7 +65,7 @@ from backend.app.performance import (aggregate_performance, session_summary, dri
                                       participation_metrics)
 from backend.app.join_links import evaluate_join_link as _join_status
 from backend.app.session_token import mint as _mint_session
-from backend.app.gap_notes import prereq_trace as _prereq_trace, cluster_errors as _cluster_errors, compose_gap_note as _compose_gap_note, GAP_TARGET as _GAP_TARGET, upstream_concepts as _upstream_concepts
+from backend.app.gap_notes import prereq_trace as _prereq_trace, cluster_errors as _cluster_errors, compose_gap_note as _compose_gap_note, GAP_TARGET as _GAP_TARGET, upstream_concepts as _upstream_concepts, prereq_trace_reconciled as _prereq_trace_reconciled, upstream_concepts_reconciled as _upstream_concepts_reconciled
 from backend.db.postgres import PostgresRepository
 from backend.app import course_access as _ca
 
@@ -3975,7 +3975,11 @@ def _query_topic_gap_note(repo, settings, org_id: str, course_id: str, concept_i
     this_mastery = mastery_of.get(str(concept_id), 0.0)
     label = label_of.get(str(concept_id), str(concept_id))
 
-    weak_prereqs = _prereq_trace(str(concept_id), relations, mastery_of, target=_GAP_TARGET)
+    # Reconcile concept ids vs graph labels and restrict to real prerequisite edge
+    # types (brief #1, #2) — otherwise a course with ids silently traces nothing and
+    # IS_A / CO_REQUIRED links can be named as a cause.
+    weak_prereqs = _prereq_trace_reconciled(concept_id, graph.get("concepts"), relations,
+                                            mastery_of, target=_GAP_TARGET)
 
     # Weak transcript excerpts for THIS concept, to categorize reasoning errors.
     with repo.conn.cursor() as cur:
@@ -5115,7 +5119,7 @@ def _register_questions(app: FastAPI, deps) -> None:
                 prereq_count = 0
                 if req.concept_ids:
                     scope_ids = [c.get("id") or c.get("label", "") for c in concepts]
-                    prereq_ids = set(_upstream_concepts(scope_ids, relations, max_n=2))
+                    prereq_ids = set(_upstream_concepts_reconciled(scope_ids, all_concepts, relations, max_n=2))
                     prereq_concepts = [c for c in all_concepts
                                        if (c.get("id") in prereq_ids or c.get("label") in prereq_ids)]
                     if prereq_concepts:
