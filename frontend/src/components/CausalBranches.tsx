@@ -21,10 +21,13 @@ const reduceMotion = () =>
 // ── Wrapper: fetch + flag mutation + states ─────────────────────────────────
 export default function CausalBranches({
   courseId,
-  renderGapNote,
+  renderTopicDetail,
 }: {
   courseId: string;
-  renderGapNote?: (conceptId: string, label: string) => ReactNode;
+  // Reused from the Performance tab: named-vs-mastered share, module trend, and
+  // reasoning-error clusters for a topic. Kept as a render-prop so this view stays
+  // decoupled from the heat-map's queries.
+  renderTopicDetail?: (conceptId: string, label: string) => ReactNode;
 }) {
   const toast = useToast();
   const { data, isLoading, isError, refetch } = useQuery({
@@ -57,7 +60,7 @@ export default function CausalBranches({
       canFlag={!isActAs(courseId)}
       onFlag={(t) => flag.mutate(t)}
       flagBusy={flag.isPending}
-      renderGapNote={renderGapNote}
+      renderTopicDetail={renderTopicDetail}
     />
   );
 }
@@ -78,13 +81,13 @@ export function CausalBranchesView({
   canFlag,
   onFlag,
   flagBusy,
-  renderGapNote,
+  renderTopicDetail,
 }: {
   data: CourseBranches;
   canFlag: boolean;
   onFlag?: (t: BranchTopicStat) => void;
   flagBusy?: boolean;
-  renderGapNote?: (conceptId: string, label: string) => ReactNode;
+  renderTopicDetail?: (conceptId: string, label: string) => ReactNode;
 }) {
   const topicById = useMemo(
     () => new Map(data.topics.map((t) => [t.concept_id, t])),
@@ -94,7 +97,7 @@ export function CausalBranchesView({
 
   const [focus, setFocus] = useState<string | null>(() => startingFocus(data.topics));
   const [allMode, setAllMode] = useState(false);
-  const [showErrors, setShowErrors] = useState(false);
+  const [showDetail, setShowDetail] = useState(false);
 
   // Empty state: no topics at all (no completed tests).
   if (data.topics.length === 0)
@@ -125,7 +128,7 @@ export function CausalBranchesView({
           ) : allMode || !focusTopic ? (
             <ShowAllTopics data={data} onPick={(id) => { setFocus(id); setAllMode(false); }} />
           ) : (
-            <Graph data={data} focus={focusTopic} labelOf={labelOf} onPick={setFocus} />
+            <Graph data={data} focus={focusTopic} onPick={setFocus} />
           )}
 
           <CourseIndex
@@ -160,9 +163,9 @@ export function CausalBranchesView({
           canFlag={canFlag}
           onFlag={onFlag}
           flagBusy={flagBusy}
-          showErrors={showErrors}
-          setShowErrors={setShowErrors}
-          renderGapNote={renderGapNote}
+          showDetail={showDetail}
+          setShowDetail={setShowDetail}
+          renderTopicDetail={renderTopicDetail}
         />
       </div>
     </Shell>
@@ -173,12 +176,10 @@ export function CausalBranchesView({
 function Graph({
   data,
   focus,
-  labelOf,
   onPick,
 }: {
   data: CourseBranches;
   focus: BranchTopicStat;
-  labelOf: (id: string) => string;
   onPick: (id: string) => void;
 }) {
   const layout = useMemo(() => {
@@ -392,9 +393,9 @@ function SidePanel({
   canFlag,
   onFlag,
   flagBusy,
-  showErrors,
-  setShowErrors,
-  renderGapNote,
+  showDetail,
+  setShowDetail,
+  renderTopicDetail,
 }: {
   data: CourseBranches;
   focus: BranchTopicStat | null;
@@ -403,9 +404,9 @@ function SidePanel({
   canFlag: boolean;
   onFlag?: (t: BranchTopicStat) => void;
   flagBusy?: boolean;
-  showErrors: boolean;
-  setShowErrors: (v: boolean) => void;
-  renderGapNote?: (conceptId: string, label: string) => ReactNode;
+  showDetail: boolean;
+  setShowDetail: (v: boolean) => void;
+  renderTopicDetail?: (conceptId: string, label: string) => ReactNode;
 }) {
   if (!focus)
     return (
@@ -454,13 +455,13 @@ function SidePanel({
         </button>
       )}
 
-      {renderGapNote && (
+      {renderTopicDetail && (
         <div className="border-t border-gray-100 pt-3">
           <button type="button" className="text-[13px] font-semibold text-gray-700"
-            aria-expanded={showErrors} onClick={() => setShowErrors(!showErrors)}>
-            {showErrors ? '▾' : '▸'} Reasoning errors in this topic
+            aria-expanded={showDetail} onClick={() => setShowDetail(!showDetail)}>
+            {showDetail ? '▾' : '▸'} Named vs mastered, module trend, reasoning errors
           </button>
-          {showErrors && <div className="mt-2">{renderGapNote(focus.concept_id, focus.label)}</div>}
+          {showDetail && <div className="mt-2">{renderTopicDetail(focus.concept_id, focus.label)}</div>}
         </div>
       )}
     </aside>
