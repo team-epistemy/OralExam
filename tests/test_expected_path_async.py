@@ -143,7 +143,7 @@ def test_generator_is_bounded(monkeypatch):
     monkeypatch.setattr(http_app, "call_bedrock", fake_call)
     http_app._generate_expected_path(object(), "q text", ["c"])
     assert seen["retries"] == 1
-    assert seen["timeout"] == http_app._EXPECTED_PATH_TIMEOUT_S
+    assert seen["timeout"] == http_app.EXPECTED_PATH_TIMEOUT_S
 
 
 def test_await_returns_immediately_when_nothing_is_in_flight(monkeypatch):

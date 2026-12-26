@@ -14,7 +14,7 @@ import { API_BASE_URL } from '../../config';
 import DocumentViewerModal from '../../components/DocumentViewerModal';
 import { EDSGauge, EDSBreakdown, EDSExplainer } from '../../components/Eds';
 import type { ExamQuestion, AnswerResponse, EDSComponents } from '../../api/exam';
-import { DEFAULT_MAX_TURNS } from '../../config';
+import { DEFAULT_MAX_TURNS, TIMER_WARNING_SECONDS, TIMER_CRITICAL_SECONDS } from '../../config';
 
 // ── Types ────────────────────────────────────────────────────────────────────
 
@@ -42,8 +42,6 @@ interface QuestionState {
 
 type Phase = 'loading' | 'ready' | 'taking' | 'review' | 'done';
 
-const TIMER_WARNING_SECONDS = 5 * 60;
-const TIMER_CRITICAL_SECONDS = 60;
 const STORAGE_KEY_PREFIX = 'epistemy_exam_';
 
 // ── Session Persistence ─────────────────────────────────────────────────────

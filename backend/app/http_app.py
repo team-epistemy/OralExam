@@ -35,6 +35,17 @@ from backend.constants import (
     MIN_MATERIAL_WEEK, MAX_MATERIAL_WEEK,
     DEMO_LINK_DEFAULT_DAYS, DEMO_LINK_MAX_DAYS,
     DEMO_LINK_DEFAULT_ATTEMPTS, DEMO_LINK_MAX_ATTEMPTS,
+    EXPECTED_PATH_TIMEOUT_S, LLM_MAX_TOKENS_EXPECTED_PATH, EXPECTED_PATH_WAIT_S,
+    PREVIEW_EXPECTED_PATH_WAIT_S, EVAL_TIMEOUT_S, REGEN_LLM_TIMEOUT_S,
+    LLM_MAX_TOKENS_REGENERATE, LLM_WARMUP_TIMEOUT_S, GAP_CAUSE_TIMEOUT_S,
+    LLM_MAX_TOKENS_GAP_CAUSES,
+    DEFAULT_GENERATE_COUNT, DEFAULT_EXAM_QUESTION_COUNT, DEFAULT_EXAM_MINUTES,
+    MIN_EXAM_MINUTES, MAX_EXAM_MINUTES, MAX_QUESTION_POINTS, MAX_TIME_LIMIT_MINUTES,
+    MIN_ANSWER_TIME_LIMIT_S, MAX_ANSWER_TIME_LIMIT_S, ALTERNATE_QUESTION_TYPES,
+    JOIN_LINK_DEFAULT_DAYS, JOIN_LINK_MAX_DAYS, DEFAULT_SEARCH_K, MAX_SEARCH_K,
+    GAP_NOTE_MAX_EXCERPTS, GAP_NOTE_EXCERPT_CHARS, NAVIGATE_DEST_CAP,
+    SIM_DEFAULT_AGENTS, SIM_MAX_AGENTS, DEFAULT_MAX_FOLLOWUPS, SIM_MAX_FOLLOWUPS,
+    MAX_UPLOAD_BYTES,
 )
 from backend.models import Role, IngestRequest, NON_GRAPH_SOURCE_TYPES
 from backend.api.service import AuthorizationError
@@ -774,7 +785,7 @@ def _warmup_llm(settings) -> None:
         client = _get_anthropic_client(settings)  # SM fetch + import + construct
         for model in (HYBRID_PROBE_MODEL, sonnet):
             try:
-                client.with_options(timeout=15).messages.create(
+                client.with_options(timeout=LLM_WARMUP_TIMEOUT_S).messages.create(
                     model=model, max_tokens=1,
                     messages=[{"role": "user", "content": "warmup"}])
             except Exception as exc:  # noqa: BLE001
@@ -854,9 +865,9 @@ def _generate_expected_path(settings, question_text: str, concept_labels: list) 
         # bounded is the retry budget and the wall clock: a malformed sample used to
         # cost up to 3 sequential ~10s calls, which is what pushed a first answer
         # past CloudFront's 60s origin read timeout.
-        return call_bedrock(settings, system_prompt, user_msg, max_tokens=3000,
+        return call_bedrock(settings, system_prompt, user_msg, max_tokens=LLM_MAX_TOKENS_EXPECTED_PATH,
                             temperature=0.1, retries=1,
-                            timeout=_EXPECTED_PATH_TIMEOUT_S)
+                            timeout=EXPECTED_PATH_TIMEOUT_S)
     except Exception:
         return {"nodes": [], "edges": [], "extensions": []}
 
@@ -865,27 +876,7 @@ def _generate_expected_path(settings, question_text: str, concept_labels: list) 
 # assign_questions queues it right after the insert, and submit_answer queues it for
 # any question that somehow still lacks one. The in-flight set stops concurrent
 # sub-turns (or two students on the same question) firing duplicate calls.
-# Not a request-sized budget: this call runs in a background thread, so the 60s
-# CloudFront origin read timeout that bounds student traffic does not apply to it,
-# and a student's exposure is capped separately by _EXPECTED_PATH_WAIT_S below.
-# Killing a slow generation early only means the rubric is missing for the next
-# turn too, so the budget is generous relative to the ~10s a healthy call takes —
-# but it stays under 60s so the number can never be mistaken for a request budget
-# if this ever moves onto a request path.
-_EXPECTED_PATH_TIMEOUT_S = 40
-# How long an answer will wait for an already-queued path rather than grade
-# without one. This one IS inside a request, so it stays far under the 60s
-# CloudFront origin timeout.
-_EXPECTED_PATH_WAIT_S = 6.0
-# A professor's dry-run (is_preview) answers seconds after the draft was built, so
-# the queued paths usually haven't landed inside the student budget — which left
-# preview EDS on the no-path rubric. Previews aren't latency-critical and exist to
-# verify scoring, so they wait longer (still well under the 60s origin timeout).
-_PREVIEW_EXPECTED_PATH_WAIT_S = 25.0
-# The per-turn evaluation call, which every answer pays. A healthy one is ~2-4s
-# (max_tokens is only 500), so 20s is well clear of normal variance while keeping a
-# stalled call from riding to CloudFront's 60s cut-off and 504ing mid-exam.
-_EVAL_TIMEOUT_S = 20
+# Budgets: EXPECTED_PATH_TIMEOUT_S / EXPECTED_PATH_WAIT_S in backend/constants.py.
 _INFLIGHT_PATHS: set = set()
 _INFLIGHT_PATHS_LOCK = threading.Lock()
 
@@ -1470,7 +1461,7 @@ JOIN_URL_BASE = "https://www.epistemy.ai/app/join/"
 class JoinLinkCreateRequest(BaseModel):
     """POST body: mint a credential-free join link for one enrolled student (S-E-1.1)."""
     student_email: str
-    days: int = Field(default=14, ge=1, le=120)
+    days: int = Field(default=JOIN_LINK_DEFAULT_DAYS, ge=1, le=JOIN_LINK_MAX_DAYS)
 
 
 class DemoLinkCreateRequest(BaseModel):
@@ -1585,7 +1576,7 @@ def _demo_answer_turn(repo, settings, org_id, course_id, student_id, session_id,
         try:
             cj = call_bedrock(settings, build_clarifier_prompt(question_text, answer_text),
                               answer_text, max_tokens=LLM_MAX_TOKENS_EVALUATION,
-                              temperature=0.3, retries=1, timeout=_EVAL_TIMEOUT_S)
+                              temperature=0.3, retries=1, timeout=EVAL_TIMEOUT_S)
             reply = (cj.get("clarification") or "").strip()
         except Exception as exc:
             logger.warning("demo clarifier failed: %s", exc)
@@ -1621,7 +1612,7 @@ def _demo_answer_turn(repo, settings, org_id, course_id, student_id, session_id,
     try:
         parsed = call_bedrock(settings, system_prompt, ctx,
                               max_tokens=LLM_MAX_TOKENS_EVALUATION, temperature=0.1,
-                              retries=1, timeout=_EVAL_TIMEOUT_S)
+                              retries=1, timeout=EVAL_TIMEOUT_S)
         answered = bool(parsed.get("answered", False)); adequate = bool(parsed.get("adequate", False))
         feedback = (parsed.get("feedback") or "").strip(); probe = (parsed.get("probe") or "").strip()
         move_on_flag = bool(parsed.get("move_on_intent", False))
@@ -3474,7 +3465,7 @@ class SearchRequest(BaseModel):
     """POST body for /courses/{course_id}/search."""
 
     query: str = Field(..., min_length=1, max_length=500)
-    k: int = Field(default=10, ge=1, le=50)
+    k: int = Field(default=DEFAULT_SEARCH_K, ge=1, le=MAX_SEARCH_K)
     material_version_ids: Optional[List[str]] = None
 
 
@@ -4075,9 +4066,6 @@ def _query_assignment_digest(repo, org_id: str, course_id: str, assignment_id: s
             "completed": completed, "enrolled": enrolled}
 
 
-# How many weak-answer excerpts to feed the categorizer, and how long each may be.
-_GAP_NOTE_MAX_EXCERPTS = 40
-_GAP_NOTE_EXCERPT_CHARS = 600
 
 
 def _categorize_concept_errors(settings, label: str, answers: list) -> list:
@@ -4096,7 +4084,7 @@ def _categorize_concept_errors(settings, label: str, answers: list) -> list:
         from backend.bedrock_helper import _get_anthropic_client
         client = _get_anthropic_client(settings)
         numbered = "\n".join(
-            f"[{i}] {a['excerpt'][:_GAP_NOTE_EXCERPT_CHARS]}" for i, a in enumerate(answers))
+            f"[{i}] {a['excerpt'][:GAP_NOTE_EXCERPT_CHARS]}" for i, a in enumerate(answers))
         system = (
             "You analyze student exam answers about one concept and label the SINGLE most "
             "salient reasoning error in each, if any. Use a SHORT shared cause label (3-6 words) "
@@ -4104,8 +4092,8 @@ def _categorize_concept_errors(settings, label: str, answers: list) -> list:
             "Answers that show no clear error get cause null. Return ONLY a JSON array of "
             '{"i": <index>, "cause": <string|null>}, one per answer.')
         user = f"Concept: {label}\n\nAnswers:\n{numbered}"
-        resp = client.with_options(timeout=30).messages.create(
-            model=HYBRID_PROBE_MODEL, max_tokens=1500,
+        resp = client.with_options(timeout=GAP_CAUSE_TIMEOUT_S).messages.create(
+            model=HYBRID_PROBE_MODEL, max_tokens=LLM_MAX_TOKENS_GAP_CAUSES,
             system=system, messages=[{"role": "user", "content": user}])
         text = "".join(getattr(b, "text", "") for b in resp.content).strip()
         start, end = text.find("["), text.rfind("]")
@@ -4187,7 +4175,7 @@ def _query_topic_gap_note(repo, settings, org_id: str, course_id: str, concept_i
         node = float((comp or {}).get("node_score") or 0) if isinstance(comp, dict) else 0.0
         if node < 0.5:
             answers.append({"student_id": sid, "excerpt": ans.strip()})
-    answers = answers[:_GAP_NOTE_MAX_EXCERPTS]
+    answers = answers[:GAP_NOTE_MAX_EXCERPTS]
 
     categorized = _categorize_concept_errors(settings, label, answers)
     clusters = _cluster_errors(categorized)
@@ -4711,10 +4699,6 @@ def _query_graph_version(repo, org_id: str, course_id: str) -> dict:
     }
 
 
-# Wall-clock cap for the synchronous Regenerate LLM call. Kept well under the
-# 60s CloudFront origin timeout so a slow model degrades to the stored bank
-# (returning questions) instead of the connection dropping ("Load failed").
-REGEN_LLM_TIMEOUT_S = 45
 
 
 def _generate_concept_banks(settings, concepts: list, relations: list, difficulty: str) -> dict:
@@ -4766,7 +4750,7 @@ def _generate_concept_banks(settings, concepts: list, relations: list, difficult
         # degrade to the concepts' stored bank (authored async at graph-build time),
         # so Regenerate always returns questions instead of "Load failed".
         data = call_bedrock(settings, system_prompt, user,
-                            max_tokens=8000, temperature=0.6,
+                            max_tokens=LLM_MAX_TOKENS_REGENERATE, temperature=0.6,
                             retries=1, timeout=REGEN_LLM_TIMEOUT_S)
     except Exception as exc:  # noqa: BLE001 - degrade to stored bank, assignment still works
         logger.warning("per-assignment question generation failed (%s) — using stored bank", exc)
@@ -4781,14 +4765,14 @@ def _generate_concept_banks(settings, concepts: list, relations: list, difficult
 class UpdateQuestionRequest(BaseModel):
     """PUT body for updating a question's text and/or points."""
     text: Optional[str] = Field(default=None, min_length=1, max_length=5000)
-    points: Optional[int] = Field(default=None, ge=1, le=10)
+    points: Optional[int] = Field(default=None, ge=1, le=MAX_QUESTION_POINTS)
 
 
 class GenerateQuestionsRequest(BaseModel):
     """POST body for question generation."""
     concept_ids: Optional[List[str]] = None
     material_version_ids: Optional[List[str]] = None
-    count: int = Field(default=5, ge=1, le=MAX_QUESTION_COUNT)
+    count: int = Field(default=DEFAULT_GENERATE_COUNT, ge=1, le=MAX_QUESTION_COUNT)
     difficulty: str = Field(default="balanced", pattern=r"^(recall|balanced|deep)$")
     domain: str = Field(default="general", min_length=1, max_length=200)
 
@@ -4796,8 +4780,8 @@ class GenerateQuestionsRequest(BaseModel):
 class BuildExamRequest(BaseModel):
     """POST body for deterministic exam assembly (3 variants, no LLM)."""
     concept_ids: Optional[List[str]] = None
-    q_count: int = Field(default=12, ge=1, le=MAX_QUESTION_COUNT)
-    exam_len: int = Field(default=30, ge=5, le=180)
+    q_count: int = Field(default=DEFAULT_EXAM_QUESTION_COUNT, ge=1, le=MAX_QUESTION_COUNT)
+    exam_len: int = Field(default=DEFAULT_EXAM_MINUTES, ge=MIN_EXAM_MINUTES, le=MAX_EXAM_MINUTES)
     difficulty: str = Field(default="balanced", pattern=r"^(recall|balanced|deep)$")
 
 
@@ -4827,7 +4811,7 @@ class AssignExamRequest(BaseModel):
     # Optional per-answer time limit (seconds). None = no per-answer limit (default);
     # the whole-exam duration_minutes still applies. Lockdown deterrent: leaves no
     # time to look an answer up in another tab.
-    answer_time_limit_seconds: Optional[int] = Field(default=None, ge=15, le=1800)
+    answer_time_limit_seconds: Optional[int] = Field(default=None, ge=MIN_ANSWER_TIME_LIMIT_S, le=MAX_ANSWER_TIME_LIMIT_S)
     assignment_type: str = Field(default="assignment", pattern=r"^(practice|assignment|exam)$")
     # Case-based assessment: when true, students can open the course reference
     # materials ("View Case") during the exam. Default off (issue S-E-2.1#2).
@@ -4857,7 +4841,7 @@ class UpdateAssignmentRequest(BaseModel):
     # Optional per-answer time limit (seconds). None = no per-answer limit (default);
     # the whole-exam duration_minutes still applies. Lockdown deterrent: leaves no
     # time to look an answer up in another tab.
-    answer_time_limit_seconds: Optional[int] = Field(default=None, ge=15, le=1800)
+    answer_time_limit_seconds: Optional[int] = Field(default=None, ge=MIN_ANSWER_TIME_LIMIT_S, le=MAX_ANSWER_TIME_LIMIT_S)
     assignment_type: str = Field(default="assignment", pattern=r"^(practice|assignment|exam)$")
     include_case: bool = False
     session_id: Optional[str] = None
@@ -5161,8 +5145,6 @@ def pick_alternate_text(bank: list, used_texts) -> Optional[str]:
     return None
 
 
-# Assignment types where a student may ask for an alternate question.
-ALTERNATE_QUESTION_TYPES = ("practice", "assignment")
 
 
 def _alternate_replacement(repo, settings, *, org_id, course_id, created_by, session_id,
@@ -6211,8 +6193,6 @@ _INTEGRITY_EVENTS = frozenset({
     "navigate_away",   # left the portal to another site (S-C-4.2)
 })
 
-# How many distinct off-portal destinations to retain per session (most recent).
-_NAVIGATE_DEST_CAP = 20
 
 
 class AssignmentSettingsRequest(BaseModel):
@@ -6221,7 +6201,7 @@ class AssignmentSettingsRequest(BaseModel):
     All optional — an omitted field is left unchanged. deadline_at is an ISO-8601
     string, or null/"" to clear it (distinguished from omitted via model_fields_set)."""
     deadline_at: Optional[str] = Field(default=None, max_length=64)
-    time_limit_minutes: Optional[int] = Field(default=None, ge=1, le=100000)
+    time_limit_minutes: Optional[int] = Field(default=None, ge=1, le=MAX_TIME_LIMIT_MINUTES)
     max_attempts: Optional[int] = Field(default=None, ge=1, le=MAX_ATTEMPTS_LIMIT)
     # Answers per question (opening answer + follow-ups); null clears → DEFAULT_MAX_TURNS.
     max_turns: Optional[int] = Field(default=None, ge=1, le=MAX_TURNS_LIMIT)
@@ -7359,7 +7339,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     # the student budget — which left preview EDS stuck on the no-path
                     # rubric. Previews aren't latency-critical and exist precisely to
                     # verify scoring, so wait longer for them to get real EDS from turn 1.
-                    path_budget = _PREVIEW_EXPECTED_PATH_WAIT_S if is_preview else _EXPECTED_PATH_WAIT_S
+                    path_budget = PREVIEW_EXPECTED_PATH_WAIT_S if is_preview else EXPECTED_PATH_WAIT_S
                     with _timed("rubric_wait", qid=question_id[:8], preview=is_preview):
                         expected_path = _await_expected_path(
                             repo, question_id, path_budget)
@@ -7454,7 +7434,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         cj = call_bedrock(
                             settings, build_clarifier_prompt(question_text, req.answer_text),
                             req.answer_text, max_tokens=LLM_MAX_TOKENS_EVALUATION,
-                            temperature=0.3, retries=1, timeout=_EVAL_TIMEOUT_S)
+                            temperature=0.3, retries=1, timeout=EVAL_TIMEOUT_S)
                         txt = (cj.get("clarification") or "").strip()
                     except Exception as exc:
                         logger.warning("clarifier call failed: %s", exc)
@@ -7576,7 +7556,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         pj = call_bedrock(settings, probe_sys, ctx,
                                           max_tokens=LLM_MAX_TOKENS_EVALUATION,
                                           temperature=0.2, model=HYBRID_PROBE_MODEL,
-                                          retries=1, timeout=_EVAL_TIMEOUT_S)
+                                          retries=1, timeout=EVAL_TIMEOUT_S)
                         h_answered = bool(pj.get("answered", False))
                         h_adequate = bool(pj.get("adequate", False))
                         h_feedback = (pj.get("feedback") or "").strip()
@@ -7656,7 +7636,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         parsed = call_bedrock(
                             settings, system_prompt, ctx,
                             max_tokens=LLM_MAX_TOKENS_EVALUATION, temperature=0.1,
-                            retries=1, timeout=_EVAL_TIMEOUT_S,
+                            retries=1, timeout=EVAL_TIMEOUT_S,
                         )
                     answered = bool(parsed.get("answered", False))
                     adequate = bool(parsed.get("adequate", False))
@@ -7993,7 +7973,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                             if dest:
                                 dl = [d for d in (flags.get("navigate_destinations") or []) if d != dest]
                                 dl.append(dest)
-                                flags["navigate_destinations"] = dl[-_NAVIGATE_DEST_CAP:]
+                                flags["navigate_destinations"] = dl[-NAVIGATE_DEST_CAP:]
                             cur.execute(
                                 "UPDATE exam_session SET integrity_flags = %s::jsonb WHERE session_id = %s::uuid",
                                 (_json.dumps(flags), session_id))
@@ -9231,9 +9211,9 @@ def _heuristic_eval(answer_text: str) -> tuple:
 class SimulationRequest(BaseModel):
     """POST body to launch an agent-cohort simulation over an assignment."""
     assignment_id: str
-    num_agents: int = Field(4, ge=1, le=10)
+    num_agents: int = Field(SIM_DEFAULT_AGENTS, ge=1, le=SIM_MAX_AGENTS)
     curve: str = "linear"                 # "linear" | "bell"
-    max_followups: int = Field(2, ge=0, le=4)
+    max_followups: int = Field(DEFAULT_MAX_FOLLOWUPS, ge=0, le=SIM_MAX_FOLLOWUPS)
 
 
 def _ensure_agent_sim_table(repo) -> None:

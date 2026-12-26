@@ -35,3 +35,31 @@ export const MAX_MATERIAL_WEEK = 30;
 // Credential-free demo links ("Share as demo" mints with these defaults).
 export const DEMO_LINK_DEFAULT_DAYS = 45;
 export const DEMO_LINK_DEFAULT_ATTEMPTS = 50;
+
+// ── Assignment form ──────────────────────────────────────────────────────────
+// Bounds mirror backend/constants.py (MAX_QUESTION_COUNT, *_EXAM_MINUTES,
+// *_ANSWER_TIME_LIMIT_S); the defaults are what the create form starts with.
+export const MAX_QUESTION_COUNT = 50;
+export const FORM_DEFAULT_QUESTION_COUNT = 8;
+export const DEFAULT_EXAM_MINUTES = 30;
+export const MIN_EXAM_MINUTES = 5;
+export const MAX_EXAM_MINUTES = 180;
+export const MIN_ANSWER_TIME_LIMIT_S = 15;
+export const MAX_ANSWER_TIME_LIMIT_S = 1800;
+export const ANSWER_TIME_LIMIT_STEP_S = 15;
+export const FORM_DEFAULT_ANSWER_TIME_LIMIT_S = 120;
+
+// ── Exam timer ───────────────────────────────────────────────────────────────
+// Remaining time at which the countdown turns amber, then red.
+export const TIMER_WARNING_SECONDS = 5 * 60;
+export const TIMER_CRITICAL_SECONDS = 60;
+
+// ── Professor dry-run drafts ─────────────────────────────────────────────────
+// How often an open preview re-marks its draft alive, and when an un-beaten
+// draft counts as abandoned (and is swept).
+export const PREVIEW_HEARTBEAT_MS = 30_000;
+export const PREVIEW_STALE_MS = 2 * 60_000;
+
+// ── Agent simulations (admin) ────────────────────────────────────────────────
+export const SIM_MAX_AGENTS = 10;               // backend SIM_MAX_AGENTS
+export const SIM_FORM_DEFAULT_AGENTS = 5;
