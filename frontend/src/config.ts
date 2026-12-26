@@ -13,3 +13,25 @@ export function appPath(path: string): string {
   const base = (import.meta.env.BASE_URL || '/').replace(/\/+$/, '');
   return `${base}${path.startsWith('/') ? path : `/${path}`}`;
 }
+
+// ── Assessment limits ────────────────────────────────────────────────────────
+// Mirrors backend/constants.py (the server enforces them) — keep the two in step.
+
+// Completed attempts a student gets when the professor hasn't set max_attempts.
+export const DEFAULT_MAX_ATTEMPTS: Record<string, number> = { practice: 5, assignment: 1, exam: 1 };
+export const MAX_ATTEMPTS_LIMIT = 500;
+export function defaultAttemptsFor(assignmentType?: string | null): number {
+  return DEFAULT_MAX_ATTEMPTS[assignmentType || 'assignment'] ?? DEFAULT_MAX_ATTEMPTS.assignment;
+}
+
+// Student answers per question (opening answer + follow-ups).
+export const DEFAULT_MAX_TURNS = 5;
+export const MAX_TURNS_LIMIT = 20;
+
+// Course weeks a material can be assigned to; unassigned = MIN_MATERIAL_WEEK.
+export const MIN_MATERIAL_WEEK = 0;
+export const MAX_MATERIAL_WEEK = 30;
+
+// Credential-free demo links ("Share as demo" mints with these defaults).
+export const DEMO_LINK_DEFAULT_DAYS = 45;
+export const DEMO_LINK_DEFAULT_ATTEMPTS = 50;

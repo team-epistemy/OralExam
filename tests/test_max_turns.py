@@ -9,7 +9,7 @@ import pytest
 try:
     from backend.app import http_app
     from backend.app.http_app import (
-        DEFAULT_MAX_TURNS, MAX_TURNS_CAP, AssignmentSettingsRequest,
+        DEFAULT_MAX_TURNS, MAX_TURNS_LIMIT, AssignmentSettingsRequest,
         count_counted_answers, effective_max_turns,
     )
 except Exception as exc:  # pragma: no cover
@@ -30,7 +30,7 @@ def test_professor_setting_wins():
 
 
 def test_setting_is_capped():
-    assert effective_max_turns({"max_turns": 999}) == MAX_TURNS_CAP
+    assert effective_max_turns({"max_turns": 999}) == MAX_TURNS_LIMIT
 
 
 @pytest.mark.parametrize("bad", [0, -2, None, "x", True])

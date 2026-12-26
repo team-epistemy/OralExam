@@ -31,8 +31,7 @@ export interface Material {
   week?: number;
 }
 
-export const MIN_WEEK = 0;
-export const MAX_WEEK = 30;
+export { MIN_MATERIAL_WEEK as MIN_WEEK, MAX_MATERIAL_WEEK as MAX_WEEK } from '../config';
 
 // Assign an uploaded material to a course week (0–30). Organisational only.
 export async function setMaterialWeek(materialId: string, week: number): Promise<{ material_id: string; week: number }> {

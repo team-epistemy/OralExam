@@ -31,6 +31,10 @@ from backend.constants import (
     MAX_QUESTION_COUNT, MAX_ANSWER_LENGTH, LLM_MAX_TOKENS_GENERATION,
     LLM_MAX_TOKENS_EVALUATION, LLM_MAX_TOKENS_GRAPH,
     compute_eds,
+    DEFAULT_MAX_ATTEMPTS, MAX_ATTEMPTS_LIMIT, DEFAULT_MAX_TURNS, MAX_TURNS_LIMIT,
+    MIN_MATERIAL_WEEK, MAX_MATERIAL_WEEK,
+    DEMO_LINK_DEFAULT_DAYS, DEMO_LINK_MAX_DAYS,
+    DEMO_LINK_DEFAULT_ATTEMPTS, DEMO_LINK_MAX_ATTEMPTS,
 )
 from backend.models import Role, IngestRequest, NON_GRAPH_SOURCE_TYPES
 from backend.api.service import AuthorizationError
@@ -1469,23 +1473,17 @@ class JoinLinkCreateRequest(BaseModel):
     days: int = Field(default=14, ge=1, le=120)
 
 
-# Demo links (incl. the professor "Share as demo" button, which mints with
-# defaults): valid this many days, for this many attempts.
-DEMO_LINK_DEFAULT_DAYS = 45
-DEMO_LINK_DEFAULT_ATTEMPTS = 50
-
-
 class DemoLinkCreateRequest(BaseModel):
     """POST body: mint a demo link for one assignment."""
     assignment_id: str
-    days: int = Field(default=DEMO_LINK_DEFAULT_DAYS, ge=1, le=60)
-    max_attempts: int = Field(default=DEMO_LINK_DEFAULT_ATTEMPTS, ge=1, le=500)
+    days: int = Field(default=DEMO_LINK_DEFAULT_DAYS, ge=1, le=DEMO_LINK_MAX_DAYS)
+    max_attempts: int = Field(default=DEMO_LINK_DEFAULT_ATTEMPTS, ge=1, le=DEMO_LINK_MAX_ATTEMPTS)
 
 
 class DemoLinkOptionsRequest(BaseModel):
-    """POST body (assignment-scoped mint): expiry + attempt-cap knobs (defaults 45 days / 50 attempts)."""
-    days: int = Field(default=DEMO_LINK_DEFAULT_DAYS, ge=1, le=60)
-    max_attempts: int = Field(default=DEMO_LINK_DEFAULT_ATTEMPTS, ge=1, le=500)
+    """POST body (assignment-scoped mint): expiry + attempt-cap knobs (DEMO_LINK_DEFAULT_*)."""
+    days: int = Field(default=DEMO_LINK_DEFAULT_DAYS, ge=1, le=DEMO_LINK_MAX_DAYS)
+    max_attempts: int = Field(default=DEMO_LINK_DEFAULT_ATTEMPTS, ge=1, le=DEMO_LINK_MAX_ATTEMPTS)
 
 
 class DemoTTSRequest(BaseModel):
@@ -2132,7 +2130,7 @@ class MaterialOrderRequest(BaseModel):
 
 class MaterialWeekRequest(BaseModel):
     """PUT body: the course week (0–30) a material belongs to. 0 = unassigned."""
-    week: int = Field(..., ge=0, le=30)
+    week: int = Field(..., ge=MIN_MATERIAL_WEEK, le=MAX_MATERIAL_WEEK)
 
 
 class AdminSupportRequest(BaseModel):
@@ -3599,10 +3597,6 @@ def _assignment_is_practice(cur, assignment_id: str) -> bool:
     return _assignment_type(cur, assignment_id) == "practice"
 
 
-# Attempts a student gets when the professor hasn't set max_attempts.
-DEFAULT_MAX_ATTEMPTS = {"practice": 5, "assignment": 1, "exam": 1}
-
-
 def effective_max_attempts(assignment_type: Optional[str], config) -> int:
     """Completed attempts a student may make: the professor's config.max_attempts
     if set (>= 1), else the per-type default (practice 5, assignment/exam 1)."""
@@ -3613,7 +3607,8 @@ def effective_max_attempts(assignment_type: Optional[str], config) -> int:
         n = 0
     if n >= 1:
         return n
-    return DEFAULT_MAX_ATTEMPTS.get(assignment_type or "assignment", 1)
+    return DEFAULT_MAX_ATTEMPTS.get(assignment_type or "assignment",
+                                    DEFAULT_MAX_ATTEMPTS["assignment"])
 
 
 def count_counted_answers(answers) -> int:
@@ -3623,22 +3618,16 @@ def count_counted_answers(answers) -> int:
                if (a or "").strip() and not _looks_like_clarifying_question(a))
 
 
-# Student answers allowed per question (the opening answer + follow-ups) when the
-# professor hasn't set config.max_turns. Same default for every assignment type.
-DEFAULT_MAX_TURNS = 5
-MAX_TURNS_CAP = 20
-
-
 def effective_max_turns(config) -> int:
     """Answers a student may give per question: the professor's config.max_turns
-    if set (1..MAX_TURNS_CAP), else DEFAULT_MAX_TURNS."""
+    if set (1..MAX_TURNS_LIMIT), else DEFAULT_MAX_TURNS."""
     raw = config.get("max_turns") if isinstance(config, dict) else None
     try:
         n = int(raw) if raw is not None and not isinstance(raw, bool) else 0
     except (TypeError, ValueError):
         n = 0
     if n >= 1:
-        return min(n, MAX_TURNS_CAP)
+        return min(n, MAX_TURNS_LIMIT)
     return DEFAULT_MAX_TURNS
 
 
@@ -6233,9 +6222,9 @@ class AssignmentSettingsRequest(BaseModel):
     string, or null/"" to clear it (distinguished from omitted via model_fields_set)."""
     deadline_at: Optional[str] = Field(default=None, max_length=64)
     time_limit_minutes: Optional[int] = Field(default=None, ge=1, le=100000)
-    max_attempts: Optional[int] = Field(default=None, ge=1, le=500)
-    # Answers per question (opening answer + follow-ups); null clears → default 5.
-    max_turns: Optional[int] = Field(default=None, ge=1, le=20)
+    max_attempts: Optional[int] = Field(default=None, ge=1, le=MAX_ATTEMPTS_LIMIT)
+    # Answers per question (opening answer + follow-ups); null clears → DEFAULT_MAX_TURNS.
+    max_turns: Optional[int] = Field(default=None, ge=1, le=MAX_TURNS_LIMIT)
 
 
 class IntegrityEventRequest(BaseModel):

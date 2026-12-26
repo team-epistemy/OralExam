@@ -12,6 +12,7 @@ import QuestionSourceLine from '../../components/QuestionSourceLine';
 import { Breadcrumbs } from '../../components/Breadcrumbs';
 import { useToast } from '../../components/Toast';
 import { Volume2 } from 'lucide-react';
+import { DEFAULT_MAX_TURNS, MAX_TURNS_LIMIT, MAX_ATTEMPTS_LIMIT, defaultAttemptsFor } from '../../config';
 
 // Re-listen to a recorded answer (Phase B): fetch a short-lived presigned URL on
 // demand and play it inline, so a professor can confirm a suspected mishear.
@@ -392,7 +393,7 @@ export default function GradeView() {
           timeLimit={(assignment?.config?.['time_limit_minutes'] as number | undefined) ?? null}
           maxAttempts={(assignment?.config?.['max_attempts'] as number | undefined) ?? null}
           maxTurns={(assignment?.config?.['max_turns'] as number | undefined) ?? null}
-          defaultAttempts={assignment?.assignment_type === 'practice' ? 5 : 1}
+          defaultAttempts={defaultAttemptsFor(assignment?.assignment_type)}
           saving={settingsMutation.isPending}
           onClose={() => setShowSettings(false)}
           onSave={(body) => settingsMutation.mutate(body)}
@@ -441,17 +442,13 @@ function toLocalInput(iso: string | null): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-// Turns per question: backend DEFAULT_MAX_TURNS / MAX_TURNS_CAP.
-const DEFAULT_TURNS = 5;
-const MAX_TURNS_LIMIT = 20;
-
 function SettingsModal({ deadlineAt, timeLimit, maxAttempts, maxTurns, defaultAttempts, saving, onClose, onSave }: {
   deadlineAt: string | null;
   timeLimit: number | null;
   maxAttempts: number | null;
-  // Answers per question; null = default (DEFAULT_TURNS, backend DEFAULT_MAX_TURNS).
+  // Answers per question; null = DEFAULT_MAX_TURNS.
   maxTurns: number | null;
-  // Applied when Attempts is left blank: practice 5, assignment/exam 1 (backend DEFAULT_MAX_ATTEMPTS).
+  // Applied when Attempts is left blank (DEFAULT_MAX_ATTEMPTS by type).
   defaultAttempts: number;
   saving: boolean;
   onClose: () => void;
@@ -492,16 +489,16 @@ function SettingsModal({ deadlineAt, timeLimit, maxAttempts, maxTurns, defaultAt
             </label>
             <label className="block">
               <span className="text-xs font-medium text-gray-600">Attempts</span>
-              <input type="number" min={1} max={500} value={attempts} onChange={(e) => setAttempts(e.target.value)} placeholder={`default (${defaultAttempts})`}
+              <input type="number" min={1} max={MAX_ATTEMPTS_LIMIT} value={attempts} onChange={(e) => setAttempts(e.target.value)} placeholder={`default (${defaultAttempts})`}
                      className="mt-1 w-full border border-gray-300 rounded-lg px-3 py-2 text-sm" />
               <span className="text-[11px] text-gray-400">Max times a student can take it. Blank = {defaultAttempts}.</span>
             </label>
           </div>
           <label className="block">
             <span className="text-xs font-medium text-gray-600">Turns per question</span>
-            <input type="number" min={1} max={MAX_TURNS_LIMIT} value={turns} onChange={(e) => setTurns(e.target.value)} placeholder={`default (${DEFAULT_TURNS})`}
+            <input type="number" min={1} max={MAX_TURNS_LIMIT} value={turns} onChange={(e) => setTurns(e.target.value)} placeholder={`default (${DEFAULT_MAX_TURNS})`}
                    className="mt-1 w-full border border-gray-300 rounded-lg px-3 py-2 text-sm" />
-            <span className="text-[11px] text-gray-400">Max answers a student gives per question, including follow-ups (1–{MAX_TURNS_LIMIT}). Blank = {DEFAULT_TURNS}.</span>
+            <span className="text-[11px] text-gray-400">Max answers a student gives per question, including follow-ups (1–{MAX_TURNS_LIMIT}). Blank = {DEFAULT_MAX_TURNS}.</span>
           </label>
         </div>
         <div className="flex justify-end gap-2 px-5 py-4 border-t border-gray-100">

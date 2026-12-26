@@ -79,6 +79,33 @@ MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
 # fails with a stated limit rather than timing out with no message.
 MAX_PDF_PAGES = 300
 
+# -- Assessment Limits ---------------------------------------------------------
+# Mirrored for the UI in frontend/src/config.ts — keep the two in step.
+
+# Completed attempts a student gets when the professor hasn't set max_attempts.
+DEFAULT_MAX_ATTEMPTS = {"practice": 5, "assignment": 1, "exam": 1}
+# Highest max_attempts a professor can set.
+MAX_ATTEMPTS_LIMIT = 500
+
+# Student answers per question (opening answer + follow-ups) when the professor
+# hasn't set max_turns, and the highest value they can set.
+DEFAULT_MAX_TURNS = 5
+MAX_TURNS_LIMIT = 20
+
+# Course weeks a material can be assigned to; unassigned = MIN_MATERIAL_WEEK.
+# (Also enforced by the material_week_range CHECK in migration_036.)
+MIN_MATERIAL_WEEK = 0
+MAX_MATERIAL_WEEK = 30
+
+# -- Demo Links ----------------------------------------------------------------
+
+# Credential-free demo links (incl. the professor "Share as demo" button, which
+# mints with the defaults): days valid and attempts allowed, and their ceilings.
+DEMO_LINK_DEFAULT_DAYS = 45
+DEMO_LINK_MAX_DAYS = 60
+DEMO_LINK_DEFAULT_ATTEMPTS = 50
+DEMO_LINK_MAX_ATTEMPTS = 500
+
 # -- Organization Defaults -----------------------------------------------------
 
 # Default organization name used when no explicit org header is provided.
