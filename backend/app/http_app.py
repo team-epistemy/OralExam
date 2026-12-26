@@ -3610,6 +3610,32 @@ def effective_max_attempts(assignment_type: Optional[str], config) -> int:
     return DEFAULT_MAX_ATTEMPTS.get(assignment_type or "assignment", 1)
 
 
+def count_counted_answers(answers) -> int:
+    """How many of a question's recorded sub-turns count toward the turn cap:
+    every non-empty answer except a clarifying question to the examiner."""
+    return sum(1 for a in answers
+               if (a or "").strip() and not _looks_like_clarifying_question(a))
+
+
+# Student answers allowed per question (the opening answer + follow-ups) when the
+# professor hasn't set config.max_turns. Same default for every assignment type.
+DEFAULT_MAX_TURNS = 5
+MAX_TURNS_CAP = 20
+
+
+def effective_max_turns(config) -> int:
+    """Answers a student may give per question: the professor's config.max_turns
+    if set (1..MAX_TURNS_CAP), else DEFAULT_MAX_TURNS."""
+    raw = config.get("max_turns") if isinstance(config, dict) else None
+    try:
+        n = int(raw) if raw is not None and not isinstance(raw, bool) else 0
+    except (TypeError, ValueError):
+        n = 0
+    if n >= 1:
+        return min(n, MAX_TURNS_CAP)
+    return DEFAULT_MAX_TURNS
+
+
 def latest_session_per_student(rows: list) -> list:
     """Assignments/exams: one roster row per student — their most recent completed
     attempt (a retake replaces the earlier score), else their most recent session
@@ -6202,6 +6228,8 @@ class AssignmentSettingsRequest(BaseModel):
     deadline_at: Optional[str] = Field(default=None, max_length=64)
     time_limit_minutes: Optional[int] = Field(default=None, ge=1, le=100000)
     max_attempts: Optional[int] = Field(default=None, ge=1, le=500)
+    # Answers per question (opening answer + follow-ups); null clears → default 5.
+    max_turns: Optional[int] = Field(default=None, ge=1, le=20)
 
 
 class IntegrityEventRequest(BaseModel):
@@ -6442,6 +6470,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     "max_attempts": effective_max_attempts(row[8] or "assignment",
                                                            row[4] if isinstance(row[4], dict) else {}),
                     "attempts_used": attempts_used,
+                    "max_turns": effective_max_turns(row[4] if isinstance(row[4], dict) else {}),
                     # Org UI flag: does the student exam render the probe before TTS audio.
                     "text_first": get_text_first(repo, caller.org_id),
                 }
@@ -6492,6 +6521,10 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     elif "max_attempts" in req.model_fields_set:
                         # Explicit null clears it → per-type default applies.
                         config.pop("max_attempts", None)
+                    if req.max_turns is not None:
+                        config["max_turns"] = req.max_turns
+                    elif "max_turns" in req.model_fields_set:
+                        config.pop("max_turns", None)
 
                     # Parse / clear the deadline. "" or null clears it.
                     set_deadline = "deadline_at" in req.model_fields_set
@@ -6518,7 +6551,8 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 return {"status": "ok",
                         "deadline_at": deadline_val.isoformat() if deadline_val else None,
                         "time_limit_minutes": config.get("time_limit_minutes"),
-                        "max_attempts": config.get("max_attempts")}
+                        "max_attempts": config.get("max_attempts"),
+                        "max_turns": config.get("max_turns")}
             finally:
                 _release_repo(d, repo)
         return _guard(deps, _do)
@@ -7235,7 +7269,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
 
                 with repo.conn.cursor() as cur:
                     cur.execute(
-                        """SELECT a.question_set_id FROM assignment a
+                        """SELECT a.question_set_id, a.config FROM assignment a
                            WHERE a.assignment_id = %s::uuid""",
                         (assignment_id,),
                     )
@@ -7243,6 +7277,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 if not qs_row:
                     raise AuthorizationError("assignment not found")
                 question_set_id = str(qs_row[0])
+                a_config = qs_row[1] if isinstance(qs_row[1], dict) else {}
 
                 # A stress swap may have replaced the question at this position for
                 # THIS session (see _stress_replacement). The override wins over the
@@ -7272,6 +7307,30 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     question_id = str(qrow[0])
                     question_text = qrow[1]
                     concept_ids_for_question = qrow[2] if isinstance(qrow[2], list) else []
+
+                # ── Turn cap (professor's config.max_turns, default 5) ────
+                # Enforced here, not just in the UI: once the student has given
+                # max_turns answers to this question, further submits are not
+                # recorded or graded — the response tells the client to move on.
+                # Clarifying questions don't count (the client doesn't count them
+                # either), nor do turns of a question that was swapped out.
+                max_turns = effective_max_turns(a_config)
+                with repo.conn.cursor() as cur:
+                    cur.execute(
+                        """SELECT student_answer FROM session_turn
+                           WHERE session_id = %s::uuid AND turn_index = %s
+                                 AND question_id = %s::uuid
+                                 AND NOT COALESCE(replaced, false)""",
+                        (session_id, question_index, question_id),
+                    )
+                    prior_rows = [r[0] for r in cur.fetchall()]
+                answers_given = count_counted_answers(prior_rows)
+                if answers_given >= max_turns:
+                    add_journey_event("exam.turn_cap_reached", **{"epistemy.turn.index": req.question_index})
+                    return {"answered": False, "adequate": False, "feedback": "",
+                            "probe": "That's all the answers for this question — let's move on.",
+                            "eds_delta": 0, "move_on": True, "turn_cap_reached": True,
+                            "max_turns": max_turns}
 
                 # ── Fetch expected_path for EDS scoring ──────────────────
                 expected_path = {}

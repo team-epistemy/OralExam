@@ -227,7 +227,7 @@ export default function GradeView() {
 
   // Deadline / time-limit / attempts settings (P-S-4.1).
   const settingsMutation = useMutation({
-    mutationFn: (body: { deadline_at?: string | null; time_limit_minutes?: number | null; max_attempts?: number | null }) =>
+    mutationFn: (body: { deadline_at?: string | null; time_limit_minutes?: number | null; max_attempts?: number | null; max_turns?: number | null }) =>
       updateAssignmentSettings(assignmentId!, body),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['assignment', assignmentId] });
@@ -391,6 +391,7 @@ export default function GradeView() {
           deadlineAt={assignment?.deadline_at ?? null}
           timeLimit={(assignment?.config?.['time_limit_minutes'] as number | undefined) ?? null}
           maxAttempts={(assignment?.config?.['max_attempts'] as number | undefined) ?? null}
+          maxTurns={(assignment?.config?.['max_turns'] as number | undefined) ?? null}
           defaultAttempts={assignment?.assignment_type === 'practice' ? 5 : 1}
           saving={settingsMutation.isPending}
           onClose={() => setShowSettings(false)}
@@ -440,25 +441,33 @@ function toLocalInput(iso: string | null): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-function SettingsModal({ deadlineAt, timeLimit, maxAttempts, defaultAttempts, saving, onClose, onSave }: {
+// Turns per question: backend DEFAULT_MAX_TURNS / MAX_TURNS_CAP.
+const DEFAULT_TURNS = 5;
+const MAX_TURNS_LIMIT = 20;
+
+function SettingsModal({ deadlineAt, timeLimit, maxAttempts, maxTurns, defaultAttempts, saving, onClose, onSave }: {
   deadlineAt: string | null;
   timeLimit: number | null;
   maxAttempts: number | null;
+  // Answers per question; null = default (DEFAULT_TURNS, backend DEFAULT_MAX_TURNS).
+  maxTurns: number | null;
   // Applied when Attempts is left blank: practice 5, assignment/exam 1 (backend DEFAULT_MAX_ATTEMPTS).
   defaultAttempts: number;
   saving: boolean;
   onClose: () => void;
-  onSave: (body: { deadline_at: string | null; time_limit_minutes: number | null; max_attempts: number | null }) => void;
+  onSave: (body: { deadline_at: string | null; time_limit_minutes: number | null; max_attempts: number | null; max_turns: number | null }) => void;
 }) {
   const [deadline, setDeadline] = useState(toLocalInput(deadlineAt));
   const [limit, setLimit] = useState(timeLimit != null ? String(timeLimit) : '');
   const [attempts, setAttempts] = useState(maxAttempts != null ? String(maxAttempts) : '');
+  const [turns, setTurns] = useState(maxTurns != null ? String(maxTurns) : '');
 
   const save = () => onSave({
     // local datetime → UTC ISO; empty clears the deadline
     deadline_at: deadline ? new Date(deadline).toISOString() : null,
     time_limit_minutes: limit ? Number(limit) : null,
     max_attempts: attempts ? Number(attempts) : null,
+    max_turns: turns ? Number(turns) : null,
   });
 
   return (
@@ -488,6 +497,12 @@ function SettingsModal({ deadlineAt, timeLimit, maxAttempts, defaultAttempts, sa
               <span className="text-[11px] text-gray-400">Max times a student can take it. Blank = {defaultAttempts}.</span>
             </label>
           </div>
+          <label className="block">
+            <span className="text-xs font-medium text-gray-600">Turns per question</span>
+            <input type="number" min={1} max={MAX_TURNS_LIMIT} value={turns} onChange={(e) => setTurns(e.target.value)} placeholder={`default (${DEFAULT_TURNS})`}
+                   className="mt-1 w-full border border-gray-300 rounded-lg px-3 py-2 text-sm" />
+            <span className="text-[11px] text-gray-400">Max answers a student gives per question, including follow-ups (1–{MAX_TURNS_LIMIT}). Blank = {DEFAULT_TURNS}.</span>
+          </label>
         </div>
         <div className="flex justify-end gap-2 px-5 py-4 border-t border-gray-100">
           <button onClick={onClose} className="px-4 py-2 text-sm text-gray-600 hover:text-gray-900">Cancel</button>

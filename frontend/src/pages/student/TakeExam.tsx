@@ -41,7 +41,8 @@ interface QuestionState {
 
 type Phase = 'loading' | 'ready' | 'taking' | 'review' | 'done';
 
-const MAX_TURNS = 5;
+// Answers per question when the assignment doesn't say (backend DEFAULT_MAX_TURNS).
+const DEFAULT_MAX_TURNS = 5;
 const TIMER_WARNING_SECONDS = 5 * 60;
 const TIMER_CRITICAL_SECONDS = 60;
 const STORAGE_KEY_PREFIX = 'epistemy_exam_';
@@ -106,10 +107,12 @@ interface AssignmentMeta {
   // Absent for demo links, which have their own server-side cap.
   max_attempts?: number;
   attempts_used?: number;
+  // Answers allowed per question (professor-set, else 5). Enforced server-side too.
+  max_turns?: number;
 }
 
 async function fetchAssignmentMeta(assignmentId: string): Promise<AssignmentMeta> {
-  const data = await get<{ config?: { time_limit_minutes?: number; max_questions?: number; answer_time_limit_seconds?: number | null }; assignment_type?: string; text_first?: boolean; max_attempts?: number; attempts_used?: number }>(`/api/assignments/${assignmentId}`);
+  const data = await get<{ config?: { time_limit_minutes?: number; max_questions?: number; answer_time_limit_seconds?: number | null }; assignment_type?: string; text_first?: boolean; max_attempts?: number; attempts_used?: number; max_turns?: number }>(`/api/assignments/${assignmentId}`);
   return {
     duration_minutes: data.config?.time_limit_minutes ?? null,
     question_count: data.config?.max_questions ?? null,
@@ -118,6 +121,7 @@ async function fetchAssignmentMeta(assignmentId: string): Promise<AssignmentMeta
     answer_time_limit_seconds: data.config?.answer_time_limit_seconds ?? null,
     max_attempts: data.max_attempts,
     attempts_used: data.attempts_used,
+    max_turns: data.max_turns,
   };
 }
 
@@ -675,6 +679,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
   const N = questions.length;
   const cur = qData[current];
   const assignmentType = meta?.assignment_type || 'assignment';
+  const maxTurns = meta?.max_turns && meta.max_turns >= 1 ? meta.max_turns : DEFAULT_MAX_TURNS;
   const isPractice = assignmentType === 'practice';
   // Human label for the task type, surfaced on every screen and button so a student
   // always knows whether this is a practice test, assignment, or exam (S-E-2.1/3.1/4.x).
@@ -1128,7 +1133,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
       //    cap is hit. (`data.probe` carries the spoken offer.)
       if (data.offer_move_on) {
         const attempt = (qData[questionIndex]?.attempts || 0) + 1;
-        const maxed = attempt >= MAX_TURNS;
+        const maxed = attempt >= maxTurns;
         const reply = data.probe || 'No pressure — would you like to move on to the next question, or give it another try?';
         setQData((prev) => prev.map((q, i) => i === questionIndex ? {
           ...q,
@@ -1146,10 +1151,10 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
       }
 
       const attempt = (qData[questionIndex]?.attempts || 0) + 1;
-      const maxed = attempt >= MAX_TURNS;
+      const maxed = attempt >= maxTurns;
       // Advance when: the answer is adequate (the examiner only sets adequate=true
       // for clear mechanistic/causal reasoning, so a genuinely good answer stops the
-      // probe loop instead of being re-asked up to MAX_TURNS times), OR the turn cap
+      // probe loop instead of being re-asked up to maxTurns times), OR the turn cap
       // is hit, OR the backend decides the student is stuck repeating and we move on.
       const advance = maxed || data.adequate || !!data.move_on;
 
@@ -1955,7 +1960,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
             className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-gold/10 text-gold font-medium"
             title="Follow-up turns within this question's conversation"
           >
-            <MessageSquare className="w-3 h-3" /> Turn {Math.min((cur?.attempts || 0) + 1, MAX_TURNS)} of {MAX_TURNS}
+            <MessageSquare className="w-3 h-3" /> Turn {Math.min((cur?.attempts || 0) + 1, maxTurns)} of {maxTurns}
           </span>
           <span>{attemptedCount} answered &middot; {N - attemptedCount} remaining</span>
         </div>
@@ -2220,7 +2225,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
                 {questions[current]?.topic || `Question ${current + 1}`}
               </p>
               <p className="text-xs text-muted mt-1">
-                Turn {Math.min((cur?.attempts || 0) + 1, MAX_TURNS)} of {MAX_TURNS} in this conversation
+                Turn {Math.min((cur?.attempts || 0) + 1, maxTurns)} of {maxTurns} in this conversation
               </p>
             </div>
           </div>
