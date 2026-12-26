@@ -6,11 +6,12 @@
 // preview refreshes its entry's timestamp on a heartbeat; the sweep only removes
 // entries whose heartbeat has stopped, so a preview still open in ANOTHER tab is
 // never discarded out from under it.
-import { API_BASE_URL, DEFAULT_ORG } from './config';
+import { API_BASE_URL, DEFAULT_ORG, PREVIEW_HEARTBEAT_MS, PREVIEW_STALE_MS } from './config';
 
 const KEY = 'epistemy_preview_drafts';
-export const HEARTBEAT_MS = 30_000;
-export const STALE_MS = 2 * 60_000;
+// Kept as exports for existing callers; values live in config.ts.
+export const HEARTBEAT_MS = PREVIEW_HEARTBEAT_MS;
+export const STALE_MS = PREVIEW_STALE_MS;
 
 type Entry = { id: string; ts: number };
 

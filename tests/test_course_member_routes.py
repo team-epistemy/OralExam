@@ -138,6 +138,7 @@ _ALLOWLIST = {
     ("POST", R.SESSION_ANSWER_AUDIO_URL),
     ("POST", R.SESSION_INTEGRITY),
     ("POST", R.SESSION_COMPLETE),
+    ("POST", R.SESSION_ALTERNATE),
     # Platform-admin-only tooling (org-wide by design).
     ("GET", R.ADMIN_EVAL_PROMPT),
     ("PUT", R.ADMIN_TESTING_QUESTION_EVAL),

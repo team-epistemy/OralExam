@@ -14,7 +14,7 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Iterable
 
-GAP_TARGET = 0.6
+from backend.constants import GAP_TARGET
 
 
 def prereq_trace(concept_id, relations, mastery_of, target: float = GAP_TARGET,

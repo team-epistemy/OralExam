@@ -13,6 +13,7 @@ org RLS policy still applies on top of these checks.
 """
 from __future__ import annotations
 
+import contextvars
 from typing import Optional
 
 from backend.api.service import AuthorizationError
@@ -38,6 +39,53 @@ _MEMBER_JOIN = """FROM course_member cm
                    AND lower(u.email) = lower(%s)"""
 
 
+# "METHOD /path" of the request being served — set by the auth middleware so an
+# admin-support access can be audited with the action that triggered it. Copied
+# into the threadpool with the rest of the context, so sync handlers see it.
+REQUEST_LABEL: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "epistemy_request_label", default=None)
+# Courses already audited for this request (one audit row per request + course).
+_AUDITED: contextvars.ContextVar[Optional[set]] = contextvars.ContextVar(
+    "epistemy_admin_audited", default=None)
+
+
+def admin_support_enabled(cur, course_id: str) -> bool:
+    """True when the course has 'Allow admin support' switched on (migration_037).
+    Guarded on the column so it is safe (False) on an un-migrated DB."""
+    cur.execute("""SELECT 1 FROM information_schema.columns
+                   WHERE table_name='course' AND column_name='admin_support'""")
+    if cur.fetchone() is None:
+        return False
+    cur.execute("SELECT admin_support FROM course WHERE course_id = %s::uuid", (str(course_id),))
+    row = cur.fetchone()
+    return bool(row and row[0])
+
+
+def set_admin_support(cur, caller, course_id: str, enabled: bool) -> None:
+    """Switch admin support on/off for a course. Caller access is checked by the
+    route (professor member, or platform_admin). Audited."""
+    cur.execute("UPDATE course SET admin_support = %s WHERE course_id = %s::uuid",
+                (bool(enabled), str(course_id)))
+    _audit(cur, caller, "course.admin_support." + ("on" if enabled else "off"),
+           str(course_id), {})
+
+
+def _audit_admin_support_access(cur, caller, course_id: str) -> None:
+    """One audit row per request per course when a platform_admin acts on a course
+    through admin support (i.e. outside view/test act-as). Written on the request's
+    own cursor, so it commits with the change it records."""
+    label = REQUEST_LABEL.get()
+    seen = _AUDITED.get()
+    if seen is None:
+        seen = set()
+        _AUDITED.set(seen)
+    key = (label, str(course_id))
+    if key in seen:
+        return
+    seen.add(key)
+    _audit(cur, caller, "admin_support.access", str(course_id), {"request": label})
+
+
 def member_filter_sql(course_col: str = "c.course_id") -> str:
     """SQL predicate: the caller (one %s = caller email) is a member of the course in
     `course_col`. Use in list queries in place of `created_by = %s`."""
@@ -60,14 +108,20 @@ def require_course_access(cur, caller, course_id: Optional[str],
 
     ``allow_admin`` is the P-S-5.2 act-as opt-in: when True, a platform_admin
     reaches the course for view/test without being a member (returns the sentinel
-    role 'platform_admin'). It is OFF by default, so every destructive route that
-    does not pass it keeps blocking admins — admins get view + test, not
-    impersonation. RLS still scopes the admin to their own org, and professors are
-    always created in the admin's org, so this never crosses a tenant boundary."""
+    role 'platform_admin'). It is OFF by default, so routes that don't pass it
+    (every edit/destructive route) block admins — UNLESS the course has admin
+    support switched on, in which case a platform_admin gets full professor scope
+    on that one course, and each such access is audited. RLS still scopes the admin
+    to their own org, so this never crosses a tenant boundary."""
     if not course_id:
         raise AuthorizationError("course not found or not accessible")
-    if allow_admin and getattr(caller, "role", None) == Role.PLATFORM_ADMIN:
-        return "platform_admin"
+    if getattr(caller, "role", None) == Role.PLATFORM_ADMIN:
+        if allow_admin:
+            return "platform_admin"
+        if admin_support_enabled(cur, course_id):
+            _audit_admin_support_access(cur, caller, course_id)
+            return "platform_admin"
+        raise AuthorizationError("course not found or not accessible")
     role = course_role(cur, course_id, caller.user_id)
     if role not in roles:
         raise AuthorizationError("course not found or not accessible")

@@ -38,6 +38,8 @@ COURSE_SYLLABUS_PROCESS = "/api/courses/{course_id}/syllabus/process"  # POST: p
 COURSE_MEMBERS = "/api/courses/{course_id}/members"                  # GET list staff, POST add (instructor|gsi)
 COURSE_MEMBER = "/api/courses/{course_id}/members/{app_user_id}"     # DELETE remove a staff member
 COURSE_MATERIALS_ORDER = "/api/courses/{course_id}/materials/order"  # PUT {"material_ids": [...]} display order (UX only)
+MATERIAL_WEEK = "/api/materials/{material_id}/week"                  # PUT {"week": 0..30} professor-assigned week
+COURSE_ADMIN_SUPPORT = "/api/courses/{course_id}/admin-support"      # PUT {"enabled": bool} let admins edit this course
 
 # ── Dashboard routes ─────────────────────────────────────────────────────────
 PROFESSOR_DASHBOARD = "/api/professor/dashboard"
@@ -87,6 +89,7 @@ SESSION_ANSWER = "/api/sessions/{session_id}/answer"
 SESSION_ANSWER_AUDIO_URL = "/api/sessions/{session_id}/answer-audio-url"  # POST: presigned PUT for answer audio (student)
 SESSION_INTEGRITY = "/api/sessions/{session_id}/integrity"  # POST: record a client-side integrity event (student)
 SESSION_COMPLETE = "/api/sessions/{session_id}/complete"
+SESSION_ALTERNATE = "/api/sessions/{session_id}/alternate"  # POST {"question_index"}: swap in a same-topic question (student)
 SESSION_STATUS = "/api/sessions/{session_id}/status"
 SESSION_STREAM = "/api/sessions/{session_id}/stream"
 
@@ -167,6 +170,8 @@ def frontend_config() -> dict:
             "courseMembers": COURSE_MEMBERS,
             "courseMember": COURSE_MEMBER,
             "courseMaterialsOrder": COURSE_MATERIALS_ORDER,
+            "materialWeek": MATERIAL_WEEK,
+            "courseAdminSupport": COURSE_ADMIN_SUPPORT,
             "graphGet": GRAPH_GET,
             "graphRebuild": GRAPH_REBUILD,
             "graphNeighbors": GRAPH_NEIGHBORS,

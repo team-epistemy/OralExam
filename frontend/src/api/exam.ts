@@ -6,6 +6,9 @@ export interface ExamQuestion {
   question_id: string;
   topic: string;
   text: string;
+  // This position already holds a swapped-in question (alternate or stress
+  // fallback) — the one-per-question alternate is spent.
+  alternate_used?: boolean;
 }
 
 export interface StartExamResponse {
@@ -137,6 +140,15 @@ export async function recordIntegrityEvent(sessionId: string, event: IntegrityEv
 
 export async function getSessionStatus(sessionId: string): Promise<SessionStatus> {
   return get<SessionStatus>(`/api/sessions/${sessionId}/status`);
+}
+
+// Swap the question at `questionIndex` for a different one on the same topic
+// (practice tests + assignments, once per question). The original's answers stop
+// counting; the alternate runs the normal multi-turn flow.
+export async function requestAlternateQuestion(
+  sessionId: string, questionIndex: number,
+): Promise<{ probe: string; replacement_question: { question_id: string; text: string; topic: string; concept_id: string } }> {
+  return post(`/api/sessions/${sessionId}/alternate`, { question_index: questionIndex });
 }
 
 export async function completeSession(sessionId: string): Promise<void> {

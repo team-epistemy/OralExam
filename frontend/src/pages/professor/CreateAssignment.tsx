@@ -11,7 +11,8 @@ import { listMaterials } from '../../api/materials';
 import { getSyllabus } from '../../api/courses';
 import { DEFAULT_ORG, appPath } from '../../config';
 import TakeExam from '../student/TakeExam';
-import { trackPreviewDraft, untrackPreviewDraft, sweepPreviewDrafts, discardOnUnload, HEARTBEAT_MS } from '../../previewDrafts';
+import { trackPreviewDraft, untrackPreviewDraft, sweepPreviewDrafts, discardOnUnload, } from '../../previewDrafts';
+import { MAX_QUESTION_COUNT, FORM_DEFAULT_QUESTION_COUNT, DEFAULT_EXAM_MINUTES, MIN_EXAM_MINUTES, MAX_EXAM_MINUTES, MIN_ANSWER_TIME_LIMIT_S, MAX_ANSWER_TIME_LIMIT_S, ANSWER_TIME_LIMIT_STEP_S, FORM_DEFAULT_ANSWER_TIME_LIMIT_S, PREVIEW_HEARTBEAT_MS } from '../../config';
 
 interface Course {
   course_id: string;
@@ -56,8 +57,8 @@ export default function CreateAssignment() {
 
   const [courseId, setCourseId] = useState(preselectedCourse);
   const [title, setTitle] = useState('');
-  const [qCount, setQCount] = useState(8);
-  const [duration, setDuration] = useState(30);
+  const [qCount, setQCount] = useState(FORM_DEFAULT_QUESTION_COUNT);
+  const [duration, setDuration] = useState(DEFAULT_EXAM_MINUTES);
   // Optional per-answer time limit in seconds; null = off (the default).
   const [answerLimit, setAnswerLimit] = useState<number | null>(null);
   // Difficulty is fixed to "balanced" (recall + reasoning) for now — no picker.
@@ -290,7 +291,7 @@ export default function CreateAssignment() {
   useEffect(() => {
     if (!draftAssignmentId) return;
     const id = draftAssignmentId;
-    const beat = window.setInterval(() => trackPreviewDraft(id), HEARTBEAT_MS);
+    const beat = window.setInterval(() => trackPreviewDraft(id), PREVIEW_HEARTBEAT_MS);
     const onPageHide = () => discardOnUnload(id);
     window.addEventListener('pagehide', onPageHide);
     return () => { window.clearInterval(beat); window.removeEventListener('pagehide', onPageHide); };
@@ -899,19 +900,19 @@ export default function CreateAssignment() {
             <input
               type="number"
               value={qCount}
-              onChange={(e) => setQCount(Math.max(1, Math.min(50, +e.target.value || 1)))}
-              min={1} max={50}
+              onChange={(e) => setQCount(Math.max(1, Math.min(MAX_QUESTION_COUNT, +e.target.value || 1)))}
+              min={1} max={MAX_QUESTION_COUNT}
               className={inputCls}
             />
-            <p className="text-xs text-muted mt-1">Assembled from the concept graph (max 50).</p>
+            <p className="text-xs text-muted mt-1">Assembled from the concept graph (max {MAX_QUESTION_COUNT}).</p>
           </div>
           <div>
             <label className="block text-sm font-medium text-ink mb-1">Duration (minutes)</label>
             <input
               type="number"
               value={duration}
-              onChange={(e) => setDuration(Math.max(5, Math.min(180, +e.target.value || 5)))}
-              min={5} max={180}
+              onChange={(e) => setDuration(Math.max(MIN_EXAM_MINUTES, Math.min(MAX_EXAM_MINUTES, +e.target.value || MIN_EXAM_MINUTES)))}
+              min={MIN_EXAM_MINUTES} max={MAX_EXAM_MINUTES}
               className={inputCls}
             />
           </div>
@@ -924,7 +925,7 @@ export default function CreateAssignment() {
             <input
               type="checkbox"
               checked={answerLimit !== null}
-              onChange={(e) => setAnswerLimit(e.target.checked ? 120 : null)}
+              onChange={(e) => setAnswerLimit(e.target.checked ? FORM_DEFAULT_ANSWER_TIME_LIMIT_S : null)}
               className="mt-1"
             />
             <span>
@@ -937,8 +938,8 @@ export default function CreateAssignment() {
               <input
                 type="number"
                 value={answerLimit}
-                onChange={(e) => setAnswerLimit(Math.max(15, Math.min(1800, +e.target.value || 15)))}
-                min={15} max={1800} step={15}
+                onChange={(e) => setAnswerLimit(Math.max(MIN_ANSWER_TIME_LIMIT_S, Math.min(MAX_ANSWER_TIME_LIMIT_S, +e.target.value || MIN_ANSWER_TIME_LIMIT_S)))}
+                min={MIN_ANSWER_TIME_LIMIT_S} max={MAX_ANSWER_TIME_LIMIT_S} step={ANSWER_TIME_LIMIT_STEP_S}
                 className={`${inputCls} w-28`}
               />
               <span className="text-sm text-ink-light">seconds per answer</span>

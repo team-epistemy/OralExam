@@ -20,6 +20,9 @@ export interface StudentAssignment {
   config: { difficulty?: string; time_limit_minutes?: number; duration_minutes?: number; max_questions?: number };
   questions_count?: number;
   completed?: boolean;
+  // Completed attempts vs. the limit (professor-set, else practice 5 / others 1).
+  attempts_used?: number;
+  max_attempts?: number;
   // null/absent until a professor grades this student's attempt; the score stays
   // behind the Results page, so only the state reaches the card.
   grade_status?: 'pending' | 'released' | null;

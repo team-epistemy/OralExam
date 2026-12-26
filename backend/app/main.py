@@ -254,6 +254,24 @@ def migrate() -> None:
             print(f"applying {migration_035.name} ...")
             cur.execute(migration_035.read_text())
 
+        # Always apply migration_036 (material.week, professor-assigned 0–30; idempotent)
+        migration_036 = db_dir / "migration_036_material_week.sql"
+        if migration_036.exists():
+            print(f"applying {migration_036.name} ...")
+            cur.execute(migration_036.read_text())
+
+        # Always apply migration_037 (course.admin_support, per-course admin edit; idempotent)
+        migration_037 = db_dir / "migration_037_course_admin_support.sql"
+        if migration_037.exists():
+            print(f"applying {migration_037.name} ...")
+            cur.execute(migration_037.read_text())
+
+        # Always apply migration_038 (session_turn.replaced for alternate questions; idempotent)
+        migration_038 = db_dir / "migration_038_turn_replaced.sql"
+        if migration_038.exists():
+            print(f"applying {migration_038.name} ...")
+            cur.execute(migration_038.read_text())
+
         # Epistemy+ pilot: recording manifest (exam_recording). Lives in the
         # epistemy_plus package; owner-run + grant + FORCE RLS. Idempotent.
         migration_epx_001 = (pathlib.Path(__file__).resolve().parent.parent.parent

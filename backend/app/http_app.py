@@ -31,6 +31,21 @@ from backend.constants import (
     MAX_QUESTION_COUNT, MAX_ANSWER_LENGTH, LLM_MAX_TOKENS_GENERATION,
     LLM_MAX_TOKENS_EVALUATION, LLM_MAX_TOKENS_GRAPH,
     compute_eds,
+    DEFAULT_MAX_ATTEMPTS, MAX_ATTEMPTS_LIMIT, DEFAULT_MAX_TURNS, MAX_TURNS_LIMIT,
+    MIN_MATERIAL_WEEK, MAX_MATERIAL_WEEK,
+    DEMO_LINK_DEFAULT_DAYS, DEMO_LINK_MAX_DAYS,
+    DEMO_LINK_DEFAULT_ATTEMPTS, DEMO_LINK_MAX_ATTEMPTS,
+    EXPECTED_PATH_TIMEOUT_S, LLM_MAX_TOKENS_EXPECTED_PATH, EXPECTED_PATH_WAIT_S,
+    PREVIEW_EXPECTED_PATH_WAIT_S, EVAL_TIMEOUT_S, REGEN_LLM_TIMEOUT_S,
+    LLM_MAX_TOKENS_REGENERATE, LLM_WARMUP_TIMEOUT_S, GAP_CAUSE_TIMEOUT_S,
+    LLM_MAX_TOKENS_GAP_CAUSES,
+    DEFAULT_GENERATE_COUNT, DEFAULT_EXAM_QUESTION_COUNT, DEFAULT_EXAM_MINUTES,
+    MIN_EXAM_MINUTES, MAX_EXAM_MINUTES, MAX_QUESTION_POINTS, MAX_TIME_LIMIT_MINUTES,
+    MIN_ANSWER_TIME_LIMIT_S, MAX_ANSWER_TIME_LIMIT_S, ALTERNATE_QUESTION_TYPES,
+    JOIN_LINK_DEFAULT_DAYS, JOIN_LINK_MAX_DAYS, DEFAULT_SEARCH_K, MAX_SEARCH_K,
+    GAP_NOTE_MAX_EXCERPTS, GAP_NOTE_EXCERPT_CHARS, NAVIGATE_DEST_CAP,
+    SIM_DEFAULT_AGENTS, SIM_MAX_AGENTS, DEFAULT_MAX_FOLLOWUPS, SIM_MAX_FOLLOWUPS,
+    MAX_UPLOAD_BYTES,
 )
 from backend.models import Role, IngestRequest, NON_GRAPH_SOURCE_TYPES
 from backend.api.service import AuthorizationError
@@ -79,6 +94,11 @@ logger = logging.getLogger(__name__)
 # They raise AuthorizationError (-> 403 via _guard). A missing entity looks the
 # same as one the caller can't see (no existence leak).
 
+# Roles that may call professor routes at all. A platform_admin then still has to
+# pass the course gate (admin support on, or an act-as view/test route).
+_STAFF_ROLES = (Role.PROFESSOR, Role.PLATFORM_ADMIN)
+
+
 def _require_course_access(repo, caller, course_id, allow_admin: bool = False) -> str:
     """403 unless the caller is a member of `course_id`. Returns the course_id.
     A malformed id is treated like an inaccessible course (403, not a DB 500).
@@ -92,6 +112,14 @@ def _require_course_access(repo, caller, course_id, allow_admin: bool = False) -
     with repo.conn.cursor() as cur:
         _ca.require_course_access(cur, caller, str(course_id), allow_admin=allow_admin)
     return str(course_id)
+
+
+def _admin_can_edit(repo, course_id) -> bool:
+    """True when the course has admin support on (platform_admin gets edit scope)."""
+    if not _is_uuid(course_id):
+        return False
+    with repo.conn.cursor() as cur:
+        return _ca.admin_support_enabled(cur, str(course_id))
 
 
 def _require_entity_access(repo, caller, kind: str, entity_id, allow_admin: bool = False) -> str:
@@ -308,7 +336,7 @@ def _prior_coverage(repo, session_id: str, question_index: int) -> tuple:
             cur.execute(
                 """SELECT e.eds_components FROM evaluation e
                    JOIN session_turn st ON st.turn_id = e.turn_id
-                   WHERE st.session_id = %s::uuid AND st.turn_index = %s
+                   WHERE st.session_id = %s::uuid AND st.turn_index = %s AND NOT COALESCE(st.replaced, false)
                    ORDER BY st.sub_turn_index""",
                 (session_id, question_index),
             )
@@ -652,7 +680,7 @@ def _run_hybrid_eds_bg(settings, org_id, course_id, student_id, session_id,
             cur.execute(
                 """SELECT e.eds_components FROM evaluation e
                    JOIN session_turn st ON st.turn_id = e.turn_id
-                   WHERE st.session_id = %s::uuid AND st.turn_index = %s
+                   WHERE st.session_id = %s::uuid AND st.turn_index = %s AND NOT COALESCE(st.replaced, false)
                      AND e.turn_id != %s::uuid
                    ORDER BY st.answered_at""",
                 (session_id, question_index, actual_turn_id))
@@ -708,19 +736,26 @@ def _run_hybrid_eds_bg(settings, org_id, course_id, student_id, session_id,
                  "high" if eds_question >= 0.7 else ("medium" if eds_question >= 0.3 else "low"),
                  _json.dumps(eval_data), _json.dumps(eds_components_data)))
             try:
-                cur.execute(
-                    """INSERT INTO question_eds_aggregate
-                       (session_id, question_id, org_id, node_score, edge_score,
-                        r_gate, gen_score_norm, coverage, final_eds, turn_details)
-                       VALUES (%s::uuid, %s::uuid, %s::uuid, %s, %s, %s, %s, %s, %s, %s::jsonb)
-                       ON CONFLICT (session_id, question_id) DO UPDATE SET
-                           node_score = EXCLUDED.node_score, edge_score = EXCLUDED.edge_score,
-                           r_gate = EXCLUDED.r_gate, gen_score_norm = EXCLUDED.gen_score_norm,
-                           coverage = EXCLUDED.coverage, final_eds = EXCLUDED.final_eds,
-                           turn_details = EXCLUDED.turn_details, computed_at = NOW()""",
-                    (session_id, question_id, org_id, agg_node_score, agg_edge_score,
-                     agg_R, agg_gen, agg_coverage, eds_question,
-                     _json.dumps(eds_components_data)))
+                # The student may have swapped this question for an alternate while
+                # we were scoring: its aggregate was dropped then, so don't
+                # resurrect it (the evaluation row stays, marked via the turn).
+                cur.execute("SELECT COALESCE(replaced, false) FROM session_turn WHERE turn_id = %s::uuid",
+                            (actual_turn_id,))
+                rrow = cur.fetchone()
+                if not (rrow and rrow[0]):
+                    cur.execute(
+                        """INSERT INTO question_eds_aggregate
+                           (session_id, question_id, org_id, node_score, edge_score,
+                            r_gate, gen_score_norm, coverage, final_eds, turn_details)
+                           VALUES (%s::uuid, %s::uuid, %s::uuid, %s, %s, %s, %s, %s, %s, %s::jsonb)
+                           ON CONFLICT (session_id, question_id) DO UPDATE SET
+                               node_score = EXCLUDED.node_score, edge_score = EXCLUDED.edge_score,
+                               r_gate = EXCLUDED.r_gate, gen_score_norm = EXCLUDED.gen_score_norm,
+                               coverage = EXCLUDED.coverage, final_eds = EXCLUDED.final_eds,
+                               turn_details = EXCLUDED.turn_details, computed_at = NOW()""",
+                        (session_id, question_id, org_id, agg_node_score, agg_edge_score,
+                         agg_R, agg_gen, agg_coverage, eds_question,
+                         _json.dumps(eds_components_data)))
             except Exception as agg_err:
                 logger.warning("hybrid EDS aggregate upsert failed: %s", agg_err)
         conn.commit()
@@ -750,7 +785,7 @@ def _warmup_llm(settings) -> None:
         client = _get_anthropic_client(settings)  # SM fetch + import + construct
         for model in (HYBRID_PROBE_MODEL, sonnet):
             try:
-                client.with_options(timeout=15).messages.create(
+                client.with_options(timeout=LLM_WARMUP_TIMEOUT_S).messages.create(
                     model=model, max_tokens=1,
                     messages=[{"role": "user", "content": "warmup"}])
             except Exception as exc:  # noqa: BLE001
@@ -830,9 +865,9 @@ def _generate_expected_path(settings, question_text: str, concept_labels: list) 
         # bounded is the retry budget and the wall clock: a malformed sample used to
         # cost up to 3 sequential ~10s calls, which is what pushed a first answer
         # past CloudFront's 60s origin read timeout.
-        return call_bedrock(settings, system_prompt, user_msg, max_tokens=3000,
+        return call_bedrock(settings, system_prompt, user_msg, max_tokens=LLM_MAX_TOKENS_EXPECTED_PATH,
                             temperature=0.1, retries=1,
-                            timeout=_EXPECTED_PATH_TIMEOUT_S)
+                            timeout=EXPECTED_PATH_TIMEOUT_S)
     except Exception:
         return {"nodes": [], "edges": [], "extensions": []}
 
@@ -841,27 +876,7 @@ def _generate_expected_path(settings, question_text: str, concept_labels: list) 
 # assign_questions queues it right after the insert, and submit_answer queues it for
 # any question that somehow still lacks one. The in-flight set stops concurrent
 # sub-turns (or two students on the same question) firing duplicate calls.
-# Not a request-sized budget: this call runs in a background thread, so the 60s
-# CloudFront origin read timeout that bounds student traffic does not apply to it,
-# and a student's exposure is capped separately by _EXPECTED_PATH_WAIT_S below.
-# Killing a slow generation early only means the rubric is missing for the next
-# turn too, so the budget is generous relative to the ~10s a healthy call takes —
-# but it stays under 60s so the number can never be mistaken for a request budget
-# if this ever moves onto a request path.
-_EXPECTED_PATH_TIMEOUT_S = 40
-# How long an answer will wait for an already-queued path rather than grade
-# without one. This one IS inside a request, so it stays far under the 60s
-# CloudFront origin timeout.
-_EXPECTED_PATH_WAIT_S = 6.0
-# A professor's dry-run (is_preview) answers seconds after the draft was built, so
-# the queued paths usually haven't landed inside the student budget — which left
-# preview EDS on the no-path rubric. Previews aren't latency-critical and exist to
-# verify scoring, so they wait longer (still well under the 60s origin timeout).
-_PREVIEW_EXPECTED_PATH_WAIT_S = 25.0
-# The per-turn evaluation call, which every answer pays. A healthy one is ~2-4s
-# (max_tokens is only 500), so 20s is well clear of normal variance while keeping a
-# stalled call from riding to CloudFront's 60s cut-off and 504ing mid-exam.
-_EVAL_TIMEOUT_S = 20
+# Budgets: EXPECTED_PATH_TIMEOUT_S / EXPECTED_PATH_WAIT_S in backend/constants.py.
 _INFLIGHT_PATHS: set = set()
 _INFLIGHT_PATHS_LOCK = threading.Lock()
 
@@ -1282,6 +1297,10 @@ def _install_auth_middleware(app: FastAPI, deps) -> None:
             (b"x-org-name", identity.org_id.encode()),  # verified tenant UUID
         ]
         request.scope["headers"] = headers
+        # Label + fresh per-request dedupe set for admin-support auditing
+        # (course_access._audit_admin_support_access); copied into the handler.
+        _ca.REQUEST_LABEL.set(f"{request.method} {request.url.path}")
+        _ca._AUDITED.set(set())
         return await call_next(request)
 
 
@@ -1442,20 +1461,20 @@ JOIN_URL_BASE = "https://www.epistemy.ai/app/join/"
 class JoinLinkCreateRequest(BaseModel):
     """POST body: mint a credential-free join link for one enrolled student (S-E-1.1)."""
     student_email: str
-    days: int = Field(default=14, ge=1, le=120)
+    days: int = Field(default=JOIN_LINK_DEFAULT_DAYS, ge=1, le=JOIN_LINK_MAX_DAYS)
 
 
 class DemoLinkCreateRequest(BaseModel):
     """POST body: mint a demo link for one assignment."""
     assignment_id: str
-    days: int = Field(default=10, ge=1, le=60)
-    max_attempts: int = Field(default=10, ge=1, le=500)
+    days: int = Field(default=DEMO_LINK_DEFAULT_DAYS, ge=1, le=DEMO_LINK_MAX_DAYS)
+    max_attempts: int = Field(default=DEMO_LINK_DEFAULT_ATTEMPTS, ge=1, le=DEMO_LINK_MAX_ATTEMPTS)
 
 
 class DemoLinkOptionsRequest(BaseModel):
-    """POST body (assignment-scoped mint): expiry + attempt-cap knobs (defaults 10/10)."""
-    days: int = Field(default=10, ge=1, le=60)
-    max_attempts: int = Field(default=10, ge=1, le=500)
+    """POST body (assignment-scoped mint): expiry + attempt-cap knobs (DEMO_LINK_DEFAULT_*)."""
+    days: int = Field(default=DEMO_LINK_DEFAULT_DAYS, ge=1, le=DEMO_LINK_MAX_DAYS)
+    max_attempts: int = Field(default=DEMO_LINK_DEFAULT_ATTEMPTS, ge=1, le=DEMO_LINK_MAX_ATTEMPTS)
 
 
 class DemoTTSRequest(BaseModel):
@@ -1557,7 +1576,7 @@ def _demo_answer_turn(repo, settings, org_id, course_id, student_id, session_id,
         try:
             cj = call_bedrock(settings, build_clarifier_prompt(question_text, answer_text),
                               answer_text, max_tokens=LLM_MAX_TOKENS_EVALUATION,
-                              temperature=0.3, retries=1, timeout=_EVAL_TIMEOUT_S)
+                              temperature=0.3, retries=1, timeout=EVAL_TIMEOUT_S)
             reply = (cj.get("clarification") or "").strip()
         except Exception as exc:
             logger.warning("demo clarifier failed: %s", exc)
@@ -1593,7 +1612,7 @@ def _demo_answer_turn(repo, settings, org_id, course_id, student_id, session_id,
     try:
         parsed = call_bedrock(settings, system_prompt, ctx,
                               max_tokens=LLM_MAX_TOKENS_EVALUATION, temperature=0.1,
-                              retries=1, timeout=_EVAL_TIMEOUT_S)
+                              retries=1, timeout=EVAL_TIMEOUT_S)
         answered = bool(parsed.get("answered", False)); adequate = bool(parsed.get("adequate", False))
         feedback = (parsed.get("feedback") or "").strip(); probe = (parsed.get("probe") or "").strip()
         move_on_flag = bool(parsed.get("move_on_intent", False))
@@ -1644,7 +1663,7 @@ def _demo_answer_turn(repo, settings, org_id, course_id, student_id, session_id,
     gen_norm = min(1.0, len(novel) / max(len(exp_ext), 3))
     with repo.conn.cursor() as cur:
         cur.execute("""SELECT e.eds_components FROM evaluation e JOIN session_turn st ON st.turn_id = e.turn_id
-                       WHERE st.session_id = %s::uuid AND st.turn_index = %s AND e.turn_id != %s::uuid
+                       WHERE st.session_id = %s::uuid AND st.turn_index = %s AND NOT COALESCE(st.replaced, false) AND e.turn_id != %s::uuid
                        ORDER BY st.answered_at""",
                     (session_id, question_index, actual_turn_id))
         prior_comp = [r[0] for r in cur.fetchall() if r[0]]
@@ -1997,7 +2016,7 @@ def _run_scheduler_tick(repo, settings, now) -> dict:
         # Auto-submit (S-C-3.2) — no email needed; works as soon as a deadline passes.
         if plan["auto_submits"]:
             with repo.conn.cursor() as cur:
-                cur.execute("""UPDATE exam_session SET status = 'completed'
+                cur.execute("""UPDATE exam_session SET status = 'completed', completed_at = NOW()
                                WHERE session_id = ANY(%s::uuid[]) AND status = 'active'""",
                             (plan["auto_submits"],))
             repo.conn.commit()
@@ -2098,6 +2117,16 @@ class CourseMemberAddRequest(BaseModel):
 class MaterialOrderRequest(BaseModel):
     """PUT body: the course's material ids in the desired display order (UX only)."""
     material_ids: List[str] = Field(..., min_length=1, max_length=1000)
+
+
+class MaterialWeekRequest(BaseModel):
+    """PUT body: the course week (0–30) a material belongs to. 0 = unassigned."""
+    week: int = Field(..., ge=MIN_MATERIAL_WEEK, le=MAX_MATERIAL_WEEK)
+
+
+class AdminSupportRequest(BaseModel):
+    """PUT body: switch per-course admin support (admin edit access) on or off."""
+    enabled: bool
 
 
 class EnrollRequest(BaseModel):
@@ -2295,9 +2324,12 @@ def _register_course_ops(app: FastAPI, deps) -> None:
     import json as _json  # in scope for every handler below (sessions, syllabus)
 
     def _pro(x_user_id, x_role, x_org_name, repo, d):
+        """Professor-or-admin role gate for course-scoped routes. A platform_admin
+        passes here, but every caller must then pass _require_course_access, which
+        admits an admin only on courses with admin support switched on."""
         api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
         caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-        if caller.role != Role.PROFESSOR:
+        if caller.role not in _STAFF_ROLES:
             raise AuthorizationError("professor role required")
         repo.set_tenant(caller.org_id)
         return caller
@@ -2399,6 +2431,54 @@ def _register_course_ops(app: FastAPI, deps) -> None:
                 _release_repo(d, repo)
         return _guard(deps, _do)
 
+    @app.put(R.MATERIAL_WEEK)
+    def set_material_week(material_id: str, req: MaterialWeekRequest,
+                          x_org_name: str = Header(...),
+                          x_user_id: str = Header("operator"),
+                          x_role: str = Header("professor")):
+        """Assign an uploaded material to a course week (0–30). Professor-only and
+        course-scoped: the material must belong to a course the caller can access.
+        Organisational only — nothing graph-related reads it."""
+        import uuid as _uuid
+
+        def _do():
+            d = deps(); repo = _request_repo(d)
+            try:
+                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                mid = str(_uuid.UUID(str(material_id)))   # malformed -> ValueError -> 400
+                repo.set_tenant(caller.org_id)
+                material = repo.get_material(mid)
+                if not material:
+                    raise AuthorizationError("material not found")
+                _require_course_access(repo, caller, material.course_id)
+                repo.set_material_week(mid, req.week)
+                return {"material_id": mid, "week": req.week}
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
+    @app.put(R.COURSE_ADMIN_SUPPORT)
+    def set_course_admin_support(course_id: str, req: AdminSupportRequest,
+                                 x_org_name: str = Header(...),
+                                 x_user_id: str = Header("operator"),
+                                 x_role: str = Header("professor")):
+        """Switch 'Allow admin support' for a course. On: platform admins in this org
+        get full professor scope on THIS course (every access audited). Off: admins
+        are back to view + test. A course member (professor) or a platform_admin may
+        flip it; each change is audited."""
+        def _do():
+            d = deps(); repo = _request_repo(d)
+            try:
+                caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id, allow_admin=True)
+                with repo.conn.cursor() as cur:
+                    _ca.set_admin_support(cur, caller, course_id, req.enabled)
+                repo.conn.commit()
+                return {"course_id": course_id, "admin_support": req.enabled}
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
     @app.post(R.COURSE_CREATE)
     def create_course(req: CourseCreateRequest, x_org_name: str = Header(...),
                       x_user_id: str = Header("operator"), x_role: str = Header("professor")):
@@ -2406,6 +2486,10 @@ def _register_course_ops(app: FastAPI, deps) -> None:
             d = deps(); repo = _request_repo(d)
             try:
                 caller = _pro(x_user_id, x_role, x_org_name, repo, d)
+                # Creating a course stays professor-only: admin support is granted
+                # per existing course, never as a way to mint new ones.
+                if caller.role != Role.PROFESSOR:
+                    raise AuthorizationError("professor role required")
                 name = req.name.strip()
                 # get_or_create_course resolves BY NAME within the org. If the name
                 # already exists, the caller must be a member — otherwise "creating"
@@ -3381,7 +3465,7 @@ class SearchRequest(BaseModel):
     """POST body for /courses/{course_id}/search."""
 
     query: str = Field(..., min_length=1, max_length=500)
-    k: int = Field(default=10, ge=1, le=50)
+    k: int = Field(default=DEFAULT_SEARCH_K, ge=1, le=MAX_SEARCH_K)
     material_version_ids: Optional[List[str]] = None
 
 
@@ -3484,19 +3568,96 @@ def _query_courses(repo, org_id: str, owner: Optional[str] = None) -> list:
     return [{"course_id": str(r[0]), "course_name": r[1]} for r in rows]
 
 
-def _assignment_is_practice(cur, assignment_id: str) -> bool:
-    """True if the assignment is a practice test. Practice results are shown to
-    the professor anonymized (no email, no verbatim transcript) — the same
-    privacy stance as the aggregate performance dashboard (issue S-E-2.2).
-    Guarded on the assignment_type column so it is safe pre-migration."""
+def _assignment_type(cur, assignment_id: str) -> str:
+    """'practice' | 'assignment' | 'exam'. Guarded on the assignment_type column
+    so it is safe pre-migration (everything is an 'assignment' then)."""
     cur.execute("""SELECT 1 FROM information_schema.columns
                    WHERE table_name='assignment' AND column_name='assignment_type'""")
     if cur.fetchone() is None:
-        return False
+        return "assignment"
     cur.execute("SELECT assignment_type FROM assignment WHERE assignment_id = %s::uuid",
                 (assignment_id,))
     row = cur.fetchone()
-    return bool(row) and (row[0] or "assignment") == "practice"
+    return (row[0] if row else None) or "assignment"
+
+
+def _assignment_is_practice(cur, assignment_id: str) -> bool:
+    """True if the assignment is a practice test. Practice results are shown to
+    the professor anonymized (no email, no verbatim transcript) — the same
+    privacy stance as the aggregate performance dashboard (issue S-E-2.2)."""
+    return _assignment_type(cur, assignment_id) == "practice"
+
+
+def effective_max_attempts(assignment_type: Optional[str], config) -> int:
+    """Completed attempts a student may make: the professor's config.max_attempts
+    if set (>= 1), else the per-type default (practice 5, assignment/exam 1)."""
+    raw = config.get("max_attempts") if isinstance(config, dict) else None
+    try:
+        n = int(raw) if raw is not None and not isinstance(raw, bool) else 0
+    except (TypeError, ValueError):
+        n = 0
+    if n >= 1:
+        return n
+    return DEFAULT_MAX_ATTEMPTS.get(assignment_type or "assignment",
+                                    DEFAULT_MAX_ATTEMPTS["assignment"])
+
+
+def count_counted_answers(answers) -> int:
+    """How many of a question's recorded sub-turns count toward the turn cap:
+    every non-empty answer except a clarifying question to the examiner."""
+    return sum(1 for a in answers
+               if (a or "").strip() and not _looks_like_clarifying_question(a))
+
+
+def effective_max_turns(config) -> int:
+    """Answers a student may give per question: the professor's config.max_turns
+    if set (1..MAX_TURNS_LIMIT), else DEFAULT_MAX_TURNS."""
+    raw = config.get("max_turns") if isinstance(config, dict) else None
+    try:
+        n = int(raw) if raw is not None and not isinstance(raw, bool) else 0
+    except (TypeError, ValueError):
+        n = 0
+    if n >= 1:
+        return min(n, MAX_TURNS_LIMIT)
+    return DEFAULT_MAX_TURNS
+
+
+def latest_session_per_student(rows: list) -> list:
+    """Assignments/exams: one roster row per student — their most recent completed
+    attempt (a retake replaces the earlier score), else their most recent session
+    if nothing is completed yet. rows are (session_id, student_id, status, ...,
+    completed_at at [4]) ordered newest-started first; input order is kept."""
+    best: dict = {}
+    for r in rows:
+        cur_best = best.get(r[1])
+        if cur_best is None:
+            best[r[1]] = r
+            continue
+        r_done, b_done = r[2] == "completed", cur_best[2] == "completed"
+        if r_done and (not b_done or (r[4] and (not cur_best[4] or r[4] > cur_best[4]))):
+            best[r[1]] = r
+    keep = {id(v) for v in best.values()}
+    return [r for r in rows if id(r) in keep]
+
+
+def _latest_attempt_sql(cur, es: str = "es") -> str:
+    """SQL predicate over exam_session alias `es`: keep a completed session only if
+    it is the student's most recent completed attempt — for assignments and exams,
+    where a retake replaces the earlier score. Practice tests keep every attempt.
+    Guarded on assignment_type so it is safe pre-migration (all 'assignment')."""
+    cur.execute("""SELECT 1 FROM information_schema.columns
+                   WHERE table_name='assignment' AND column_name='assignment_type'""")
+    practice_exempt = (
+        f"EXISTS (SELECT 1 FROM assignment ax WHERE ax.assignment_id = {es}.assignment_id"
+        f" AND ax.assignment_type = 'practice') OR "
+        if cur.fetchone() is not None else "")
+    return (
+        f"({practice_exempt}NOT EXISTS ("
+        f"SELECT 1 FROM exam_session newer"
+        f" WHERE newer.assignment_id = {es}.assignment_id AND newer.student_id = {es}.student_id"
+        f" AND newer.status = 'completed' AND NOT COALESCE(newer.is_preview, false)"
+        f" AND (COALESCE(newer.completed_at, newer.started_at), newer.session_id)"
+        f"   > (COALESCE({es}.completed_at, {es}.started_at), {es}.session_id)))")
 
 
 def _enrolled_sql(course_col: str, has_public_enrollment: bool = True) -> str:
@@ -3679,12 +3840,16 @@ def _query_student_assignments(repo, org_id: str, student_email: str = "") -> li
         cur.execute(
             f"""SELECT a.assignment_id, a.title, a.status, a.config,
                       a.created_at, c.course_name, a.course_id, {type_col},
-                      EXISTS (SELECT 1 FROM exam_session es
+                      (SELECT COUNT(*) FROM exam_session es
                               WHERE es.assignment_id = a.assignment_id
-                                AND es.student_id = %s AND es.status = 'completed') AS completed,
-                      (SELECT g.status FROM grade g
-                        WHERE g.assignment_id = a.assignment_id AND g.student_id = %s
-                        ORDER BY g.updated_at DESC LIMIT 1) AS grade_status
+                                AND es.student_id = %s AND es.status = 'completed'
+                                AND NOT COALESCE(es.is_preview, false)) AS attempts_used,
+                      (SELECT g.status FROM exam_session les
+                        JOIN grade g ON g.session_id = les.session_id
+                        WHERE les.assignment_id = a.assignment_id AND les.student_id = %s
+                          AND les.status = 'completed' AND NOT COALESCE(les.is_preview, false)
+                        ORDER BY COALESCE(les.completed_at, les.started_at) DESC, les.session_id DESC
+                        LIMIT 1) AS grade_status
                FROM assignment a
                JOIN course c ON c.course_id = a.course_id
                WHERE a.org_id = %s AND a.status = 'active'
@@ -3705,6 +3870,12 @@ def _query_student_assignments(repo, org_id: str, student_email: str = "") -> li
             "assignment_type": r[7] or "assignment",
             "questions_count": (r[3] or {}).get("max_questions") if isinstance(r[3], dict) else None,
             "completed": bool(r[8]),
+            # Completed attempts vs. the limit (professor's config.max_attempts,
+            # else practice 5 / assignment 1 / exam 1). Start is allowed while
+            # attempts_used < max_attempts.
+            "attempts_used": int(r[8] or 0),
+            "max_attempts": effective_max_attempts(r[7] or "assignment",
+                                                   r[3] if isinstance(r[3], dict) else {}),
             # None until a professor grades it, then 'pending' -> 'released'. The
             # score itself stays behind Results; the card only shows which state.
             "grade_status": r[9],
@@ -3773,16 +3944,18 @@ def _query_course_performance(repo, org_id: str, course_id: str) -> dict:
         # Class performance spans ALL completed tests (practice, assignment, exam) —
         # it only ever emits class-level aggregates, so no per-student data leaks
         # regardless of type. Professor dry-runs (is_preview) are excluded so a
-        # practice run while authoring never counts as a student result.
+        # practice run while authoring never counts as a student result. For
+        # assignments/exams only each student's latest attempt counts.
+        latest = _latest_attempt_sql(cur)
         cur.execute(
-            """SELECT es.student_id, q.concept_ids, e.eds_components
+            f"""SELECT es.student_id, q.concept_ids, e.eds_components
                 FROM exam_session es
                 JOIN assignment a ON a.assignment_id = es.assignment_id
                 JOIN session_turn st ON st.session_id = es.session_id
                 JOIN evaluation e ON e.turn_id = st.turn_id
                 JOIN question q ON q.question_id = st.question_id
                 WHERE a.course_id = %s::uuid AND es.status = 'completed'
-                  AND NOT es.is_preview""",
+                  AND NOT es.is_preview AND {latest} AND NOT COALESCE(st.replaced, false)""",
             (course_id,),
         )
         rows = cur.fetchall()
@@ -3807,15 +3980,16 @@ def _query_course_drill(repo, org_id: str, course_id: str) -> dict:
             label_of[str(lbl)] = lbl
 
     with repo.conn.cursor() as cur:
+        latest = _latest_attempt_sql(cur)
         cur.execute(
-            """SELECT es.student_id, q.concept_ids, e.eds_components, a.title, a.created_at
+            f"""SELECT es.student_id, q.concept_ids, e.eds_components, a.title, a.created_at
                FROM exam_session es
                JOIN assignment a ON a.assignment_id = es.assignment_id
                JOIN session_turn st ON st.session_id = es.session_id
                JOIN evaluation e ON e.turn_id = st.turn_id
                JOIN question q ON q.question_id = st.question_id
                WHERE a.course_id = %s::uuid AND es.status = 'completed'
-                 AND NOT es.is_preview""",
+                 AND NOT es.is_preview AND {latest} AND NOT COALESCE(st.replaced, false)""",
             (course_id,),
         )
         raw = cur.fetchall()
@@ -3857,14 +4031,15 @@ def _query_assignment_digest(repo, org_id: str, course_id: str, assignment_id: s
             raise AuthorizationError("assignment not found")
         title = trow[0]
 
+        latest = _latest_attempt_sql(cur)
         cur.execute(
-            """SELECT es.student_id, q.concept_ids, e.eds_components
+            f"""SELECT es.student_id, q.concept_ids, e.eds_components
                FROM exam_session es
                JOIN session_turn st ON st.session_id = es.session_id
                JOIN evaluation e ON e.turn_id = st.turn_id
                JOIN question q ON q.question_id = st.question_id
                WHERE es.assignment_id = %s::uuid AND es.status = 'completed'
-                 AND NOT es.is_preview""",
+                 AND NOT es.is_preview AND {latest} AND NOT COALESCE(st.replaced, false)""",
             (assignment_id,),
         )
         rows = cur.fetchall()
@@ -3891,9 +4066,6 @@ def _query_assignment_digest(repo, org_id: str, course_id: str, assignment_id: s
             "completed": completed, "enrolled": enrolled}
 
 
-# How many weak-answer excerpts to feed the categorizer, and how long each may be.
-_GAP_NOTE_MAX_EXCERPTS = 40
-_GAP_NOTE_EXCERPT_CHARS = 600
 
 
 def _categorize_concept_errors(settings, label: str, answers: list) -> list:
@@ -3912,7 +4084,7 @@ def _categorize_concept_errors(settings, label: str, answers: list) -> list:
         from backend.bedrock_helper import _get_anthropic_client
         client = _get_anthropic_client(settings)
         numbered = "\n".join(
-            f"[{i}] {a['excerpt'][:_GAP_NOTE_EXCERPT_CHARS]}" for i, a in enumerate(answers))
+            f"[{i}] {a['excerpt'][:GAP_NOTE_EXCERPT_CHARS]}" for i, a in enumerate(answers))
         system = (
             "You analyze student exam answers about one concept and label the SINGLE most "
             "salient reasoning error in each, if any. Use a SHORT shared cause label (3-6 words) "
@@ -3920,8 +4092,8 @@ def _categorize_concept_errors(settings, label: str, answers: list) -> list:
             "Answers that show no clear error get cause null. Return ONLY a JSON array of "
             '{"i": <index>, "cause": <string|null>}, one per answer.')
         user = f"Concept: {label}\n\nAnswers:\n{numbered}"
-        resp = client.with_options(timeout=30).messages.create(
-            model=HYBRID_PROBE_MODEL, max_tokens=1500,
+        resp = client.with_options(timeout=GAP_CAUSE_TIMEOUT_S).messages.create(
+            model=HYBRID_PROBE_MODEL, max_tokens=LLM_MAX_TOKENS_GAP_CAUSES,
             system=system, messages=[{"role": "user", "content": user}])
         text = "".join(getattr(b, "text", "") for b in resp.content).strip()
         start, end = text.find("["), text.rfind("]")
@@ -3957,14 +4129,16 @@ def _query_topic_gap_note(repo, settings, org_id: str, course_id: str, concept_i
 
     # Per-concept mastery (pct_mastered) across the course's completed tests.
     with repo.conn.cursor() as cur:
+        latest = _latest_attempt_sql(cur)
         cur.execute(
-            """SELECT es.student_id, q.concept_ids, e.eds_components
+            f"""SELECT es.student_id, q.concept_ids, e.eds_components
                FROM exam_session es
                JOIN assignment a ON a.assignment_id = es.assignment_id
                JOIN session_turn st ON st.session_id = es.session_id
                JOIN evaluation e ON e.turn_id = st.turn_id
                JOIN question q ON q.question_id = st.question_id
-               WHERE a.course_id = %s::uuid AND es.status = 'completed' AND NOT es.is_preview""",
+               WHERE a.course_id = %s::uuid AND es.status = 'completed' AND NOT es.is_preview
+                 AND {latest} AND NOT COALESCE(st.replaced, false)""",
             (course_id,),
         )
         perf_rows = cur.fetchall()
@@ -3979,14 +4153,16 @@ def _query_topic_gap_note(repo, settings, org_id: str, course_id: str, concept_i
 
     # Weak transcript excerpts for THIS concept, to categorize reasoning errors.
     with repo.conn.cursor() as cur:
+        latest = _latest_attempt_sql(cur)
         cur.execute(
-            """SELECT es.student_id, st.student_answer, e.eds_components
+            f"""SELECT es.student_id, st.student_answer, e.eds_components
                FROM exam_session es
                JOIN assignment a ON a.assignment_id = es.assignment_id
                JOIN session_turn st ON st.session_id = es.session_id
                JOIN evaluation e ON e.turn_id = st.turn_id
                JOIN question q ON q.question_id = st.question_id
                WHERE a.course_id = %s::uuid AND es.status = 'completed' AND NOT es.is_preview
+                 AND {latest} AND NOT COALESCE(st.replaced, false)
                  AND q.concept_ids::jsonb @> %s::jsonb
                  AND st.student_answer IS NOT NULL AND length(trim(st.student_answer)) > 0""",
             (course_id, _json.dumps([str(concept_id)])),
@@ -3999,7 +4175,7 @@ def _query_topic_gap_note(repo, settings, org_id: str, course_id: str, concept_i
         node = float((comp or {}).get("node_score") or 0) if isinstance(comp, dict) else 0.0
         if node < 0.5:
             answers.append({"student_id": sid, "excerpt": ans.strip()})
-    answers = answers[:_GAP_NOTE_MAX_EXCERPTS]
+    answers = answers[:GAP_NOTE_MAX_EXCERPTS]
 
     categorized = _categorize_concept_errors(settings, label, answers)
     clusters = _cluster_errors(categorized)
@@ -4041,19 +4217,17 @@ def _query_exam_results(repo, assignment_id: str, student_id: str,
     `for_student` gates unreleased scores (see _withhold_unreleased); professors
     reviewing the same session always see the draft EDS."""
     with repo.conn.cursor() as cur:
-        # Pick the session that represents the result, not merely the newest one:
-        # a graded session wins, then any completed session, then most recent. This
-        # keeps Results consistent with the "Graded" chip even if a stray later
-        # session exists (e.g. an abandoned retake), which otherwise showed no
-        # grade and no transcript.
+        # Pick the session that represents the result: the most recent COMPLETED
+        # attempt (a retake replaces the earlier score), else the most recent
+        # session. Completed-first keeps a stray later session (e.g. an abandoned
+        # retake) from hiding the submitted attempt's grade and transcript.
         cur.execute(
             """SELECT es.session_id, es.status, es.completed_at
                FROM exam_session es
-               LEFT JOIN grade g ON g.session_id = es.session_id
                WHERE es.assignment_id = %s::uuid AND es.student_id = %s
-               ORDER BY (g.grade_id IS NOT NULL) DESC,
-                        (es.status = 'completed') DESC,
-                        es.completed_at DESC NULLS LAST,
+                 AND NOT COALESCE(es.is_preview, false)
+               ORDER BY (es.status = 'completed') DESC,
+                        COALESCE(es.completed_at, es.started_at) DESC NULLS LAST,
                         es.started_at DESC
                LIMIT 1""",
             (assignment_id, student_id),
@@ -4069,7 +4243,7 @@ def _query_exam_results(repo, assignment_id: str, student_id: str,
         cur.execute(
             """SELECT st.question_id, q.text, st.student_answer,
                       COALESCE(e.eds_score, 0), e.raw_llm_output, e.eds_components,
-                      q.concept_ids
+                      q.concept_ids, COALESCE(st.replaced, false)
                FROM session_turn st
                JOIN question q ON q.question_id = st.question_id
                LEFT JOIN evaluation e ON e.turn_id = st.turn_id
@@ -4084,21 +4258,28 @@ def _query_exam_results(repo, assignment_id: str, student_id: str,
     comp_sums = {k: 0.0 for k in comp_keys}
     comp_n = 0
     summary_turns = []   # (concept_ids, eds_components) → weakest sub-topics (S-C-5.3)
+    scored = 0
     for r in rows:
+        eds = float(r[3] or 0)
+        comp = r[5] if isinstance(r[5], dict) else None
+        replaced = bool(r[7]) if len(r) > 7 else False
+        q_results.append({"question_id": str(r[0]), "question_text": r[1],
+                          "answer": r[2] or "", "score": round(eds * 100),
+                          "feedback": _extract_feedback(r[4]), "components": comp,
+                          # Swapped for an alternate: shown, but not part of the score.
+                          "replaced": replaced})
+        if replaced:
+            continue
+        scored += 1
         if r[2]:
             answered += 1
-        eds = float(r[3] or 0)
         score_sum += eds
-        comp = r[5] if isinstance(r[5], dict) else None
         if comp:
             comp_n += 1
             for k in comp_keys:
                 comp_sums[k] += float(comp.get(k) or 0)
             summary_turns.append((r[6], comp))
-        q_results.append({"question_id": str(r[0]), "question_text": r[1],
-                          "answer": r[2] or "", "score": round(eds * 100),
-                          "feedback": _extract_feedback(r[4]), "components": comp})
-    total = len(rows)
+    total = scored
     overall = round(score_sum / total * 100) if total else 0
     components = {k: comp_sums[k] / comp_n for k in comp_keys} if comp_n else None
     feedback = f"Answered {answered} of {total} questions · Epistemic Depth Score {overall}/100."
@@ -4261,7 +4442,7 @@ def _register_graph(app: FastAPI, deps) -> None:
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in _STAFF_ROLES:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
                 _require_course_access(repo, caller, course_id)
@@ -4348,7 +4529,7 @@ def _register_graph(app: FastAPI, deps) -> None:
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in _STAFF_ROLES:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
                 _require_course_access(repo, caller, course_id)
@@ -4403,7 +4584,7 @@ def _register_graph(app: FastAPI, deps) -> None:
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in _STAFF_ROLES:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
                 _require_course_access(repo, caller, course_id)
@@ -4518,10 +4699,6 @@ def _query_graph_version(repo, org_id: str, course_id: str) -> dict:
     }
 
 
-# Wall-clock cap for the synchronous Regenerate LLM call. Kept well under the
-# 60s CloudFront origin timeout so a slow model degrades to the stored bank
-# (returning questions) instead of the connection dropping ("Load failed").
-REGEN_LLM_TIMEOUT_S = 45
 
 
 def _generate_concept_banks(settings, concepts: list, relations: list, difficulty: str) -> dict:
@@ -4573,7 +4750,7 @@ def _generate_concept_banks(settings, concepts: list, relations: list, difficult
         # degrade to the concepts' stored bank (authored async at graph-build time),
         # so Regenerate always returns questions instead of "Load failed".
         data = call_bedrock(settings, system_prompt, user,
-                            max_tokens=8000, temperature=0.6,
+                            max_tokens=LLM_MAX_TOKENS_REGENERATE, temperature=0.6,
                             retries=1, timeout=REGEN_LLM_TIMEOUT_S)
     except Exception as exc:  # noqa: BLE001 - degrade to stored bank, assignment still works
         logger.warning("per-assignment question generation failed (%s) — using stored bank", exc)
@@ -4588,14 +4765,14 @@ def _generate_concept_banks(settings, concepts: list, relations: list, difficult
 class UpdateQuestionRequest(BaseModel):
     """PUT body for updating a question's text and/or points."""
     text: Optional[str] = Field(default=None, min_length=1, max_length=5000)
-    points: Optional[int] = Field(default=None, ge=1, le=10)
+    points: Optional[int] = Field(default=None, ge=1, le=MAX_QUESTION_POINTS)
 
 
 class GenerateQuestionsRequest(BaseModel):
     """POST body for question generation."""
     concept_ids: Optional[List[str]] = None
     material_version_ids: Optional[List[str]] = None
-    count: int = Field(default=5, ge=1, le=MAX_QUESTION_COUNT)
+    count: int = Field(default=DEFAULT_GENERATE_COUNT, ge=1, le=MAX_QUESTION_COUNT)
     difficulty: str = Field(default="balanced", pattern=r"^(recall|balanced|deep)$")
     domain: str = Field(default="general", min_length=1, max_length=200)
 
@@ -4603,8 +4780,8 @@ class GenerateQuestionsRequest(BaseModel):
 class BuildExamRequest(BaseModel):
     """POST body for deterministic exam assembly (3 variants, no LLM)."""
     concept_ids: Optional[List[str]] = None
-    q_count: int = Field(default=12, ge=1, le=MAX_QUESTION_COUNT)
-    exam_len: int = Field(default=30, ge=5, le=180)
+    q_count: int = Field(default=DEFAULT_EXAM_QUESTION_COUNT, ge=1, le=MAX_QUESTION_COUNT)
+    exam_len: int = Field(default=DEFAULT_EXAM_MINUTES, ge=MIN_EXAM_MINUTES, le=MAX_EXAM_MINUTES)
     difficulty: str = Field(default="balanced", pattern=r"^(recall|balanced|deep)$")
 
 
@@ -4634,7 +4811,7 @@ class AssignExamRequest(BaseModel):
     # Optional per-answer time limit (seconds). None = no per-answer limit (default);
     # the whole-exam duration_minutes still applies. Lockdown deterrent: leaves no
     # time to look an answer up in another tab.
-    answer_time_limit_seconds: Optional[int] = Field(default=None, ge=15, le=1800)
+    answer_time_limit_seconds: Optional[int] = Field(default=None, ge=MIN_ANSWER_TIME_LIMIT_S, le=MAX_ANSWER_TIME_LIMIT_S)
     assignment_type: str = Field(default="assignment", pattern=r"^(practice|assignment|exam)$")
     # Case-based assessment: when true, students can open the course reference
     # materials ("View Case") during the exam. Default off (issue S-E-2.1#2).
@@ -4664,7 +4841,7 @@ class UpdateAssignmentRequest(BaseModel):
     # Optional per-answer time limit (seconds). None = no per-answer limit (default);
     # the whole-exam duration_minutes still applies. Lockdown deterrent: leaves no
     # time to look an answer up in another tab.
-    answer_time_limit_seconds: Optional[int] = Field(default=None, ge=15, le=1800)
+    answer_time_limit_seconds: Optional[int] = Field(default=None, ge=MIN_ANSWER_TIME_LIMIT_S, le=MAX_ANSWER_TIME_LIMIT_S)
     assignment_type: str = Field(default="assignment", pattern=r"^(practice|assignment|exam)$")
     include_case: bool = False
     session_id: Optional[str] = None
@@ -4837,19 +5014,77 @@ def _read_session_overrides(repo, session_id):
     return {}
 
 
+def _install_override(repo, *, org_id, course_id, created_by, session_id, question_index,
+                      old_question_id, text, concept_ids, topic, difficulty_level,
+                      expected_path=None, overrides=None) -> Optional[dict]:
+    """Persist a replacement question for one position of ONE session and retire
+    the original: insert the question (approved, so turn/evaluation FKs and EDS
+    hold), record the per-session override, mark the original question's turns at
+    this position `replaced` (kept in the transcript, excluded from scoring), and
+    drop its per-question aggregate. Commits; returns the override dict or None."""
+    import json as _json, uuid as _uuid
+    overrides = dict(overrides if overrides is not None else _read_session_overrides(repo, session_id))
+    new_qid = str(_uuid.uuid4())
+    try:
+        with repo.conn.cursor() as cur:
+            cur.execute(
+                """SELECT 1 FROM information_schema.columns
+                   WHERE table_name = 'question' AND column_name = 'expected_path'""")
+            has_ep = cur.fetchone() is not None
+            diff_json = _json.dumps({"level": difficulty_level})
+            if has_ep:
+                cur.execute(
+                    """INSERT INTO question
+                       (question_id, course_id, org_id, concept_ids, text,
+                        question_type, difficulty, status, created_by, source_chunks, expected_path)
+                       VALUES (%s::uuid, %s::uuid, %s::uuid, %s::jsonb, %s,
+                               'oral', %s::jsonb, 'approved', %s, '[]'::jsonb, %s::jsonb)""",
+                    (new_qid, course_id, org_id, _json.dumps(concept_ids), text,
+                     diff_json, created_by, _json.dumps(expected_path or {})))
+            else:
+                cur.execute(
+                    """INSERT INTO question
+                       (question_id, course_id, org_id, concept_ids, text,
+                        question_type, difficulty, status, created_by, source_chunks)
+                       VALUES (%s::uuid, %s::uuid, %s::uuid, %s::jsonb, %s,
+                               'oral', %s::jsonb, 'approved', %s, '[]'::jsonb)""",
+                    (new_qid, course_id, org_id, _json.dumps(concept_ids), text,
+                     diff_json, created_by))
+            override = {"question_id": new_qid, "text": text,
+                        "concept_ids": concept_ids, "topic": topic,
+                        "replaced_question_id": old_question_id}
+            overrides[str(question_index)] = override
+            cur.execute(
+                "UPDATE exam_session SET question_overrides = %s::jsonb WHERE session_id = %s::uuid",
+                (_json.dumps(overrides), session_id))
+            if old_question_id:
+                cur.execute(
+                    """UPDATE session_turn SET replaced = true
+                       WHERE session_id = %s::uuid AND turn_index = %s AND question_id = %s::uuid""",
+                    (session_id, question_index, old_question_id))
+                cur.execute(
+                    "DELETE FROM question_eds_aggregate WHERE session_id = %s::uuid AND question_id = %s::uuid",
+                    (session_id, old_question_id))
+        repo.conn.commit()
+    except Exception as exc:
+        logger.warning("question override persist failed: %s", exc)
+        repo.conn.rollback()
+        return None
+    return override
+
+
 def _stress_replacement(repo, settings, org_id, course_id, created_by,
-                        session_id, question_index, current_concept_ids):
+                        session_id, question_index, current_concept_ids,
+                        old_question_id=None):
     """Source a different, easier question from the course concept banks when a
-    student signals stress, persist it to the question table (so FK + EDS hold),
-    record it as a per-session override for this position, and return
+    student signals stress, install it as this position's override (retiring the
+    original's turns — see _install_override), and return
     {question_id, text, concept_id, topic} — or None if nothing could be sourced
     (empty graph, generation failure, or this position was already swapped once).
 
     The original (stressful) turn is left unscored — no evaluation/aggregate row
     is written for it — so the swap carries no penalty.
     """
-    import json as _json, uuid as _uuid
-
     # One swap per position: if this index already has an override, bail (the
     # caller then falls back to a gentle move-on instead of swapping again).
     overrides = _read_session_overrides(repo, session_id)
@@ -4883,55 +5118,81 @@ def _stress_replacement(repo, settings, org_id, course_id, created_by,
     if not built:
         return None
     q = built[0]
-    new_qid = str(_uuid.uuid4())
     text = q.get("question") or q.get("q") or ""
     topic = q.get("topic") or chosen.get("label") or "general"
     concept_ids = q.get("concept_ids") or [chosen.get("id") or topic]
-    expected_path = q.get("expected_path") or {}
     if not text:
         return None
 
-    # Persist the replacement question (approved) so session_turn/evaluation FKs
-    # resolve and the override path can fetch its expected_path for EDS.
-    try:
-        with repo.conn.cursor() as cur:
-            cur.execute(
-                """SELECT 1 FROM information_schema.columns
-                   WHERE table_name = 'question' AND column_name = 'expected_path'""")
-            has_ep = cur.fetchone() is not None
-            diff_json = _json.dumps({"level": "recall", "eds_score": 0.3})
-            if has_ep:
-                cur.execute(
-                    """INSERT INTO question
-                       (question_id, course_id, org_id, concept_ids, text,
-                        question_type, difficulty, status, created_by, source_chunks, expected_path)
-                       VALUES (%s::uuid, %s::uuid, %s::uuid, %s::jsonb, %s,
-                               'oral', %s::jsonb, 'approved', %s, '[]'::jsonb, %s::jsonb)""",
-                    (new_qid, course_id, org_id, _json.dumps(concept_ids), text,
-                     diff_json, created_by, _json.dumps(expected_path)))
-            else:
-                cur.execute(
-                    """INSERT INTO question
-                       (question_id, course_id, org_id, concept_ids, text,
-                        question_type, difficulty, status, created_by, source_chunks)
-                       VALUES (%s::uuid, %s::uuid, %s::uuid, %s::jsonb, %s,
-                               'oral', %s::jsonb, 'approved', %s, '[]'::jsonb)""",
-                    (new_qid, course_id, org_id, _json.dumps(concept_ids), text,
-                     diff_json, created_by))
-            # Record the override for this position (jsonb merge on the session).
-            overrides[str(question_index)] = {
-                "question_id": new_qid, "text": text,
-                "concept_ids": concept_ids, "topic": topic}
-            cur.execute(
-                "UPDATE exam_session SET question_overrides = %s::jsonb WHERE session_id = %s::uuid",
-                (_json.dumps(overrides), session_id))
-        repo.conn.commit()
-    except Exception as exc:
-        logger.warning("stress replacement persist failed: %s", exc)
-        repo.conn.rollback()
+    ov = _install_override(
+        repo, org_id=org_id, course_id=course_id, created_by=created_by,
+        session_id=session_id, question_index=question_index,
+        old_question_id=old_question_id, text=text, concept_ids=concept_ids,
+        topic=topic, difficulty_level="recall",
+        expected_path=q.get("expected_path") or {}, overrides=overrides)
+    if not ov:
         return None
+    return {"question_id": ov["question_id"], "text": text,
+            "concept_id": concept_ids[0], "topic": topic}
 
-    return {"question_id": new_qid, "text": text, "concept_id": concept_ids[0], "topic": topic}
+
+def pick_alternate_text(bank: list, used_texts) -> Optional[str]:
+    """First question in the concept's bank not already used in this session."""
+    used = {(t or "").strip().lower() for t in used_texts}
+    for t in bank or []:
+        if isinstance(t, str) and t.strip() and t.strip().lower() not in used:
+            return t.strip()
+    return None
+
+
+
+
+def _alternate_replacement(repo, settings, *, org_id, course_id, created_by, session_id,
+                           question_index, old_question_id, old_text, concept_ids,
+                           difficulty, used_texts) -> Optional[dict]:
+    """A DIFFERENT question on the SAME concept (student-requested alternate):
+    the next unused question from that concept's authored bank at the assignment's
+    difficulty, else one freshly generated for the concept. Installed as this
+    position's override (one per position). Returns the override or None."""
+    overrides = _read_session_overrides(repo, session_id)
+    if str(question_index) in overrides:
+        return None
+    try:
+        graph = _query_graph_version(repo, org_id, course_id)
+    except Exception:
+        repo.conn.rollback()
+        graph = {}
+    keys = {str(c).lower() for c in (concept_ids or [])}
+    concept = next((c for c in (graph or {}).get("concepts") or []
+                    if str(c.get("id") or "").lower() in keys
+                    or str(c.get("label") or "").lower() in keys), None)
+    label = (concept or {}).get("label") or (concept_ids[0] if concept_ids else "the topic")
+
+    bank = _concept_banks([concept], difficulty).get(concept.get("id") or label, []) if concept else []
+    text = pick_alternate_text(bank, list(used_texts) + [old_text])
+    expected_path = {}
+    if not text:
+        try:
+            built = _build_question_dicts(
+                settings, concepts=[{"label": label, "definition": (concept or {}).get("definition", "")}],
+                chunks=[], difficulty=difficulty, domain="this course", count=2)
+        except Exception as exc:
+            logger.warning("alternate question generation failed: %s", exc)
+            repo.conn.rollback()
+            return None
+        for q in built or []:
+            cand = (q.get("question") or q.get("q") or "").strip()
+            if cand and pick_alternate_text([cand], list(used_texts) + [old_text]):
+                text, expected_path = cand, q.get("expected_path") or {}
+                break
+    if not text:
+        return None
+    return _install_override(
+        repo, org_id=org_id, course_id=course_id, created_by=created_by,
+        session_id=session_id, question_index=question_index,
+        old_question_id=old_question_id, text=text,
+        concept_ids=list(concept_ids or [label]), topic=label,
+        difficulty_level=difficulty, expected_path=expected_path, overrides=overrides)
 
 
 def _register_questions(app: FastAPI, deps) -> None:
@@ -4955,7 +5216,7 @@ def _register_questions(app: FastAPI, deps) -> None:
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in _STAFF_ROLES:
                     raise AuthorizationError("professor role required")
 
                 repo.set_tenant(caller.org_id)
@@ -5071,7 +5332,7 @@ def _register_questions(app: FastAPI, deps) -> None:
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in _STAFF_ROLES:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
                 _require_course_access(repo, caller, course_id)
@@ -5161,7 +5422,7 @@ def _register_questions(app: FastAPI, deps) -> None:
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in _STAFF_ROLES:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
                 _require_course_access(repo, caller, course_id)
@@ -5212,7 +5473,7 @@ def _register_questions(app: FastAPI, deps) -> None:
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in _STAFF_ROLES:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
                 _require_course_access(repo, caller, course_id)
@@ -5342,7 +5603,7 @@ def _register_questions(app: FastAPI, deps) -> None:
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in _STAFF_ROLES:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
                 # Any course member (co-instructor / GSI) may edit, not just the author.
@@ -5686,7 +5947,7 @@ def _register_questions(app: FastAPI, deps) -> None:
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in _STAFF_ROLES:
                     raise AuthorizationError("professor role required")
 
                 repo.set_tenant(caller.org_id)
@@ -5756,7 +6017,7 @@ def _register_questions(app: FastAPI, deps) -> None:
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in _STAFF_ROLES:
                     raise AuthorizationError("professor role required")
 
                 repo.set_tenant(caller.org_id)
@@ -5800,7 +6061,7 @@ def _register_questions(app: FastAPI, deps) -> None:
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in _STAFF_ROLES:
                     raise AuthorizationError("professor role required")
 
                 repo.set_tenant(caller.org_id)
@@ -5914,6 +6175,11 @@ class SubmitAnswerRequest(BaseModel):
     audio_key: Optional[str] = Field(default=None, max_length=512)
 
 
+class AlternateQuestionRequest(BaseModel):
+    """POST body: which question (position) the student wants an alternate for."""
+    question_index: int = Field(..., ge=0)
+
+
 class AnswerAudioUrlRequest(BaseModel):
     """POST body to mint a presigned PUT for an answer's audio clip."""
     question_index: int = Field(..., ge=0)
@@ -5927,8 +6193,6 @@ _INTEGRITY_EVENTS = frozenset({
     "navigate_away",   # left the portal to another site (S-C-4.2)
 })
 
-# How many distinct off-portal destinations to retain per session (most recent).
-_NAVIGATE_DEST_CAP = 20
 
 
 class AssignmentSettingsRequest(BaseModel):
@@ -5937,8 +6201,10 @@ class AssignmentSettingsRequest(BaseModel):
     All optional — an omitted field is left unchanged. deadline_at is an ISO-8601
     string, or null/"" to clear it (distinguished from omitted via model_fields_set)."""
     deadline_at: Optional[str] = Field(default=None, max_length=64)
-    time_limit_minutes: Optional[int] = Field(default=None, ge=1, le=100000)
-    max_attempts: Optional[int] = Field(default=None, ge=1, le=500)
+    time_limit_minutes: Optional[int] = Field(default=None, ge=1, le=MAX_TIME_LIMIT_MINUTES)
+    max_attempts: Optional[int] = Field(default=None, ge=1, le=MAX_ATTEMPTS_LIMIT)
+    # Answers per question (opening answer + follow-ups); null clears → DEFAULT_MAX_TURNS.
+    max_turns: Optional[int] = Field(default=None, ge=1, le=MAX_TURNS_LIMIT)
 
 
 class IntegrityEventRequest(BaseModel):
@@ -5975,7 +6241,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in _STAFF_ROLES:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
                 _require_course_access(repo, caller, course_id)
@@ -6154,6 +6420,15 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         (str(row[3]),),
                     )
                     qids = [str(r[0]) for r in cur.fetchall()]
+                    # The caller's own completed (non-preview) attempts, so the
+                    # exam page can decide whether to offer a retake.
+                    cur.execute(
+                        """SELECT COUNT(*) FROM exam_session
+                           WHERE assignment_id = %s::uuid AND student_id = %s
+                                 AND status = 'completed' AND NOT COALESCE(is_preview, false)""",
+                        (assignment_id, caller.user_id),
+                    )
+                    attempts_used = int(cur.fetchone()[0])
 
                 return {
                     "assignment_id": str(row[0]),
@@ -6167,6 +6442,10 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     "created_at": row[7].isoformat() if row[7] else None,
                     "assignment_type": row[8] or "assignment",
                     "deadline_at": row[9].isoformat() if row[9] else None,
+                    "max_attempts": effective_max_attempts(row[8] or "assignment",
+                                                           row[4] if isinstance(row[4], dict) else {}),
+                    "attempts_used": attempts_used,
+                    "max_turns": effective_max_turns(row[4] if isinstance(row[4], dict) else {}),
                     # Org UI flag: does the student exam render the probe before TTS audio.
                     "text_first": get_text_first(repo, caller.org_id),
                 }
@@ -6196,7 +6475,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in _STAFF_ROLES:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
                 _require_entity_access(repo, caller, "assignment", assignment_id)
@@ -6214,6 +6493,13 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         config["time_limit_minutes"] = req.time_limit_minutes
                     if req.max_attempts is not None:
                         config["max_attempts"] = req.max_attempts
+                    elif "max_attempts" in req.model_fields_set:
+                        # Explicit null clears it → per-type default applies.
+                        config.pop("max_attempts", None)
+                    if req.max_turns is not None:
+                        config["max_turns"] = req.max_turns
+                    elif "max_turns" in req.model_fields_set:
+                        config.pop("max_turns", None)
 
                     # Parse / clear the deadline. "" or null clears it.
                     set_deadline = "deadline_at" in req.model_fields_set
@@ -6240,7 +6526,8 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 return {"status": "ok",
                         "deadline_at": deadline_val.isoformat() if deadline_val else None,
                         "time_limit_minutes": config.get("time_limit_minutes"),
-                        "max_attempts": config.get("max_attempts")}
+                        "max_attempts": config.get("max_attempts"),
+                        "max_turns": config.get("max_turns")}
             finally:
                 _release_repo(d, repo)
         return _guard(deps, _do)
@@ -6405,6 +6692,8 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 # off the sorted student_id so the mapping is deterministic.
                 with repo.conn.cursor() as cur:
                     anon = _assignment_is_practice(cur, assignment_id)
+                if not anon:
+                    rows = latest_session_per_student(rows)
                 label_by_student = {}
                 if anon:
                     for i, sid in enumerate(sorted({r[1] for r in rows})):
@@ -6456,7 +6745,8 @@ def _register_delivery(app: FastAPI, deps) -> None:
                                    JOIN session_turn st ON st.session_id = es.session_id
                                    JOIN evaluation e ON e.turn_id = st.turn_id
                                    JOIN question q ON q.question_id = st.question_id
-                                   WHERE es.assignment_id = %s::uuid AND NOT es.is_preview""",
+                                   WHERE es.assignment_id = %s::uuid AND NOT es.is_preview
+                                     AND NOT COALESCE(st.replaced, false)""",
                                 (assignment_id,))
                             for sid, cids, comp in cur.fetchall():
                                 turns_by_session.setdefault(str(sid), []).append((cids, comp))
@@ -6505,7 +6795,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in _STAFF_ROLES:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
                 # Any course member may publish (co-instructors), not just the author.
@@ -6587,7 +6877,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in _STAFF_ROLES:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
                 _require_entity_access(repo, caller, "assignment", assignment_id)
@@ -6699,7 +6989,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in _STAFF_ROLES:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
                 _require_entity_access(repo, caller, "assignment", assignment_id)
@@ -6794,22 +7084,29 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     _require_student_enrolled(repo, caller, arow[1])
                 is_preview = _start_is_preview(arow[4], owner, caller.role, caller.user_id)
 
-                # Single-attempt enforcement: assignments and exams can't be retaken
-                # once completed — only practice tests may be re-taken. Previews (a
-                # professor's dry run) never count and are always allowed.
+                # Attempt-limit enforcement: a student may complete up to
+                # effective_max_attempts (professor's config.max_attempts, else
+                # practice 5 / assignment 1 / exam 1). Resuming an active session
+                # is fine while under the limit. Previews (a professor's dry run)
+                # never count and are always allowed.
                 if not is_preview:
                     with repo.conn.cursor() as cur:
-                        if not _assignment_is_practice(cur, assignment_id):
-                            cur.execute(
-                                """SELECT 1 FROM exam_session
-                                   WHERE assignment_id = %s::uuid AND student_id = %s
-                                         AND status = 'completed' LIMIT 1""",
-                                (assignment_id, caller.user_id),
-                            )
-                            if cur.fetchone():
-                                raise AuthorizationError(
-                                    "This assignment has already been submitted and "
-                                    "can't be retaken.")
+                        a_type = _assignment_type(cur, assignment_id)
+                        a_cfg = arow[3] if isinstance(arow[3], dict) else {}
+                        limit = effective_max_attempts(a_type, a_cfg)
+                        cur.execute(
+                            """SELECT COUNT(*) FROM exam_session
+                               WHERE assignment_id = %s::uuid AND student_id = %s
+                                     AND status = 'completed'
+                                     AND NOT COALESCE(is_preview, false)""",
+                            (assignment_id, caller.user_id),
+                        )
+                        used = int(cur.fetchone()[0])
+                        if used >= limit:
+                            noun = {"practice": "practice test", "exam": "exam"}.get(a_type, "assignment")
+                            raise AuthorizationError(
+                                f"You've used all {limit} attempt{'s' if limit != 1 else ''} "
+                                f"for this {noun} and can't take it again.")
 
                 course_id = str(arow[1])
                 question_set_id = str(arow[2])
@@ -6864,16 +7161,21 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     )
                     qrows = cur.fetchall()
 
+                # A resumed session keeps any swapped-in question (alternate or
+                # stress fallback) at its position, and says so, so the client
+                # shows the right text and hides the spent "Alternate" button.
+                session_overrides = _read_session_overrides(repo, session_id)
                 questions = []
                 for qr in qrows:
                     concept_ids = qr[2] if isinstance(qr[2], list) else []
                     topic = concept_ids[0] if concept_ids else "general"
-                    questions.append({
-                        "question_id": str(qr[0]),
-                        "topic": topic,
-                        "text": qr[1],
-                        "index": qr[3],
-                    })
+                    q = {"question_id": str(qr[0]), "topic": topic, "text": qr[1],
+                         "index": qr[3], "alternate_used": False}
+                    ov = session_overrides.get(str(qr[3]))
+                    if ov and ov.get("question_id"):
+                        q.update(question_id=str(ov["question_id"]), text=ov.get("text") or qr[1],
+                                 topic=ov.get("topic") or topic, alternate_used=True)
+                    questions.append(q)
 
                 # Build any missing reasoning paths NOW, while the student is still
                 # reading and speaking their first answer — that is 30-60s of slack.
@@ -6942,7 +7244,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
 
                 with repo.conn.cursor() as cur:
                     cur.execute(
-                        """SELECT a.question_set_id FROM assignment a
+                        """SELECT a.question_set_id, a.config FROM assignment a
                            WHERE a.assignment_id = %s::uuid""",
                         (assignment_id,),
                     )
@@ -6950,6 +7252,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 if not qs_row:
                     raise AuthorizationError("assignment not found")
                 question_set_id = str(qs_row[0])
+                a_config = qs_row[1] if isinstance(qs_row[1], dict) else {}
 
                 # A stress swap may have replaced the question at this position for
                 # THIS session (see _stress_replacement). The override wins over the
@@ -6979,6 +7282,30 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     question_id = str(qrow[0])
                     question_text = qrow[1]
                     concept_ids_for_question = qrow[2] if isinstance(qrow[2], list) else []
+
+                # ── Turn cap (professor's config.max_turns, default 5) ────
+                # Enforced here, not just in the UI: once the student has given
+                # max_turns answers to this question, further submits are not
+                # recorded or graded — the response tells the client to move on.
+                # Clarifying questions don't count (the client doesn't count them
+                # either), nor do turns of a question that was swapped out.
+                max_turns = effective_max_turns(a_config)
+                with repo.conn.cursor() as cur:
+                    cur.execute(
+                        """SELECT student_answer FROM session_turn
+                           WHERE session_id = %s::uuid AND turn_index = %s
+                                 AND question_id = %s::uuid
+                                 AND NOT COALESCE(replaced, false)""",
+                        (session_id, question_index, question_id),
+                    )
+                    prior_rows = [r[0] for r in cur.fetchall()]
+                answers_given = count_counted_answers(prior_rows)
+                if answers_given >= max_turns:
+                    add_journey_event("exam.turn_cap_reached", **{"epistemy.turn.index": req.question_index})
+                    return {"answered": False, "adequate": False, "feedback": "",
+                            "probe": "That's all the answers for this question — let's move on.",
+                            "eds_delta": 0, "move_on": True, "turn_cap_reached": True,
+                            "max_turns": max_turns}
 
                 # ── Fetch expected_path for EDS scoring ──────────────────
                 expected_path = {}
@@ -7012,7 +7339,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     # the student budget — which left preview EDS stuck on the no-path
                     # rubric. Previews aren't latency-critical and exist precisely to
                     # verify scoring, so wait longer for them to get real EDS from turn 1.
-                    path_budget = _PREVIEW_EXPECTED_PATH_WAIT_S if is_preview else _EXPECTED_PATH_WAIT_S
+                    path_budget = PREVIEW_EXPECTED_PATH_WAIT_S if is_preview else EXPECTED_PATH_WAIT_S
                     with _timed("rubric_wait", qid=question_id[:8], preview=is_preview):
                         expected_path = _await_expected_path(
                             repo, question_id, path_budget)
@@ -7107,7 +7434,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         cj = call_bedrock(
                             settings, build_clarifier_prompt(question_text, req.answer_text),
                             req.answer_text, max_tokens=LLM_MAX_TOKENS_EVALUATION,
-                            temperature=0.3, retries=1, timeout=_EVAL_TIMEOUT_S)
+                            temperature=0.3, retries=1, timeout=EVAL_TIMEOUT_S)
                         txt = (cj.get("clarification") or "").strip()
                     except Exception as exc:
                         logger.warning("clarifier call failed: %s", exc)
@@ -7129,7 +7456,8 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 if not is_preview and _looks_stressed(req.answer_text):
                     replacement = _stress_replacement(
                         repo, settings, org_id, course_id, caller.user_id,
-                        session_id, question_index, concept_ids_for_question)
+                        session_id, question_index, concept_ids_for_question,
+                        old_question_id=question_id)
                     if replacement:
                         return {
                             "answered": False, "adequate": False,
@@ -7228,7 +7556,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         pj = call_bedrock(settings, probe_sys, ctx,
                                           max_tokens=LLM_MAX_TOKENS_EVALUATION,
                                           temperature=0.2, model=HYBRID_PROBE_MODEL,
-                                          retries=1, timeout=_EVAL_TIMEOUT_S)
+                                          retries=1, timeout=EVAL_TIMEOUT_S)
                         h_answered = bool(pj.get("answered", False))
                         h_adequate = bool(pj.get("adequate", False))
                         h_feedback = (pj.get("feedback") or "").strip()
@@ -7308,7 +7636,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         parsed = call_bedrock(
                             settings, system_prompt, ctx,
                             max_tokens=LLM_MAX_TOKENS_EVALUATION, temperature=0.1,
-                            retries=1, timeout=_EVAL_TIMEOUT_S,
+                            retries=1, timeout=EVAL_TIMEOUT_S,
                         )
                     answered = bool(parsed.get("answered", False))
                     adequate = bool(parsed.get("adequate", False))
@@ -7429,7 +7757,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     cur.execute(
                         """SELECT e.eds_components FROM evaluation e
                            JOIN session_turn st ON st.turn_id = e.turn_id
-                           WHERE st.session_id = %s::uuid AND st.turn_index = %s
+                           WHERE st.session_id = %s::uuid AND st.turn_index = %s AND NOT COALESCE(st.replaced, false)
                              AND e.turn_id != %s::uuid
                            ORDER BY st.answered_at""",
                         (session_id, question_index, actual_turn_id),
@@ -7645,7 +7973,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                             if dest:
                                 dl = [d for d in (flags.get("navigate_destinations") or []) if d != dest]
                                 dl.append(dest)
-                                flags["navigate_destinations"] = dl[-_NAVIGATE_DEST_CAP:]
+                                flags["navigate_destinations"] = dl[-NAVIGATE_DEST_CAP:]
                             cur.execute(
                                 "UPDATE exam_session SET integrity_flags = %s::jsonb WHERE session_id = %s::uuid",
                                 (_json.dumps(flags), session_id))
@@ -7683,7 +8011,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in _STAFF_ROLES:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
                 _require_turn_access(repo, caller, turn_id)
@@ -7788,6 +8116,99 @@ def _register_delivery(app: FastAPI, deps) -> None:
         return _guard(deps, _do)
 
     # ── POST /api/sessions/{session_id}/complete ────────────────────────────
+    # ── POST /api/sessions/{session_id}/alternate ─────────────────────────
+    @app.post(R.SESSION_ALTERNATE)
+    def alternate_question(
+        session_id: str,
+        req: AlternateQuestionRequest,
+        x_org_name: str = Header(...),
+        x_user_id: str = Header("operator"),
+        x_role: str = Header("student"),
+    ):
+        """Swap the question at `question_index` for a different one on the SAME
+        topic (practice tests and assignments only; once per question). The
+        original's answers stay in the transcript but no longer count; the
+        alternate runs the normal multi-turn flow via the session override."""
+        @_traced("exam.alternate", {"epistemy.role": x_role, "epistemy.session.id": session_id,
+                                    "epistemy.turn.index": req.question_index})
+        def _do():
+            d = deps()
+            repo = _request_repo(d)
+            try:
+                api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
+                caller = api.caller_for_org(x_user_id, x_role, x_org_name)
+                repo.set_tenant(caller.org_id)
+                if not _is_uuid(session_id):
+                    raise AuthorizationError("session not found")
+                with repo.conn.cursor() as cur:
+                    cur.execute(
+                        """SELECT es.assignment_id, es.student_id, es.course_id, es.status,
+                                  es.org_id, a.question_set_id, a.config
+                           FROM exam_session es
+                           JOIN assignment a ON a.assignment_id = es.assignment_id
+                           WHERE es.session_id = %s::uuid""",
+                        (session_id,))
+                    srow = cur.fetchone()
+                # Only the session's own taker (a student — still enrolled — or a
+                # professor/admin in their own preview) may swap.
+                if not srow:
+                    raise AuthorizationError("session not found")
+                _require_own_session(repo, caller, srow[1], srow[2])
+                if srow[3] != "active":
+                    raise ValueError("This session is no longer active.")
+                assignment_id, course_id, org_id = str(srow[0]), str(srow[2]), str(srow[4])
+                question_set_id = str(srow[5])
+                config = srow[6] if isinstance(srow[6], dict) else {}
+                with repo.conn.cursor() as cur:
+                    a_type = _assignment_type(cur, assignment_id)
+                if a_type not in ALTERNATE_QUESTION_TYPES:
+                    raise ValueError("Alternate questions aren't available on exams.")
+
+                overrides = _read_session_overrides(repo, session_id)
+                if str(req.question_index) in overrides:
+                    raise ValueError("You've already used the alternate for this question.")
+                with repo.conn.cursor() as cur:
+                    cur.execute(
+                        """SELECT q.question_id, q.text, q.concept_ids, qsm.position
+                           FROM question_set_membership qsm
+                           JOIN question q ON q.question_id = qsm.question_id
+                           WHERE qsm.question_set_id = %s::uuid ORDER BY qsm.position""",
+                        (question_set_id,))
+                    qrows = cur.fetchall()
+                current = next((r for r in qrows if r[3] == req.question_index), None)
+                if current is None:
+                    raise ValueError(f"no question at index {req.question_index} in this assignment")
+                used = [r[1] for r in qrows] + [o.get("text") for o in overrides.values()]
+
+                ov = _alternate_replacement(
+                    repo, d["settings"], org_id=org_id, course_id=course_id,
+                    created_by=caller.user_id, session_id=session_id,
+                    question_index=req.question_index, old_question_id=str(current[0]),
+                    old_text=current[1],
+                    concept_ids=current[2] if isinstance(current[2], list) else [],
+                    difficulty=str(config.get("difficulty") or "balanced"),
+                    used_texts=used)
+                if not ov:
+                    raise ValueError("Couldn't find an alternate question right now — "
+                                     "please keep going with this one.")
+                # Build the alternate's reasoning path now, like exam start does.
+                _prefill_session_paths(repo, d["settings"], org_id,
+                                       [(ov["question_id"], ov["text"], ov["concept_ids"],
+                                         req.question_index)])
+                add_journey_event("exam.alternate_question",
+                                  **{"epistemy.turn.index": req.question_index})
+                return {
+                    "probe": "Sure — here's a different question on the same topic.",
+                    "replacement_question": {
+                        "question_id": ov["question_id"], "text": ov["text"],
+                        "topic": ov["topic"],
+                        "concept_id": (ov["concept_ids"] or [ov["topic"]])[0],
+                    },
+                }
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
     @app.post(R.SESSION_COMPLETE)
     def complete_session(
         session_id: str,
@@ -8000,7 +8421,10 @@ def _register_evaluation(app: FastAPI, deps) -> None:
                     )
                     grade_row = cur.fetchone()
 
-                if grade_row and grade_row[3] != "released" and caller.role != Role.PROFESSOR:
+                if grade_row and grade_row[3] != "released" and not (
+                        caller.role == Role.PROFESSOR
+                        or (caller.role == Role.PLATFORM_ADMIN
+                            and _admin_can_edit(repo, srow[3]))):
                     raise AuthorizationError("grades not yet released")
 
                 # Per-turn detail: question text, the student's own answer, the
@@ -8013,7 +8437,8 @@ def _register_evaluation(app: FastAPI, deps) -> None:
                                   e.raw_llm_output, e.eds_components,
                                   st.turn_index, st.sub_turn_index,
                                   st.student_answer, q.text,
-                                  q.concept_ids, q.source_chunks
+                                  q.concept_ids, q.source_chunks,
+                                  COALESCE(st.replaced, false)
                            FROM evaluation e
                            JOIN session_turn st ON st.turn_id = e.turn_id
                            LEFT JOIN question q ON q.question_id = st.question_id
@@ -8029,9 +8454,12 @@ def _register_evaluation(app: FastAPI, deps) -> None:
                     raw = er[3] if isinstance(er[3], dict) else (_json.loads(er[3]) if er[3] else {})
                     comp = er[4] if isinstance(er[4], dict) else (_json.loads(er[4]) if er[4] else {})
                     score = float(er[1])
-                    total_eds += score
+                    replaced = bool(er[11]) if len(er) > 11 else False
+                    if not replaced:   # a swapped-out question's answers don't count
+                        total_eds += score
                     fb = raw.get("feedback", "")
                     evaluations.append({
+                        "replaced": replaced,
                         "turn_id": str(er[0]),  # lets clients drill into GET /api/evaluations/{turn_id}
                         "turn_index": er[5],
                         "sub_turn_index": er[6],
@@ -8090,7 +8518,7 @@ def _register_evaluation(app: FastAPI, deps) -> None:
                         "status": grade_row[3],
                         "released_at": grade_row[4].isoformat() if grade_row[4] else None,
                         "total_eds": round(total_eds, 2),
-                        "turns_evaluated": len(evaluations),
+                        "turns_evaluated": sum(1 for e in evaluations if not e["replaced"]),
                         "evaluations": evaluations,
                         "anonymized": anon,
                     }
@@ -8111,7 +8539,7 @@ def _register_evaluation(app: FastAPI, deps) -> None:
                     "final_score": auto_score,
                     "overall_comment": "",
                     "total_eds": round(total_eds, 2),
-                    "turns_evaluated": len(evaluations),
+                    "turns_evaluated": sum(1 for e in evaluations if not e["replaced"]),
                     "evaluations": evaluations,
                     "anonymized": anon,
                 }
@@ -8139,7 +8567,7 @@ def _register_evaluation(app: FastAPI, deps) -> None:
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in _STAFF_ROLES:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
                 _require_exam_session_access(repo, caller, session_id)
@@ -8188,7 +8616,7 @@ def _register_evaluation(app: FastAPI, deps) -> None:
                         cur.execute(
                             """SELECT COALESCE(SUM(e.eds_score), 0), COUNT(e.evaluation_id)
                                FROM evaluation e JOIN session_turn st ON st.turn_id = e.turn_id
-                               WHERE st.session_id = %s::uuid""",
+                               WHERE st.session_id = %s::uuid AND NOT COALESCE(st.replaced, false)""",
                             (session_id,),
                         )
                         er = cur.fetchone()
@@ -8248,7 +8676,7 @@ def _register_evaluation(app: FastAPI, deps) -> None:
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in _STAFF_ROLES:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
                 _require_entity_access(repo, caller, "assignment", assignment_id)
@@ -8270,9 +8698,11 @@ def _register_evaluation(app: FastAPI, deps) -> None:
 
                 with repo.conn.cursor() as cur:
                     cur.execute(
-                        """SELECT session_id, student_id
-                           FROM exam_session
-                           WHERE assignment_id = %s::uuid AND status = 'completed'""",
+                        f"""SELECT es.session_id, es.student_id
+                           FROM exam_session es
+                           WHERE es.assignment_id = %s::uuid AND es.status = 'completed'
+                             AND NOT COALESCE(es.is_preview, false)
+                             AND {_latest_attempt_sql(cur)}""",
                         (assignment_id,),
                     )
                     sessions = cur.fetchall()
@@ -8304,7 +8734,7 @@ def _register_evaluation(app: FastAPI, deps) -> None:
                             """SELECT COALESCE(SUM(e.eds_score), 0), COUNT(e.evaluation_id)
                                FROM evaluation e
                                JOIN session_turn st ON st.turn_id = e.turn_id
-                               WHERE st.session_id = %s::uuid""",
+                               WHERE st.session_id = %s::uuid AND NOT COALESCE(st.replaced, false)""",
                             (sid,),
                         )
                         score_row = cur.fetchone()
@@ -8392,7 +8822,7 @@ def _register_evaluation(app: FastAPI, deps) -> None:
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in _STAFF_ROLES:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
                 _require_grade_access(repo, caller, grade_id)
@@ -8491,6 +8921,9 @@ def _register_delete_endpoints(app: FastAPI, deps) -> None:
                     "student_count": student_count,
                     "join_code": "",
                     "created_at": row[3].isoformat() if row[3] else None,
+                    # Per-course admin edit access (pilot support). Drives whether
+                    # an admin's act-as view shows edit controls.
+                    "admin_support": _admin_can_edit(repo, str(row[0])),
                 }
             finally:
                 _release_repo(d, repo)
@@ -8510,7 +8943,7 @@ def _register_delete_endpoints(app: FastAPI, deps) -> None:
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in _STAFF_ROLES:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
 
@@ -8601,7 +9034,7 @@ def _register_delete_endpoints(app: FastAPI, deps) -> None:
             try:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
-                if caller.role != Role.PROFESSOR:
+                if caller.role not in _STAFF_ROLES:
                     raise AuthorizationError("professor role required")
                 repo.set_tenant(caller.org_id)
                 _require_entity_access(repo, caller, "assignment", assignment_id)
@@ -8778,9 +9211,9 @@ def _heuristic_eval(answer_text: str) -> tuple:
 class SimulationRequest(BaseModel):
     """POST body to launch an agent-cohort simulation over an assignment."""
     assignment_id: str
-    num_agents: int = Field(4, ge=1, le=10)
+    num_agents: int = Field(SIM_DEFAULT_AGENTS, ge=1, le=SIM_MAX_AGENTS)
     curve: str = "linear"                 # "linear" | "bell"
-    max_followups: int = Field(2, ge=0, le=4)
+    max_followups: int = Field(DEFAULT_MAX_FOLLOWUPS, ge=0, le=SIM_MAX_FOLLOWUPS)
 
 
 def _ensure_agent_sim_table(repo) -> None:

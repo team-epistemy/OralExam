@@ -53,16 +53,16 @@ def test_timed_prefix_is_distinct_from_http_access_lines():
 def test_eval_call_is_bounded(monkeypatch):
     """The eval call had no timeout: it inherited the SDK's 600s default, so a hung
     connection rode until CloudFront 504'd the student at 60s."""
-    assert http_app._EVAL_TIMEOUT_S == 20
-    assert http_app._EVAL_TIMEOUT_S < 60, "must stay under CloudFront's origin timeout"
+    assert http_app.EVAL_TIMEOUT_S == 20
+    assert http_app.EVAL_TIMEOUT_S < 60, "must stay under CloudFront's origin timeout"
 
 
 def test_rubric_generation_budget_stays_off_the_request_path():
     """Generation runs in a thread, so its budget may exceed a student's patience —
     but not the 60s request ceiling, so the number is never mistaken for one."""
-    assert http_app._EXPECTED_PATH_TIMEOUT_S == 40
-    assert http_app._EXPECTED_PATH_WAIT_S < http_app._EXPECTED_PATH_TIMEOUT_S
-    assert http_app._EXPECTED_PATH_TIMEOUT_S < 60
+    assert http_app.EXPECTED_PATH_TIMEOUT_S == 40
+    assert http_app.EXPECTED_PATH_WAIT_S < http_app.EXPECTED_PATH_TIMEOUT_S
+    assert http_app.EXPECTED_PATH_TIMEOUT_S < 60
 
 
 # ── TTS: the per-turn cost paid on every single answer ───────────────────────

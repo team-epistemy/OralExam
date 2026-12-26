@@ -1,7 +1,7 @@
 """Postgres-backed Repository with per-call RLS session vars and pgvector."""
 from __future__ import annotations
 import json
-from typing import Optional, List
+from typing import Dict, Optional, List
 
 from backend.models import (
     Material, MaterialVersion, Chunk, ChunkPosition, AsyncJob, Org, Course,
@@ -167,6 +167,22 @@ class PostgresRepository:
                     " FROM unnest(%s::uuid[]) WITH ORDINALITY AS v(id, ord)"
                     " WHERE m.material_id = v.id AND m.course_id = %s",
                     (list(material_ids), course_id))
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def material_weeks(self, course_id: str) -> Dict[str, int]:
+        """{material_id: week} for the course (week 0 = unassigned)."""
+        rows = self._all("SELECT material_id, week FROM material WHERE course_id=%s", (course_id,))
+        return {str(r[0]): int(r[1] or 0) for r in rows}
+
+    def set_material_week(self, material_id: str, week: int) -> None:
+        """Assign a material to a course week (0–30; the DB CHECK enforces the range)."""
+        try:
+            with self.conn.cursor() as cur:
+                cur.execute("UPDATE material SET week = %s, updated_at = NOW() WHERE material_id = %s",
+                            (int(week), material_id))
             self.conn.commit()
         except Exception:
             self.conn.rollback()

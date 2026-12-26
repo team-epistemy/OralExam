@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 from collections import defaultdict
 
-from backend.constants import compute_eds
+from backend.constants import MIN_EVIDENCE, compute_eds
 
 # (key, label, description, EDS-component field). The aspect→component mapping:
 # Recall=Concepts, Application=Causal Links. Surfaced in the UI so the
@@ -18,9 +18,7 @@ ASPECTS = [
     ("application", "Application", "Connected and applied concepts (incl. case scenarios)", "edge_score"),
 ]
 
-# A topic needs at least this many student responses before its % is trustworthy;
-# below it the UI shows "not enough evidence" instead of a misleading number.
-MIN_EVIDENCE = 3
+# Evidence floor per topic: backend.constants.MIN_EVIDENCE.
 
 
 def mastery_band(score: float) -> str:
