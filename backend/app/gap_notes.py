@@ -14,6 +14,8 @@ from __future__ import annotations
 from collections import defaultdict
 from typing import Iterable
 
+from backend.app.causal_links import PREREQ_EDGE_TYPES, _canon, concept_index
+
 GAP_TARGET = 0.6
 
 
@@ -182,3 +184,37 @@ def compose_gap_note(label: str, mastery: float, weak_prereqs: list, clusters: l
         "error_clusters": clusters,
         "summary": summary,
     }
+
+
+# ── id/label reconciliation (brief problems #1 and #2) ────────────────────────
+# Graph edges name concepts by label; questions store an id when a concept has one.
+# These wrappers canonicalize both to one key via concept_index AND restrict to real
+# prerequisite edge types, so a course with ids still traces, and IS_A / CO_REQUIRED
+# links are never named as a cause.
+def _canon_relations(canonical, relations):
+    def cx(v):
+        return _canon(canonical, v) if v is not None else None
+    return [{**r, "src": cx(r.get("src")), "dst": cx(r.get("dst"))} for r in (relations or [])]
+
+
+def prereq_trace_reconciled(concept_id, concepts, relations, mastery_of,
+                            target: float = GAP_TARGET, max_depth: int = 3,
+                            edge_types: set | None = PREREQ_EDGE_TYPES) -> list:
+    """`prereq_trace` reconciled across concept ids/labels and limited to prerequisite
+    edge types by default (brief #1, #2)."""
+    canonical, _ = concept_index(concepts)
+    rels = _canon_relations(canonical, relations)
+    mast = {_canon(canonical, k): v for k, v in (mastery_of or {}).items()}
+    return prereq_trace(_canon(canonical, concept_id), rels, mast,
+                        target=target, max_depth=max_depth, edge_types=edge_types)
+
+
+def upstream_concepts_reconciled(scope_ids, concepts, relations, max_n: int = 2,
+                                 max_depth: int = 3,
+                                 edge_types: set | None = PREREQ_EDGE_TYPES) -> list:
+    """`upstream_concepts` reconciled across ids/labels and limited to prerequisite
+    edge types by default (brief #1, #2)."""
+    canonical, _ = concept_index(concepts)
+    rels = _canon_relations(canonical, relations)
+    scope = [_canon(canonical, s) for s in (scope_ids or [])]
+    return upstream_concepts(scope, rels, max_n=max_n, max_depth=max_depth, edge_types=edge_types)

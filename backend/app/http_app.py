@@ -65,7 +65,8 @@ from backend.app.performance import (aggregate_performance, session_summary, dri
                                       participation_metrics)
 from backend.app.join_links import evaluate_join_link as _join_status
 from backend.app.session_token import mint as _mint_session
-from backend.app.gap_notes import prereq_trace as _prereq_trace, cluster_errors as _cluster_errors, compose_gap_note as _compose_gap_note, GAP_TARGET as _GAP_TARGET, upstream_concepts as _upstream_concepts
+from backend.app.gap_notes import prereq_trace as _prereq_trace, cluster_errors as _cluster_errors, compose_gap_note as _compose_gap_note, GAP_TARGET as _GAP_TARGET, upstream_concepts as _upstream_concepts, prereq_trace_reconciled as _prereq_trace_reconciled, upstream_concepts_reconciled as _upstream_concepts_reconciled
+from backend.app.causal_links import build_branches as _build_branches, weeks_from_sessions as _weeks_from_sessions
 from backend.db.postgres import PostgresRepository
 from backend.app import course_access as _ca
 
@@ -2567,6 +2568,21 @@ def _register_course_ops(app: FastAPI, deps) -> None:
                 _release_repo(d, repo)
         return _guard(deps, _do)
 
+    @app.get(R.COURSE_PERFORMANCE_BRANCHES)
+    def course_branches(course_id: str, x_org_name: str = Header(...),
+                        x_user_id: str = Header("operator"), x_role: str = Header("professor")):
+        """Causal-branches analysis: which earlier topic to review first (brief Phase 1)."""
+        @_traced("professor.review_branches", {"epistemy.role": x_role, "epistemy.course.id": course_id})
+        def _do():
+            d = deps(); repo = _request_repo(d)
+            try:
+                caller = _pro_or_admin(x_user_id, x_role, x_org_name, repo, d)
+                _require_course_access(repo, caller, course_id, allow_admin=True)
+                return _query_course_branches(repo, caller.org_id, course_id)
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
     @app.get(R.COURSE_PERFORMANCE_DRILL)
     def course_performance_drill(course_id: str, x_org_name: str = Header(...),
                                  x_user_id: str = Header("operator"), x_role: str = Header("professor")):
@@ -3791,6 +3807,80 @@ def _query_course_performance(repo, org_id: str, course_id: str) -> dict:
     return aggregate_performance(rows, label_of, bar=0.5)
 
 
+def _branch_week_of(repo, org_id: str, course_id: str) -> tuple:
+    """(week_of, n_weeks) for the branches view. Prefer scoped class sessions by week
+    (brief step 5); if the course has none, fall back to assignments in created_at
+    order (each assignment is a 'week', concepts assigned by first assignment tested)."""
+    with repo.conn.cursor() as cur:
+        cur.execute("""SELECT 1 FROM information_schema.columns
+                       WHERE table_name='class_session' AND column_name='in_scope_concepts'""")
+        has_scope = cur.fetchone() is not None
+    if has_scope:
+        with repo.conn.cursor() as cur:
+            cur.execute(
+                """SELECT session_date, created_at, in_scope_concepts
+                   FROM class_session WHERE course_id = %s::uuid AND org_id = %s::uuid""",
+                (course_id, org_id))
+            sessions = [{"session_date": r[0], "created_at": r[1],
+                         "in_scope_concepts": r[2] or []} for r in cur.fetchall()]
+        week_of, n_weeks = _weeks_from_sessions(sessions)
+        if week_of:
+            return week_of, n_weeks
+    # Fallback: assignments in created_at order; concept -> first assignment index.
+    with repo.conn.cursor() as cur:
+        cur.execute(
+            """SELECT a.assignment_id FROM assignment a
+               WHERE a.course_id = %s::uuid ORDER BY a.created_at""", (course_id,))
+        assignment_ids = [str(r[0]) for r in cur.fetchall()]
+    week_of: dict = {}
+    for i, aid in enumerate(assignment_ids, start=1):
+        with repo.conn.cursor() as cur:
+            cur.execute(
+                """SELECT DISTINCT q.concept_ids FROM question q
+                   JOIN question_set_membership m ON m.question_id = q.question_id
+                   JOIN assignment a ON a.question_set_id = m.question_set_id
+                   WHERE a.assignment_id = %s::uuid""", (aid,))
+            for (cids,) in cur.fetchall():
+                for c in (cids if isinstance(cids, list) else []):
+                    week_of.setdefault(str(c), i)
+    return week_of, len(assignment_ids)
+
+
+def _query_course_branches(repo, org_id: str, course_id: str) -> dict:
+    """Causal-branches payload (brief Phase 1): which earlier topic to review first.
+
+    Rows are each student's FIRST completed, non-preview session per assignment, and
+    only the first answer per question (sub_turn_index = 0) — later sub-turns follow
+    a hint, so they are not an independent measure. The deterministic analysis +
+    privacy floors live in causal_links.build_branches (tested)."""
+    graph = _query_graph_version(repo, org_id, course_id)
+    concepts = graph.get("concepts") or []
+    relations = graph.get("relations") or graph.get("edges") or []
+
+    with repo.conn.cursor() as cur:
+        cur.execute(
+            """WITH first_try AS (
+                 SELECT DISTINCT ON (es.student_id, es.assignment_id) es.session_id, es.student_id
+                 FROM exam_session es
+                 JOIN assignment a ON a.assignment_id = es.assignment_id
+                 WHERE a.course_id = %s::uuid AND es.status = 'completed' AND NOT es.is_preview
+                 ORDER BY es.student_id, es.assignment_id, es.started_at
+               )
+               SELECT f.student_id, q.concept_ids, e.eds_components
+               FROM first_try f
+               JOIN session_turn st ON st.session_id = f.session_id
+               JOIN evaluation e ON e.turn_id = st.turn_id
+               JOIN question q ON q.question_id = st.question_id
+               WHERE st.sub_turn_index = 0
+                 AND length(trim(coalesce(st.student_answer, ''))) > 0""",
+            (course_id,))
+        rows = cur.fetchall()
+
+    week_of, n_weeks = _branch_week_of(repo, org_id, course_id)
+    # Weak = below 60% in this view only (decision #1); build_branches defaults to 0.6.
+    return _build_branches(rows, concepts, relations, week_of=week_of, n_weeks=n_weeks, target=0.6)
+
+
 def _query_course_drill(repo, org_id: str, course_id: str) -> dict:
     """Sub-topic class mastery tracked across modules, for the class-view drill (P-P-1.4).
 
@@ -3975,7 +4065,11 @@ def _query_topic_gap_note(repo, settings, org_id: str, course_id: str, concept_i
     this_mastery = mastery_of.get(str(concept_id), 0.0)
     label = label_of.get(str(concept_id), str(concept_id))
 
-    weak_prereqs = _prereq_trace(str(concept_id), relations, mastery_of, target=_GAP_TARGET)
+    # Reconcile concept ids vs graph labels and restrict to real prerequisite edge
+    # types (brief #1, #2) — otherwise a course with ids silently traces nothing and
+    # IS_A / CO_REQUIRED links can be named as a cause.
+    weak_prereqs = _prereq_trace_reconciled(concept_id, graph.get("concepts"), relations,
+                                            mastery_of, target=_GAP_TARGET)
 
     # Weak transcript excerpts for THIS concept, to categorize reasoning errors.
     with repo.conn.cursor() as cur:
@@ -5115,7 +5209,7 @@ def _register_questions(app: FastAPI, deps) -> None:
                 prereq_count = 0
                 if req.concept_ids:
                     scope_ids = [c.get("id") or c.get("label", "") for c in concepts]
-                    prereq_ids = set(_upstream_concepts(scope_ids, relations, max_n=2))
+                    prereq_ids = set(_upstream_concepts_reconciled(scope_ids, all_concepts, relations, max_n=2))
                     prereq_concepts = [c for c in all_concepts
                                        if (c.get("id") in prereq_ids or c.get("label") in prereq_ids)]
                     if prereq_concepts:
