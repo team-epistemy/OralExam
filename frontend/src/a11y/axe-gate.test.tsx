@@ -10,9 +10,28 @@ import { describe, it, afterEach } from 'vitest';
 import { render, cleanup, fireEvent } from '@testing-library/react';
 import Login from '../pages/Login';
 import Walkthrough from '../pages/tour/Walkthrough';
+import { CausalBranchesView } from '../components/CausalBranches';
+import type { CourseBranches } from '../api/performance';
 import { expectNoA11yViolations } from '../test/axe';
 
 afterEach(cleanup);
+
+// Backend-free fixture: the causal-branches view is a pure presentational
+// component, so it is gated here directly with planted data (one contributor).
+const BRANCHES: CourseBranches = {
+  participants: 200, representative: true, min_participants: 25, target: 0.6, n_weeks: 9,
+  groups: [{ from: 1, to: 5 }, { from: 6, to: 9 }],
+  topics: [
+    { concept_id: 'reg', label: 'Regression basics', week: 3, pct_mastered: 0.48, n_attempted: 200, low_evidence: false, weak: true, review_first: null },
+    { concept_id: 'clim', label: 'Climate adaptation', week: 9, pct_mastered: 0.45, n_attempted: 200, low_evidence: false, weak: true, review_first: 'reg' },
+    { concept_id: 'found', label: 'Foundations', week: 1, pct_mastered: 0.82, n_attempted: 200, low_evidence: false, weak: false, review_first: null },
+  ],
+  links: [
+    { src: 'reg', dst: 'clim', label: 'likely_contributor', n: 200, weak_src: 100, weak_dst: 90, weak_both: 78, effect: 0.42, low: 0.3, held_back: 42 },
+    { src: 'found', dst: 'reg', label: 'no_clear_link', n: 200, weak_src: 36, weak_dst: 100, weak_both: 20, effect: 0.03, low: -0.02, held_back: 0 },
+  ],
+  review_first_overall: 'reg',
+};
 
 describe('WCAG 2.1 AA — axe gate', () => {
   it('logged-out — sign-in page (GL-01, GL-08)', async () => {
@@ -35,6 +54,18 @@ describe('WCAG 2.1 AA — axe gate', () => {
         if (i > 0) fireEvent.click(getByText(new RegExp(`^${i + 1}\\. ${title}$`)));
         await expectNoA11yViolations(container);
       });
+    });
+  });
+
+  describe('causal branches — Performance tab (P-P-2.x)', () => {
+    it('focused graph + index + side panel', async () => {
+      const { container } = render(<CausalBranchesView data={BRANCHES} canFlag={true} />);
+      await expectNoA11yViolations(container);
+    });
+    it('show-all-topics list', async () => {
+      const { container, getByText } = render(<CausalBranchesView data={BRANCHES} canFlag={true} />);
+      fireEvent.click(getByText('Show all topics'));
+      await expectNoA11yViolations(container);
     });
   });
 

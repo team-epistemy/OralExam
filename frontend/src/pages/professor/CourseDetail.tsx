@@ -10,8 +10,9 @@ import type { Material } from '../../api/materials';
 import { listMaterials, reorderMaterials } from '../../api/materials';
 import { createStudentsBatch, dropCourseStudent, resetStudentPassword, createJoinLink } from '../../api/students';
 import { listStudents, deleteCourse, getSyllabus, type Syllabus } from '../../api/courses';
-import { DEFAULT_ORG, appPath } from '../../config';
-import { getCoursePerformance, getCourseDrill, getCourseParticipation, summarizeClassView, orderDrillSeries, type TopicStat } from '../../api/performance';
+import { DEFAULT_ORG, appPath, CAUSAL_BRANCHES } from '../../config';
+import CausalBranches from '../../components/CausalBranches';
+import { getCoursePerformance, getCourseDrill, getCourseParticipation, summarizeClassView, orderDrillSeries, type TopicStat, type CoursePerformance, type SubtopicDrill } from '../../api/performance';
 import { isActAs } from '../../lib/actAs';
 import { listFlags, createFlag } from '../../api/flags';
 import { getGapNote } from '../../api/gapNote';
@@ -1194,7 +1195,11 @@ const ASPECT_COLOR: Record<string, string> = {
 
 // Gap note for a weak sub-topic (P-P-2.1): likely cause + evidence, fetched lazily
 // when the topic's drill is open. Isolated so each weak topic fetches its own note.
-function GapNotePanel({ courseId, conceptId }: { courseId: string; conceptId: string }) {
+// `clustersOnly` shows just the recurring reasoning-error clusters (with quotes),
+// hiding the "likely cause" headline and prerequisite chips. The causal-branches
+// side panel uses it — its contributor claim comes from the regression, not from
+// these averages, so showing a second, averages-based cause there would mislead.
+function GapNotePanel({ courseId, conceptId, clustersOnly = false }: { courseId: string; conceptId: string; clustersOnly?: boolean }) {
   const { data: note, isLoading } = useQuery({
     queryKey: ['gap-note', courseId, conceptId],
     queryFn: () => getGapNote(courseId, conceptId),
@@ -1203,16 +1208,16 @@ function GapNotePanel({ courseId, conceptId }: { courseId: string; conceptId: st
   });
 
   if (isLoading) {
-    return <p className="text-xs text-gray-400 py-2 mt-2 border-t border-gray-100">Analyzing the gap…</p>;
+    return <p className="text-xs text-gray-400 py-2">Analyzing the gap…</p>;
   }
   if (!note) return null;
 
   return (
-    <div className="mt-3 pt-3 border-t border-gray-100">
-      <p className="text-[11px] uppercase tracking-wide text-rose-400 mb-1">Gap note — likely cause</p>
-      <p className="text-sm text-gray-800 font-medium mb-2">{note.headline}</p>
+    <div className={clustersOnly ? '' : 'mt-3 pt-3 border-t border-gray-100'}>
+      {!clustersOnly && <p className="text-[11px] uppercase tracking-wide text-rose-400 mb-1">Gap note — likely cause</p>}
+      {!clustersOnly && <p className="text-sm text-gray-800 font-medium mb-2">{note.headline}</p>}
 
-      {note.prereq_causes.length > 0 && (
+      {!clustersOnly && note.prereq_causes.length > 0 && (
         <div className="mb-2">
           <p className="text-[11px] text-gray-400 mb-1">Weak prerequisites</p>
           <ul className="flex flex-wrap gap-1.5">
@@ -1249,6 +1254,80 @@ function GapNotePanel({ courseId, conceptId }: { courseId: string; conceptId: st
       ) : note.prereq_causes.length === 0 ? (
         <p className="text-[11px] text-gray-400 italic">No single cause stands out yet ({note.evidence_count} weak response{note.evidence_count === 1 ? '' : 's'} examined).</p>
       ) : null}
+    </div>
+  );
+}
+
+// Mastery across modules for one sub-topic (P-P-1.4). Reused by the heat-map drill
+// and the causal-branches side panel.
+function ModuleTrend({ sub, modules }: { sub: SubtopicDrill; modules: string[] }) {
+  const fill = (p: number) => (p >= 0.7 ? 'bg-emerald-500' : p >= 0.4 ? 'bg-amber-400' : 'bg-rose-500');
+  return (
+    <div className="flex items-end gap-2">
+      {orderDrillSeries(sub, modules).map((m) => (
+        <div key={m.module} className="flex flex-col items-center gap-1 w-16">
+          <div className="w-full h-16 bg-gray-100 rounded flex items-end overflow-hidden" title={`${_pct(m.pct_mastered)} mastered · n=${m.n_students}`}>
+            <div className={`w-full ${fill(m.pct_mastered)}`} style={{ height: _pct(m.pct_mastered) }} />
+          </div>
+          <span className="text-[10px] text-gray-500 truncate w-full text-center" title={m.module}>{m.module}</span>
+          <span className="text-[10px] font-mono text-gray-600">{_pct(m.pct_mastered)}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// The per-topic detail the causal-branches side panel reuses from the old heat-map:
+// named-vs-mastered share, the module trend (lazily fetched), and reasoning-error
+// clusters. Keeps those four capabilities reachable once the heat-map is gated off.
+function TopicDetail({ courseId, conceptId, label, perf }: { courseId: string; conceptId: string; label: string; perf: CoursePerformance }) {
+  const stat = perf.topics.find((t) => (t.concept_id ?? t.label) === conceptId) ?? perf.topics.find((t) => t.label === label);
+  const [showTrend, setShowTrend] = useState(false);
+  const { data: drill } = useQuery({
+    queryKey: ['course-drill', courseId],
+    queryFn: () => getCourseDrill(courseId),
+    enabled: !!courseId && showTrend,
+  });
+  const sub = drill?.subtopics.find((s) => s.label === (stat?.label ?? label));
+
+  return (
+    <div className="space-y-3">
+      {stat && !stat.low_evidence && (
+        <div>
+          <p className="text-[11px] uppercase tracking-wide text-gray-400 mb-1">Named vs mastered</p>
+          <div className="h-2.5 bg-gray-100 rounded-full overflow-hidden relative">
+            <div className="absolute inset-y-0 left-0 rounded-full bg-gray-300" style={{ width: _pct(stat.pct_named ?? stat.pct_students) }} />
+            <div className="absolute inset-y-0 left-0 rounded-full bg-emerald-500" style={{ width: _pct(stat.pct_mastered ?? 0) }} />
+          </div>
+          <p className="text-[11px] text-gray-500 mt-1 tabular-nums">
+            <span className="font-semibold text-emerald-700">{_pct(stat.pct_mastered ?? 0)}</span> mastered ·{' '}
+            {_pct(stat.pct_named ?? stat.pct_students)} merely named
+          </p>
+        </div>
+      )}
+
+      <div>
+        <button type="button" aria-expanded={showTrend} onClick={() => setShowTrend((v) => !v)}
+          className="text-[12px] font-medium text-gray-600">
+          {showTrend ? '▾' : '▸'} Mastery across modules
+        </button>
+        {showTrend && (
+          <div className="mt-2">
+            {!drill ? (
+              <p className="text-xs text-gray-400">Loading trend…</p>
+            ) : !sub || sub.by_module.length === 0 ? (
+              <p className="text-xs text-gray-400">No cross-module data for this topic yet.</p>
+            ) : (
+              <ModuleTrend sub={sub} modules={drill.modules} />
+            )}
+          </div>
+        )}
+      </div>
+
+      <div>
+        <p className="text-[11px] uppercase tracking-wide text-gray-400 mb-1">Recurring reasoning errors</p>
+        <GapNotePanel courseId={courseId} conceptId={conceptId} clustersOnly />
+      </div>
     </div>
   );
 }
@@ -1360,6 +1439,19 @@ function PerformanceTab({ courseId }: { courseId: string }) {
         <span className="text-xs text-gray-500">Anonymized · n = {n} student{n === 1 ? '' : 's'}</span>
       </div>
 
+      {/* Causal branches (P-P-2.x) — behind a flag until confirmed links exist.
+          When on, it replaces the heat-map + top-gaps below; those four
+          capabilities (named-vs-mastered, module trend, flagging, error clusters)
+          stay reachable via its side panel. */}
+      {CAUSAL_BRANCHES && (
+        <CausalBranches
+          courseId={courseId}
+          renderTopicDetail={(conceptId, label) => (
+            <TopicDetail courseId={courseId} conceptId={conceptId} label={label} perf={data} />
+          )}
+        />
+      )}
+
       {/* Participation warning + top gaps / class-even note (P-P-5.2 / 1.1 / 1.2) */}
       {(() => {
         const s = summarizeClassView(data);
@@ -1374,7 +1466,7 @@ function PerformanceTab({ courseId }: { courseId: string }) {
               <div className="rounded-lg bg-blue-50 border border-blue-100 px-3 py-2 text-xs text-blue-800">
                 {s.evenMessage}
               </div>
-            ) : s.gaps.length > 0 ? (
+            ) : !CAUSAL_BRANCHES && s.gaps.length > 0 ? (
               <div className="bg-white rounded-xl border border-gray-200 p-5">
                 <h4 className="text-xs font-bold uppercase tracking-wide text-gray-400 mb-2">Top gaps to discuss</h4>
                 <ol className="space-y-1">
@@ -1430,8 +1522,9 @@ function PerformanceTab({ courseId }: { courseId: string }) {
         </div>
       </div>
 
-      {/* Topic heat-map — Mastered % per topic, colored by band; Named shown behind. */}
-      {(() => {
+      {/* Topic heat-map — Mastered % per topic, colored by band; Named shown behind.
+          Replaced by the causal-branches view when CAUSAL_BRANCHES is on. */}
+      {!CAUSAL_BRANCHES && (() => {
         // Heat-map bands (by mastery). Fall back to pct_mastered when band absent.
         const bandOf = (t: TopicStat) => t.band ?? (
           (t.pct_mastered ?? 0) >= 0.7 ? 'well_understood'
@@ -1521,20 +1614,7 @@ function PerformanceTab({ courseId }: { courseId: string }) {
                           ) : (
                             <div className="py-1">
                               <p className="text-[11px] uppercase tracking-wide text-gray-400 mb-2">Mastery across modules</p>
-                              <div className="flex items-end gap-2">
-                                {orderDrillSeries(sub, drill.modules).map((m) => {
-                                  const mb = m.pct_mastered >= 0.7 ? 'well_understood' : m.pct_mastered >= 0.4 ? 'developing' : 'needs_revision';
-                                  return (
-                                    <div key={m.module} className="flex flex-col items-center gap-1 w-16">
-                                      <div className="w-full h-16 bg-gray-100 rounded flex items-end overflow-hidden" title={`${_pct(m.pct_mastered)} mastered · n=${m.n_students}`}>
-                                        <div className={`w-full ${fill[mb]}`} style={{ height: _pct(m.pct_mastered) }} />
-                                      </div>
-                                      <span className="text-[10px] text-gray-500 truncate w-full text-center" title={m.module}>{m.module}</span>
-                                      <span className="text-[10px] font-mono text-gray-600">{_pct(m.pct_mastered)}</span>
-                                    </div>
-                                  );
-                                })}
-                              </div>
+                              <ModuleTrend sub={sub} modules={drill.modules} />
                             </div>
                           )}
                           {b === 'needs_revision' && !t.low_evidence && (
