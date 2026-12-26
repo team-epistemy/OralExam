@@ -1469,17 +1469,23 @@ class JoinLinkCreateRequest(BaseModel):
     days: int = Field(default=14, ge=1, le=120)
 
 
+# Demo links (incl. the professor "Share as demo" button, which mints with
+# defaults): valid this many days, for this many attempts.
+DEMO_LINK_DEFAULT_DAYS = 45
+DEMO_LINK_DEFAULT_ATTEMPTS = 50
+
+
 class DemoLinkCreateRequest(BaseModel):
     """POST body: mint a demo link for one assignment."""
     assignment_id: str
-    days: int = Field(default=10, ge=1, le=60)
-    max_attempts: int = Field(default=10, ge=1, le=500)
+    days: int = Field(default=DEMO_LINK_DEFAULT_DAYS, ge=1, le=60)
+    max_attempts: int = Field(default=DEMO_LINK_DEFAULT_ATTEMPTS, ge=1, le=500)
 
 
 class DemoLinkOptionsRequest(BaseModel):
-    """POST body (assignment-scoped mint): expiry + attempt-cap knobs (defaults 10/10)."""
-    days: int = Field(default=10, ge=1, le=60)
-    max_attempts: int = Field(default=10, ge=1, le=500)
+    """POST body (assignment-scoped mint): expiry + attempt-cap knobs (defaults 45 days / 50 attempts)."""
+    days: int = Field(default=DEMO_LINK_DEFAULT_DAYS, ge=1, le=60)
+    max_attempts: int = Field(default=DEMO_LINK_DEFAULT_ATTEMPTS, ge=1, le=500)
 
 
 class DemoTTSRequest(BaseModel):

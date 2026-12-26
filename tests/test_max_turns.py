@@ -72,3 +72,11 @@ def test_submit_answer_enforces_cap_before_grading():
     assert cap < body.index("expected_path = {}")
     assert "NOT COALESCE(replaced, false)" in body[:cap]
     assert '"turn_cap_reached": True' in body
+
+
+# ── Demo links default to 45 days / 50 attempts ──
+def test_demo_link_defaults():
+    from backend.app.http_app import DemoLinkCreateRequest, DemoLinkOptionsRequest
+    for req in (DemoLinkCreateRequest(assignment_id="a"), DemoLinkOptionsRequest()):
+        assert req.days == 45
+        assert req.max_attempts == 50

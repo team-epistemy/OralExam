@@ -42,7 +42,7 @@ function DemoLinkModal({ link, onClose }: { link: DemoLinkCreated & { title?: st
         <p className="text-sm text-muted mb-4 leading-relaxed">
           Anyone with this link can take <span className="font-medium text-ink">{link.title || 'the demo'}</span> with
           <span className="font-medium text-ink"> no login</span> — practice mode, nothing saved. Expires in
-          {' '}{link.days ?? 10} days and stops after {link.max_attempts ?? 10} attempts.
+          {' '}{link.days ?? 45} days and stops after {link.max_attempts ?? 50} attempts.
         </p>
         <div className="flex gap-2">
           <input readOnly value={link.url} onFocus={(e) => e.currentTarget.select()}
