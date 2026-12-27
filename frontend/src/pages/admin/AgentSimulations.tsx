@@ -9,6 +9,7 @@ import {
   listAdminAssignments, createSimulation, getSimulation, listSimulations,
   type SimReport, type SimAgent, type SimPerQuestion,
 } from '../../api/simulations';
+import { SIM_MAX_AGENTS, SIM_FORM_DEFAULT_AGENTS } from '../../config';
 
 const CURVES = [
   { id: 'linear' as const, label: 'Even spread', hint: 'agents span weak → strong evenly' },
@@ -235,7 +236,7 @@ function Report({ report }: { report: SimReport }) {
 
 export default function AgentSimulations() {
   const [assignmentId, setAssignmentId] = useState('');
-  const [numAgents, setNumAgents] = useState(5);
+  const [numAgents, setNumAgents] = useState(SIM_FORM_DEFAULT_AGENTS);
   const [curve, setCurve] = useState<'linear' | 'bell'>('linear');
   const [runningId, setRunningId] = useState<string | null>(null);
   const [error, setError] = useState('');
@@ -325,7 +326,7 @@ export default function AgentSimulations() {
             Number of agents: <span className="font-bold text-navy">{numAgents}</span>
           </label>
           <input
-            type="range" min={1} max={10} value={numAgents}
+            type="range" min={1} max={SIM_MAX_AGENTS} value={numAgents}
             onChange={(e) => setNumAgents(Number(e.target.value))}
             className="w-full accent-navy"
           />

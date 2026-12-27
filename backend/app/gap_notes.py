@@ -15,8 +15,7 @@ from collections import defaultdict
 from typing import Iterable
 
 from backend.app.causal_links import PREREQ_EDGE_TYPES, _canon, concept_index
-
-GAP_TARGET = 0.6
+from backend.constants import GAP_TARGET
 
 
 def prereq_trace(concept_id, relations, mastery_of, target: float = GAP_TARGET,

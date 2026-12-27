@@ -79,6 +79,108 @@ MAX_UPLOAD_BYTES = 50 * 1024 * 1024  # 50 MB
 # fails with a stated limit rather than timing out with no message.
 MAX_PDF_PAGES = 300
 
+# -- LLM Call Budgets ----------------------------------------------------------
+# Student/professor requests sit behind CloudFront's 60s origin read timeout, so
+# every in-request budget below stays well under 60s.
+
+# Expected-path (rubric) generation. Runs in a background thread, so not bound by
+# the 60s origin timeout; generous vs. the ~10s a healthy call takes.
+EXPECTED_PATH_TIMEOUT_S = 40
+LLM_MAX_TOKENS_EXPECTED_PATH = 3000
+# How long an answer waits for an already-queued path before grading without one
+# (inside the request). Professor dry-runs (is_preview) answer seconds after the
+# draft is built and exist to verify scoring, so they may wait longer.
+EXPECTED_PATH_WAIT_S = 6.0
+PREVIEW_EXPECTED_PATH_WAIT_S = 25.0
+# Per-turn evaluation call every answer pays (healthy ~2-4s).
+EVAL_TIMEOUT_S = 20
+# Synchronous "Regenerate questions" call; degrades to the stored bank on timeout.
+REGEN_LLM_TIMEOUT_S = 45
+LLM_MAX_TOKENS_REGENERATE = 8000
+# Startup warm-up ping per model.
+LLM_WARMUP_TIMEOUT_S = 15
+# Gap-note error-cause labelling call.
+GAP_CAUSE_TIMEOUT_S = 30
+LLM_MAX_TOKENS_GAP_CAUSES = 1500
+# Agent-cohort simulation calls (per call, single retry).
+SIM_LLM_TIMEOUT_S = 40
+
+# -- Questions & Exams ---------------------------------------------------------
+
+DEFAULT_GENERATE_COUNT = 5          # questions per "generate" request
+DEFAULT_EXAM_QUESTION_COUNT = 12    # questions per assembled exam
+DEFAULT_EXAM_MINUTES = 30
+MIN_EXAM_MINUTES = 5
+MAX_EXAM_MINUTES = 180
+MAX_QUESTION_POINTS = 10
+# Highest time_limit_minutes a professor can set on an assignment.
+MAX_TIME_LIMIT_MINUTES = 100000
+# Optional per-answer time limit a professor can set (seconds).
+MIN_ANSWER_TIME_LIMIT_S = 15
+MAX_ANSWER_TIME_LIMIT_S = 1800
+# Assignment types where a student may ask for an alternate question.
+ALTERNATE_QUESTION_TYPES = ("practice", "assignment")
+
+# -- Assessment Limits ---------------------------------------------------------
+# Mirrored for the UI in frontend/src/config.ts — keep the two in step.
+
+# Completed attempts a student gets when the professor hasn't set max_attempts.
+DEFAULT_MAX_ATTEMPTS = {"practice": 5, "assignment": 1, "exam": 1}
+# Highest max_attempts a professor can set.
+MAX_ATTEMPTS_LIMIT = 500
+
+# Student answers per question (opening answer + follow-ups) when the professor
+# hasn't set max_turns, and the highest value they can set.
+DEFAULT_MAX_TURNS = 5
+MAX_TURNS_LIMIT = 20
+
+# Course weeks a material can be assigned to; unassigned = MIN_MATERIAL_WEEK.
+# (Also enforced by the material_week_range CHECK in migration_036.)
+MIN_MATERIAL_WEEK = 0
+MAX_MATERIAL_WEEK = 30
+
+# -- Demo Links ----------------------------------------------------------------
+
+# Credential-free demo links (incl. the professor "Share as demo" button, which
+# mints with the defaults): days valid and attempts allowed, and their ceilings.
+DEMO_LINK_DEFAULT_DAYS = 45
+DEMO_LINK_MAX_DAYS = 60
+DEMO_LINK_DEFAULT_ATTEMPTS = 50
+DEMO_LINK_MAX_ATTEMPTS = 500
+
+# -- Join Links ----------------------------------------------------------------
+
+JOIN_LINK_DEFAULT_DAYS = 14
+JOIN_LINK_MAX_DAYS = 120
+
+# -- Course Search -------------------------------------------------------------
+
+DEFAULT_SEARCH_K = 10
+MAX_SEARCH_K = 50
+
+# -- Analytics -----------------------------------------------------------------
+
+# Mastery a concept must reach before gap notes stop flagging it.
+GAP_TARGET = 0.6
+# A topic needs at least this many student responses before its % is trustworthy;
+# below it the UI shows "not enough evidence" instead of a misleading number.
+MIN_EVIDENCE = 3
+# Weak-answer excerpts fed to the gap-note categorizer, and max chars each.
+GAP_NOTE_MAX_EXCERPTS = 40
+GAP_NOTE_EXCERPT_CHARS = 600
+
+# -- Integrity -----------------------------------------------------------------
+
+# Distinct off-portal destinations retained per session (most recent).
+NAVIGATE_DEST_CAP = 20
+
+# -- Agent Simulations ---------------------------------------------------------
+
+SIM_DEFAULT_AGENTS = 4
+SIM_MAX_AGENTS = 10
+DEFAULT_MAX_FOLLOWUPS = 2           # Socratic probe rounds per question in a sim
+SIM_MAX_FOLLOWUPS = 4
+
 # -- Organization Defaults -----------------------------------------------------
 
 # Default organization name used when no explicit org header is provided.

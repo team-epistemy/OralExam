@@ -20,6 +20,20 @@ export function attemptChip(a: StudentAssignment, type: string) {
   return { text: 'Awaiting grade', icon: Clock, cls: 'text-amber-700 bg-amber-50 border-amber-200' };
 }
 
+// Whether the student may start (or retake) it: under the attempt limit.
+// Falls back to the old rule (practice always, others until completed) if the
+// API didn't send counts.
+export function canStartAttempt(a: StudentAssignment, type: string): boolean {
+  if (a.max_attempts != null && a.attempts_used != null) return a.attempts_used < a.max_attempts;
+  return !a.completed || type === 'practice';
+}
+
+// "1 of 3 attempts used" once there is more than one attempt to track; null otherwise.
+export function attemptsLabel(a: StudentAssignment): string | null {
+  if (a.max_attempts == null || a.attempts_used == null || a.max_attempts <= 1) return null;
+  return `${a.attempts_used} of ${a.max_attempts} attempts used`;
+}
+
 // Minutes if the item is timed, else null. The difficulty word ('Balanced') is
 // deliberately not surfaced to students — a timed item shows its limit instead.
 export function timeLimit(a: StudentAssignment): number | null {
@@ -28,7 +42,7 @@ export function timeLimit(a: StudentAssignment): number | null {
 }
 
 const SECTIONS = [
-  { type: 'practice', label: 'Practice Tests', desc: 'Ungraded — take them as many times as you like.', icon: Dumbbell },
+  { type: 'practice', label: 'Practice Tests', desc: 'Ungraded — retake them to practise.', icon: Dumbbell },
   { type: 'assignment', label: 'Assignments', desc: 'Graded coursework.', icon: ClipboardList },
   { type: 'exam', label: 'Exams', desc: 'Formal assessments.', icon: GraduationCap },
 ] as const;
@@ -80,11 +94,12 @@ export default function StudentCourse() {
               <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
                 {items.map((a) => {
                   // Verb + the item's own type, never 'Exam' for everything.
-                  const startLabel = `${a.completed && type === 'practice' ? 'Retake' : 'Start'} ${typeNoun(type)}`;
+                  const startLabel = `${a.completed ? 'Retake' : 'Start'} ${typeNoun(type)}`;
                   const chip = attemptChip(a, type);
-                  // Assignments and exams are single-attempt — once completed, only
-                  // Results is offered. Practice tests can always be re-taken.
-                  const canStart = !a.completed || type === 'practice';
+                  // Startable while under the attempt limit (professor-set, else
+                  // practice 5 / assignment 1 / exam 1); after that only Results.
+                  const canStart = canStartAttempt(a, type);
+                  const attempts = attemptsLabel(a);
                   return (
                     <div key={a.id} className="bg-white rounded-xl border-2 border-gray-200 p-5 hover:border-blue-300 transition-colors">
                       <div className="flex items-start justify-between gap-2">
@@ -98,6 +113,7 @@ export default function StudentCourse() {
                       <div className="flex gap-3 mt-1 text-xs text-gray-400">
                         {timeLimit(a) && <span>{timeLimit(a)} min</span>}
                         {!!a.questions_count && <span>{a.questions_count} questions</span>}
+                        {attempts && <span>{attempts}</span>}
                       </div>
                       <div className="mt-4 flex gap-2">
                         {canStart && (

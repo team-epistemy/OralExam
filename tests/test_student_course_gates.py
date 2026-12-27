@@ -394,6 +394,10 @@ def _rejects_non_staff_up_front(tree) -> bool:
                 and comp.elts
                 and all(_is_role_attr(e, "PROFESSOR", "PLATFORM_ADMIN") for e in comp.elts)):
             return True
+        # `not in _STAFF_ROLES` — the shared (PROFESSOR, PLATFORM_ADMIN) tuple,
+        # pinned to exclude students by test_staff_roles_exclude_students.
+        if isinstance(op, ast.NotIn) and isinstance(comp, ast.Name) and comp.id == "_STAFF_ROLES":
+            return True
     return False
 
 
@@ -553,3 +557,9 @@ def test_http_grades_are_own_only(app_client):
     state["db"] = _db(enrolled=True, extra={"FROM exam_session WHERE session_id": [
         (SESSION, "someone.else@x.edu", ASSIGNMENT, COURSE, "completed")]})
     assert c.get(R.GRADES_SESSION.format(session_id=SESSION), headers=_STU).status_code == 403
+
+
+def test_staff_roles_exclude_students():
+    """The detector above trusts `not in _STAFF_ROLES` as a non-staff rejection."""
+    from backend.app import http_app as _H
+    assert set(_H._STAFF_ROLES) == {Role.PROFESSOR, Role.PLATFORM_ADMIN}

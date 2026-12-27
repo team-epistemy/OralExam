@@ -118,6 +118,8 @@ def build_api(settings: Settings, repo, storage, queue) -> MaterialsApi:
     course they are a member of (instructor or GSI) — intra-org isolation via
     course_member (course.created_by is attribution only)."""
     from backend.app import course_access
+    from backend.api.service import AuthorizationError
+    from backend.models import Role
 
     def _owns_course(caller, course_id) -> bool:
         if not course_id:
@@ -127,8 +129,17 @@ def build_api(settings: Settings, repo, storage, queue) -> MaterialsApi:
             # course_member is FORCE RLS, so bind it here (idempotent).
             repo.set_tenant(caller.org_id)
             with repo.conn.cursor() as cur:
+                if caller.role == Role.PLATFORM_ADMIN:
+                    # Admin uploads only where admin support is on (audited).
+                    try:
+                        course_access.require_course_access(cur, caller, course_id)
+                        return True
+                    except AuthorizationError:
+                        return False
                 role = course_access.course_role(cur, course_id, caller.user_id)
             return role in course_access.FULL_ACCESS_ROLES
+        if caller.role == Role.PLATFORM_ADMIN:
+            return False
         return repo.is_course_member(course_id, caller.user_id)
     return MaterialsApi(repo, storage, queue, _owns_course)
 

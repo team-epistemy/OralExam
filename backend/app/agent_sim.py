@@ -21,13 +21,13 @@ import math
 import statistics
 from typing import Callable, List
 
-from backend.constants import EDS_ALPHA, EDS_BETA, EDS_GAMMA, compute_eds
+from backend.constants import (EDS_ALPHA, EDS_BETA, EDS_GAMMA, compute_eds,
+                               DEFAULT_MAX_FOLLOWUPS, SIM_LLM_TIMEOUT_S)
 
 # Competence is a skill in [SKILL_LO, SKILL_HI]; 0 ≈ struggling, 1 ≈ mastery.
 # SKILL_LO is 0.0 so the weakest agent genuinely bottoms out (Beginner band),
 # giving a full spread rather than a floor around the Struggling tier.
 SKILL_LO, SKILL_HI = 0.0, 0.95
-DEFAULT_MAX_FOLLOWUPS = 2   # Socratic probe rounds per question in a sim
 
 
 # ── Competence curve ──────────────────────────────────────────────────────────
@@ -324,8 +324,7 @@ def _per_question(questions: List[dict], agents: List[dict]) -> list:
 # Kept out of the orchestration above so the engine stays unit-testable with
 # fakes. Both are bounded with a per-call timeout + single retry, and degrade
 # gracefully (a null answer / an "unanswered" verdict) rather than raising, so a
-# slow model can't hang a whole cohort run.
-_SIM_LLM_TIMEOUT_S = 40
+# slow model can't hang a whole cohort run. Timeout: SIM_LLM_TIMEOUT_S (backend/constants.py).
 
 # NOTE: this evaluation prompt mirrors the live answer endpoint's combined
 # Socratic + EDS grader (submit_answer in http_app). Kept here so a sim run
@@ -370,7 +369,7 @@ def default_answer_fn(settings):
             user = f"Exam question: {question_text}\nGive your spoken answer."
         try:
             data = call_bedrock(settings, system, user, max_tokens=600,
-                                temperature=0.7, retries=1, timeout=_SIM_LLM_TIMEOUT_S)
+                                temperature=0.7, retries=1, timeout=SIM_LLM_TIMEOUT_S)
             return (data.get("answer") or "").strip() or "I'm not sure."
         except Exception:  # noqa: BLE001 - degrade; a blank-ish answer scores low
             return "I'm not sure how to answer that."
@@ -389,7 +388,7 @@ def default_eval_fn(settings):
         ctx += f"Student's latest answer: {answer_text}"
         try:
             parsed = call_bedrock(settings, system, ctx, max_tokens=1500,
-                                  temperature=0.1, retries=1, timeout=_SIM_LLM_TIMEOUT_S)
+                                  temperature=0.1, retries=1, timeout=SIM_LLM_TIMEOUT_S)
         except Exception:  # noqa: BLE001 - degrade to "answered but not adequate"
             return {"answered": bool(answer_text.strip()), "adequate": False, "probe": ""}
         eds = parsed.get("eds", {}) if isinstance(parsed, dict) else {}

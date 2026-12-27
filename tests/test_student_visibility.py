@@ -83,7 +83,7 @@ def test_student_assignments_report_grade_status_not_score():
     assert out[0]["completed"] is True and out[0]["grade_status"] == "released"
     assert "final_score" not in out[0] and "score" not in out[0]
     sql, _ = repo.cursor_obj.calls[-1]
-    assert "g.status FROM grade g" in sql and "final_score" not in sql
+    assert "SELECT g.status FROM" in sql and "JOIN grade g" in sql and "final_score" not in sql
 
 
 def test_unknown_student_email_matches_nothing():
@@ -145,3 +145,16 @@ def test_withhold_keeps_the_students_own_answers():
     q = out["question_results"][0]
     assert q["answer"] == "because Y" and q["question_text"] == "Explain X"
     assert "score" not in q and "feedback" not in q
+
+
+def test_replaced_turns_are_shown_but_left_out_of_the_score():
+    """A question swapped for an alternate: its old turn stays in the transcript
+    (marked replaced) but the score averages only the alternate's turns."""
+    comp = {"node_score": 0.8, "edge_score": 0.0, "r_gate": 1.0, "gen_score": 0.5}
+    old = ("q-old", "Original", "I don't know", 0.0, {"feedback": ""}, None, ["c"], True)
+    new = ("q-alt", "Alternate", "because Y", 0.8, {"feedback": "good"}, comp, ["c"], False)
+    rows = [("s1", "completed", None), [old, new], None, ("1",), ("practice",), None]
+    out = _query_exam_results(_Repo(rows), "a1", "stud@x.edu", for_student=True)
+    assert [q["replaced"] for q in out["question_results"]] == [True, False]
+    assert out["total_questions"] == 1 and out["questions_answered"] == 1
+    assert out["score"] == 80

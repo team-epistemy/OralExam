@@ -93,8 +93,10 @@ class MaterialsApi:
         return self.presign(caller, course.course_id, inner)
 
     def _require_professor(self, caller: Caller, course_id: str) -> None:
-        """Reject non-professors and professors of other courses."""
-        if caller.role != Role.PROFESSOR or not self.authorize(caller, course_id):
+        """Reject non-staff and staff without access to this course. A platform_admin
+        is staff, but `authorize` admits one only where admin support is on."""
+        if caller.role not in (Role.PROFESSOR, Role.PLATFORM_ADMIN) \
+                or not self.authorize(caller, course_id):
             raise AuthorizationError("professor role on this course required")
 
     def _resolve_material(self, caller, course_id, req) -> Material:

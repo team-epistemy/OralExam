@@ -131,6 +131,15 @@ class InMemoryRepository:
                 self._guard(mat.org_id)
                 mat.sort_order = i
 
+    def material_weeks(self, course_id: str) -> Dict[str, int]:
+        return {m.material_id: m.week for m in self.list_materials(course_id)}
+
+    def set_material_week(self, material_id: str, week: int) -> None:
+        mat = self._materials.get(material_id)
+        if mat:
+            self._guard(mat.org_id)
+            mat.week = int(week)
+
     def _visible(self, org_id: str) -> bool:
         return self._org is None or org_id == self._org
 

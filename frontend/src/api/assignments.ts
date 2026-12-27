@@ -6,6 +6,7 @@ export interface AssignmentSettings {
   deadline_at?: string | null;
   time_limit_minutes?: number | null;
   max_attempts?: number | null;
+  max_turns?: number | null;
 }
 export function updateAssignmentSettings(assignmentId: string, body: AssignmentSettings) {
   return post<{ status: string } & AssignmentSettings>(`/api/assignments/${assignmentId}/settings`, body);

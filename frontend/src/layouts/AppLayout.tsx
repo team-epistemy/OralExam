@@ -78,7 +78,11 @@ function ActAsBanner() {
       <Eye className="w-4 h-4 text-gold shrink-0" />
       <span className="min-w-0 truncate">
         Admin view — <span className="font-medium">{actAs.course_name}</span>
-        <span className="text-navy/60"> · read &amp; test only; changes are disabled</span>
+        <span className="text-navy/60">
+          {actAs.editable
+            ? ' · admin support is on: you can make changes, and they are logged'
+            : ' · read & test only; changes are disabled'}
+        </span>
       </span>
       <div className="flex-1" />
       <button
