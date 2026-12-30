@@ -147,6 +147,24 @@ def test_withhold_keeps_the_students_own_answers():
     assert "score" not in q and "feedback" not in q
 
 
+def test_one_questions_probe_turns_collapse_to_a_single_result():
+    """A question with several probe turns is ONE result, scored by its final
+    (cumulative) EDS — not repeated per turn, and not averaged across turns."""
+    comp = {"node_score": 0.8, "edge_score": 0.0, "r_gate": 1.0, "gen_score": 0.5}
+    t1 = ("q1", "Explain X", "a1", 0.4, {"feedback": "go deeper"}, comp, ["c"], False)
+    t2 = ("q1", "Explain X", "a2", 0.8, {"feedback": "better"}, comp, ["c"], False)
+    rows = [("s1", "completed", None), [t1, t2], None, ("1",), ("practice",), None]
+    out = _query_exam_results(_Repo(rows), "a1", "stud@x.edu", for_student=True)
+    qr = out["question_results"]
+    assert len(qr) == 1                       # not two rows for the same prompt
+    assert qr[0]["score"] == 80               # final cumulative EDS, not (40+80)/2 = 60
+    assert out["score"] == 80                 # overall averages per-question, not per-turn
+    # Full exchange preserved for the transcript, in order.
+    assert [(e["role"], e["text"]) for e in qr[0]["exchange"]] == [
+        ("student", "a1"), ("evaluator", "go deeper"),
+        ("student", "a2"), ("evaluator", "better")]
+
+
 def test_replaced_turns_are_shown_but_left_out_of_the_score():
     """A question swapped for an alternate: its old turn stays in the transcript
     (marked replaced) but the score averages only the alternate's turns."""

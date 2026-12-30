@@ -40,6 +40,26 @@ describe('resultsTranscript', () => {
     expect(entries[0].exchange).toEqual([{ who: 'Student', text: 'because Y' }]);
   });
 
+  it('prefers the grouped exchange (multi-turn question) over the single answer', () => {
+    const { entries } = resultsTranscript({
+      ...RESULT, score: 50, grade_released: true,
+      question_results: [{
+        question_id: 'q1', question_text: 'Explain X', answer: 'a2', score: 40,
+        exchange: [
+          { role: 'student', text: 'a1' },
+          { role: 'evaluator', text: 'go deeper' },
+          { role: 'student', text: 'a2' },
+        ],
+      }],
+    });
+    expect(entries).toHaveLength(1);
+    expect(entries[0].exchange).toEqual([
+      { who: 'Student', text: 'a1' },
+      { who: 'Evaluator', text: 'go deeper' },
+      { who: 'Student', text: 'a2' },
+    ]);
+  });
+
   it('has no score anywhere while the grade is unreleased', () => {
     const { meta, entries } = resultsTranscript(RESULT);
     expect(meta.score).toBeNull();
@@ -113,5 +133,18 @@ describe('downloadTranscriptPdf', () => {
     expect(drawn).toContain('Overall EDS Score: 84');
     expect(drawn).toContain('Score: +80 EDS  •  Answered');
     expect(drawn).toContain('Question 1 — Axons');
+  });
+
+  it('sanitizes Unicode and markdown so jsPDF never mangles the line', () => {
+    downloadTranscriptPdf(
+      { heading: 'Epistemy — Results Transcript', totalQuestions: 1, answered: 1 },
+      [{
+        n: 1, question: 'Explain X',
+        exchange: [{ who: 'Evaluator', text: 'higher rate → lower PV *why* does it 🚀' }],
+      }],
+    );
+    // Arrow folded to ASCII, markdown emphasis stripped, non-Latin-1 dropped.
+    expect(drawn).toContain('higher rate -> lower PV why does it');
+    expect(drawn.some((t) => /[→🚀]/.test(t) || t.includes('*why*'))).toBe(false);
   });
 });

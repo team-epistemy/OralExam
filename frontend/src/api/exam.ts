@@ -31,6 +31,9 @@ export interface AnswerResponse {
   eds_delta: number;
   eds_question?: number;
   eds_components?: EDSComponents;
+  // Hybrid eval mode: the real EDS is scored asynchronously, so this answer carries
+  // no eds_question yet. The exam screen polls getSessionEds to fill it in.
+  eds_pending?: boolean;
   // Examiner gave up probing a stuck question (repeated answer) → advance.
   move_on?: boolean;
   // Student couldn't answer after one scaffolding probe → stop probing and OFFER
@@ -178,12 +181,28 @@ export interface ExamResult {
     score?: number;
     feedback?: string;
     components?: EDSComponents | null;
+    // One entry per question (probe turns grouped). The full exchange — student
+    // answers and examiner replies in order — for a faithful transcript. Evaluator
+    // turns are withheld until a graded item's score is released.
+    exchange?: { role: string; text: string }[];
   }[];
   completed_at: string;
 }
 
 export async function getExamResults(assignmentId: string): Promise<ExamResult> {
   return get<ExamResult>(`/api/assignments/${assignmentId}/results`);
+}
+
+// Live per-question EDS for an in-progress session. In hybrid eval mode the EDS is
+// scored asynchronously (a beat after the answer), so the exam screen polls this to
+// fill the gauge once the background score lands. `pending` is true while any of a
+// question's turns is still awaiting its async score.
+export interface SessionEds {
+  questions: { question_index: number; eds: number; pending: boolean; components?: EDSComponents | null }[];
+}
+
+export async function getSessionEds(sessionId: string): Promise<SessionEds> {
+  return get<SessionEds>(`/api/sessions/${sessionId}/eds`);
 }
 
 // ── SSE (kept for SSEProvider compatibility) ─────────────────────────────────
