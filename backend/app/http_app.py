@@ -4298,7 +4298,11 @@ def _withhold_unreleased(results: dict) -> dict:
         "focus_areas": [],   # derived from the withheld scores — hide until released
         "feedback": "Your professor hasn't released your grade yet.",
         "question_results": [
-            {k: v for k, v in q.items() if k not in ("score", "components", "feedback")}
+            {**{k: v for k, v in q.items() if k not in ("score", "components", "feedback")},
+             # The exchange carries examiner feedback too — withhold those turns, keep
+             # the student's own answers (consistent with keeping `answer`).
+             **({"exchange": [t for t in q["exchange"] if t.get("role") == "student"]}
+                if isinstance(q.get("exchange"), list) else {})}
             for q in results.get("question_results", [])
         ],
     }
@@ -4345,6 +4349,16 @@ def _query_exam_results(repo, assignment_id: str, student_id: str,
             (session_id,),
         )
         rows = cur.fetchall()
+    # Group a question's probe turns into ONE result. The old code emitted a row per
+    # turn, so a multi-turn question appeared several times (same prompt, duplicate
+    # React keys) and the overall EDS averaged per-TURN cumulative scores — diluted by
+    # the early, low turns. Group by question_id; the per-turn EDS unions prior
+    # sub-turns, so the final (max) is the question's score, and the overall averages
+    # per-QUESTION scores. Rows are ordered by turn_index (see the query above).
+    grouped: dict = {}
+    for r in rows:
+        grouped.setdefault(str(r[0]), []).append(r)
+
     q_results, answered, score_sum = [], 0, 0.0
     # Carry the same EDS component breakdown the in-exam gauge shows, so Results
     # speaks one vocabulary: per-question components + an averaged aggregate.
@@ -4353,26 +4367,45 @@ def _query_exam_results(repo, assignment_id: str, student_id: str,
     comp_n = 0
     summary_turns = []   # (concept_ids, eds_components) → weakest sub-topics (S-C-5.3)
     scored = 0
-    for r in rows:
-        eds = float(r[3] or 0)
-        comp = r[5] if isinstance(r[5], dict) else None
-        replaced = bool(r[7]) if len(r) > 7 else False
-        q_results.append({"question_id": str(r[0]), "question_text": r[1],
-                          "answer": r[2] or "", "score": round(eds * 100),
-                          "feedback": _extract_feedback(r[4]), "components": comp,
+    def _replaced(t) -> bool:
+        return bool(t[7]) if len(t) > 7 else False
+    for qid, turns in grouped.items():
+        replaced = all(_replaced(t) for t in turns)
+        question_text = turns[0][1]
+        concept_ids = turns[0][6] if len(turns[0]) > 6 else None
+        # Score from the scored (non-replaced) turns; EDS is cumulative across a
+        # question's sub-turns, so the max is the final.
+        basis = [t for t in turns if not _replaced(t)] or turns
+        eds = max((float(t[3] or 0) for t in basis), default=0.0)
+        comp = next((t[5] for t in reversed(turns) if isinstance(t[5], dict)), None)
+        feedback = next((fb for t in reversed(turns) if (fb := _extract_feedback(t[4]))), "")
+        student_answers = [t[2] for t in turns if (t[2] or "").strip()]
+        # Full exchange for a faithful transcript: each student answer followed by the
+        # examiner's reply, in order.
+        exchange: list = []
+        for t in turns:
+            if (t[2] or "").strip():
+                exchange.append({"role": "student", "text": t[2]})
+            fb = _extract_feedback(t[4])
+            if fb:
+                exchange.append({"role": "evaluator", "text": fb})
+        q_results.append({"question_id": qid, "question_text": question_text,
+                          "answer": student_answers[-1] if student_answers else "",
+                          "score": round(eds * 100),
+                          "feedback": feedback, "components": comp, "exchange": exchange,
                           # Swapped for an alternate: shown, but not part of the score.
                           "replaced": replaced})
         if replaced:
             continue
         scored += 1
-        if r[2]:
+        if student_answers:
             answered += 1
         score_sum += eds
         if comp:
             comp_n += 1
             for k in comp_keys:
                 comp_sums[k] += float(comp.get(k) or 0)
-            summary_turns.append((r[6], comp))
+            summary_turns.append((concept_ids, comp))
     total = scored
     overall = round(score_sum / total * 100) if total else 0
     components = {k: comp_sums[k] / comp_n for k in comp_keys} if comp_n else None
@@ -7977,6 +8010,55 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         "gen_score": agg_gen,
                     },
                 }
+            finally:
+                _release_repo(d, repo)
+        return _guard(deps, _do)
+
+    # ── GET /api/sessions/{session_id}/eds ────────────────────────────────
+    # Live per-question EDS for an in-progress session. In hybrid eval mode the EDS is
+    # scored asynchronously (a beat after the answer), so the exam screen polls this to
+    # move the gauge once the background score lands. Without it the gauge sits at 0.
+    @app.get(R.SESSION_EDS)
+    def session_eds(
+        session_id: str,
+        x_org_name: str = Header(...),
+        x_user_id: str = Header("operator"),
+        x_role: str = Header("student"),
+    ):
+        def _do():
+            d = deps()
+            repo = _request_repo(d)
+            try:
+                api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
+                caller = api.caller_for_org(x_user_id, x_role, x_org_name)
+                repo.set_tenant(caller.org_id)
+                with repo.conn.cursor() as cur:
+                    # One row per question (turn_index); EDS is cumulative across a
+                    # question's sub-turns, so MAX is the current score. pending = any
+                    # sub-turn still awaiting its async (hybrid) score.
+                    cur.execute(
+                        """SELECT st.turn_index,
+                                  COALESCE(MAX(e.eds_score), 0) AS eds,
+                                  bool_or(COALESCE((e.raw_llm_output->>'eds_pending')::boolean, false)) AS pending
+                           FROM session_turn st
+                           LEFT JOIN evaluation e ON e.turn_id = st.turn_id
+                           WHERE st.session_id = %s::uuid AND NOT COALESCE(st.replaced, false)
+                           GROUP BY st.turn_index ORDER BY st.turn_index""",
+                        (session_id,))
+                    rows = cur.fetchall()
+                    # Components from each question's highest-EDS sub-turn, for the breakdown.
+                    cur.execute(
+                        """SELECT DISTINCT ON (st.turn_index) st.turn_index, e.eds_components
+                           FROM session_turn st JOIN evaluation e ON e.turn_id = st.turn_id
+                           WHERE st.session_id = %s::uuid AND NOT COALESCE(st.replaced, false)
+                                 AND e.eds_components IS NOT NULL
+                           ORDER BY st.turn_index, e.eds_score DESC""",
+                        (session_id,))
+                    comps = {r[0]: (r[1] if isinstance(r[1], dict) else None) for r in cur.fetchall()}
+                questions = [{"question_index": r[0], "eds": float(r[1] or 0),
+                              "pending": bool(r[2]), "components": comps.get(r[0])}
+                             for r in rows]
+                return {"questions": questions}
             finally:
                 _release_repo(d, repo)
         return _guard(deps, _do)

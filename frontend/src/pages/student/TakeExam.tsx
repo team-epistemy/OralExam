@@ -4,7 +4,7 @@ import { useMutation } from '@tanstack/react-query';
 import { Send, Loader2, CheckCircle, ChevronLeft, ChevronRight, Clock, Mic, Volume2, VolumeX, BookOpen, MessageSquare, AlertTriangle, ShieldAlert, Shuffle } from 'lucide-react';
 import { downloadTranscriptPdf, examTranscript } from '../../transcript';
 import { typeNoun, typeNounLower } from '../../assignmentType';
-import { startExamSession, submitAnswer, getSessionStatus, completeSession, getAssignmentCase, publishAssignment, discardDraft, getAnswerAudioUrl, uploadAnswerAudio, recordIntegrityEvent, requestAlternateQuestion, type IntegrityEvent } from '../../api/exam';
+import { startExamSession, submitAnswer, getSessionStatus, completeSession, getAssignmentCase, publishAssignment, discardDraft, getAnswerAudioUrl, uploadAnswerAudio, recordIntegrityEvent, requestAlternateQuestion, getSessionEds, type IntegrityEvent } from '../../api/exam';
 import type { CaseMaterial } from '../../api/exam';
 import { demoMeta, demoCase, demoStart, demoAnswer, demoComplete, demoTts } from '../../api/demo';
 import type { DemoAnswerResponse } from '../../api/demo';
@@ -448,6 +448,10 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
 
   // Session state
   const [phase, setPhase] = useState<Phase>('loading');
+  // Hybrid eval mode scores EDS asynchronously, so an answer can return before its
+  // score lands. True while we're polling for the background score (gauge shows
+  // "Scoring…" instead of a misleading 0).
+  const [edsPending, setEdsPending] = useState(false);
   const [sessionId, setSessionId] = useState<string | null>(null);
   const [questions, setQuestions] = useState<ExamQuestion[]>([]);
   const [current, setCurrent] = useState(0);
@@ -1088,6 +1092,29 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
     }
   }, [current, phase, cur?.done]);
 
+  // ── Live EDS poll (hybrid mode) ────────────────────────────────────────────
+  // In hybrid eval mode the real EDS is computed by a background worker a beat after
+  // the answer returns, so the answer response carries eds_pending (no score yet).
+  // Poll the session's per-question EDS and lift the gauge once the score lands.
+  const pollEds = useCallback((attempt = 0) => {
+    if (!sessionId || isDemo) return;
+    getSessionEds(sessionId)
+      .then((res) => {
+        let anyPending = false;
+        setQData((prev) => prev.map((q, idx) => {
+          const row = res.questions.find((r) => r.question_index === idx);
+          if (!row) return q;
+          if (row.pending) anyPending = true;
+          // Async EDS only ever adds coverage — never let it lower a score already shown.
+          return { ...q, score: Math.max(q.score, row.eds), edsComponents: row.components ?? q.edsComponents };
+        }));
+        setEdsPending(anyPending);
+        // Keep polling while anything is still being scored (~2.5s × 10 ≈ 25s ceiling).
+        if (anyPending && attempt < 10) setTimeout(() => pollEds(attempt + 1), 2500);
+      })
+      .catch(() => { /* transient — the next answer re-polls, and submit reconciles */ });
+  }, [sessionId, isDemo]);
+
   // ── Submit answer mutation ─────────────────────────────────────────────────
 
   const answerMutation = useMutation({
@@ -1204,6 +1231,10 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
           setTimeout(() => goTo(questionIndex + 1), 1400);
         }
       };
+
+      // Hybrid eval mode returns the answer before the EDS is scored — poll the
+      // background score so the gauge fills in instead of sitting at 0.
+      if (data.eds_pending) { setEdsPending(true); pollEds(); }
 
       const canTts = ttsOn && ttsAvailable;
       if (textFirstRef.current || !canTts) {
@@ -2190,6 +2221,11 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
                   Epistemic Depth Score
                 </p>
                 <EDSGauge score={edsScore} />
+                {edsPending && (
+                  <p className="flex items-center justify-center gap-1.5 text-[11px] text-muted mt-1">
+                    <Loader2 className="w-3 h-3 animate-spin" /> Scoring your latest answer…
+                  </p>
+                )}
                 <EDSBreakdown components={cur?.edsComponents ?? null} />
                 <EDSExplainer className="mt-3 text-left" />
               </div>

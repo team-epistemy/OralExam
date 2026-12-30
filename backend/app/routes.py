@@ -86,6 +86,7 @@ ASSIGNMENT_RESULTS = "/api/assignments/{assignment_id}/results"
 ASSIGNMENT_CASE = "/api/assignments/{assignment_id}/case"
 ASSIGNMENT_PREVIEW = "/api/assignments/{assignment_id}/preview"  # GET: read-only student-view data for a professor (no session)
 SESSION_ANSWER = "/api/sessions/{session_id}/answer"
+SESSION_EDS = "/api/sessions/{session_id}/eds"  # GET: live per-question EDS (hybrid mode scores async; the exam screen polls this)
 SESSION_ANSWER_AUDIO_URL = "/api/sessions/{session_id}/answer-audio-url"  # POST: presigned PUT for answer audio (student)
 SESSION_INTEGRITY = "/api/sessions/{session_id}/integrity"  # POST: record a client-side integrity event (student)
 SESSION_COMPLETE = "/api/sessions/{session_id}/complete"
