@@ -4902,6 +4902,10 @@ class GenerateQuestionsRequest(BaseModel):
     count: int = Field(default=DEFAULT_GENERATE_COUNT, ge=1, le=MAX_QUESTION_COUNT)
     difficulty: str = Field(default="balanced", pattern=r"^(recall|balanced|deep)$")
     domain: str = Field(default="general", min_length=1, max_length=200)
+    # Question modality (P-Q-1): "conceptual" (default) asks for mechanisms; "quantitative"
+    # asks the student to SET UP a calculation and EXPLAIN the reasoning — never to compute
+    # a number. Scored by the same EDS (0.4·concepts + 0.6·links); arithmetic has no term.
+    modality: str = Field(default="conceptual", pattern=r"^(conceptual|quantitative)$")
 
 
 class BuildExamRequest(BaseModel):
@@ -4976,9 +4980,15 @@ class UpdateAssignmentRequest(BaseModel):
 
 
 def _build_question_dicts(settings, *, concepts, chunks, difficulty, domain, count,
-                          chunk_ids=None):
+                          chunk_ids=None, modality="conceptual"):
     """Author `count` oral-exam questions for the given concepts + chunks via
     Bedrock and parse them into question dicts — NO DB writes.
+
+    `modality` (P-Q-1): "conceptual" (default) probes causal mechanisms; "quantitative"
+    asks the student to SET UP a calculation and EXPLAIN the reasoning — never to compute
+    a final number — with an expected_path whose nodes are the quantities/concepts in the
+    setup and whose edges are the relationships/steps linking them. Both are scored by the
+    same EDS (0.4·node + 0.6·edge), so arithmetic never enters the score.
 
     Used by the professor `generate_questions` materials-task endpoint. NOTE: the
     assignment flow students actually take does NOT use this — build_exam assembles
@@ -5033,23 +5043,45 @@ def _build_question_dicts(settings, *, concepts, chunks, difficulty, domain, cou
         ),
     }.get(difficulty, "Generate questions that mix recall with causal reasoning.")
 
-    system_prompt = (
-        "You are an expert Socratic oral examiner designing assessment questions "
-        "for university-level courses. Your questions must probe EPISTEMIC DEPTH — "
-        "they test whether a student truly understands causal mechanisms, not just "
-        "whether they can parrot definitions.\n\n"
-        "Design principles:\n"
-        "- Prefer 'explain why' and 'trace how' over 'define' or 'list'\n"
-        "- Questions should require articulating causal chains and mechanisms\n"
-        "- Each question should be standalone and clearly worded\n"
-        "- Questions should be answerable from the provided source material\n"
-        "- Frame questions as an oral examiner would ask them — direct, probing, "
-        "concise (1-2 sentences)\n"
-        "- Never ask trivial yes/no questions\n"
-        "- Target specific concept clusters from the knowledge graph\n\n"
-        f"Difficulty focus: {difficulty_guidance}\n\n"
-        "Return ONLY valid JSON. No markdown fences, no prose outside the JSON."
-    )
+    is_quant = modality == "quantitative"
+
+    if is_quant:
+        system_prompt = (
+            "You are an expert oral examiner designing QUANTITATIVE assessment questions "
+            "for university-level courses. In quantitative subjects the mathematics IS the "
+            "concept, but an oral exam must test the reasoning, not the arithmetic.\n\n"
+            "Design principles:\n"
+            "- Ask the student to SET UP the calculation and EXPLAIN why each term is "
+            "there — NEVER ask them to 'compute', 'calculate', or give a final numeric "
+            "answer\n"
+            "- Ground each question in a concrete problem with specific numbers, so the "
+            "student commits to a real setup rather than hand-waving\n"
+            "- State explicitly that no final number is required\n"
+            "- Each question should be standalone, clearly worded, and answerable from "
+            "the provided source material\n"
+            "- Frame questions as an oral examiner would ask them — direct, probing, "
+            "concise (1-2 sentences)\n\n"
+            f"Difficulty focus: {difficulty_guidance}\n\n"
+            "Return ONLY valid JSON. No markdown fences, no prose outside the JSON."
+        )
+    else:
+        system_prompt = (
+            "You are an expert Socratic oral examiner designing assessment questions "
+            "for university-level courses. Your questions must probe EPISTEMIC DEPTH — "
+            "they test whether a student truly understands causal mechanisms, not just "
+            "whether they can parrot definitions.\n\n"
+            "Design principles:\n"
+            "- Prefer 'explain why' and 'trace how' over 'define' or 'list'\n"
+            "- Questions should require articulating causal chains and mechanisms\n"
+            "- Each question should be standalone and clearly worded\n"
+            "- Questions should be answerable from the provided source material\n"
+            "- Frame questions as an oral examiner would ask them — direct, probing, "
+            "concise (1-2 sentences)\n"
+            "- Never ask trivial yes/no questions\n"
+            "- Target specific concept clusters from the knowledge graph\n\n"
+            f"Difficulty focus: {difficulty_guidance}\n\n"
+            "Return ONLY valid JSON. No markdown fences, no prose outside the JSON."
+        )
 
     user_prompt = (
         f"Domain: {domain}\n"
@@ -5063,26 +5095,54 @@ def _build_question_dicts(settings, *, concepts, chunks, difficulty, domain, cou
     if combined_chunks:
         user_prompt += f"Source material:\n{combined_chunks}\n\n"
 
-    user_prompt += (
-        f"Generate exactly {count} oral exam questions. "
-        "For each question, return a JSON object with:\n"
-        '- "topic": the concept/topic this question targets (short label, 2-5 words)\n'
-        '- "question": the actual question text (1-2 sentences, Socratic style)\n'
-        '- "difficulty": one of "recall", "balanced", or "deep"\n'
-        '- "concept_ids": list of concept labels this question covers\n'
-        '- "expected_path": the expected reasoning path a strong student should demonstrate:\n'
-        '  {"nodes": [{"label": "concept name", "definition": "1-sentence definition"}] '
-        "-- the key concepts that must be DEMONSTRATED with understanding (not just named),\n"
-        '  "edges": [{"src": "concept_A", "dst": "concept_B", '
-        '"link_type": "CAUSES|ENABLES|PREVENTS|INCREASES|DECREASES", '
-        '"explanation": "1 sentence explaining the causal mechanism"}] '
-        "-- the causal links between concepts that must be ARTICULATED,\n"
-        '  "extensions": [{"label": "concept", "connection": "how this extends beyond the base expected path"}] '
-        "-- 1-3 bonus concepts for students who go deeper}\n"
-        + ('- "sources": the excerpt tags (e.g. ["S2", "S5"]) the question is drawn from\n'
-           if cite else "")
-        + '\nReturn format: {"questions": [...]}'
-    )
+    if is_quant:
+        user_prompt += (
+            f"Generate exactly {count} quantitative oral exam questions. Each must ask the "
+            "student to SET UP a calculation and EXPLAIN the reasoning — which formula "
+            "applies, what each term represents, and why it is structured that way — and "
+            "must explicitly tell the student that no final number is required. Ground each "
+            "question in a concrete problem with specific numbers.\n"
+            "For each question, return a JSON object with:\n"
+            '- "topic": the concept/topic this question targets (short label, 2-5 words)\n'
+            '- "question": the actual question text (1-2 sentences; a concrete set-up-and-explain prompt)\n'
+            '- "difficulty": one of "recall", "balanced", or "deep"\n'
+            '- "concept_ids": list of concept labels this question covers\n'
+            '- "expected_path": the setup a strong student should articulate:\n'
+            '  {"nodes": [{"label": "quantity or concept", "definition": "1-sentence meaning"}] '
+            "-- the quantities/concepts the setup must NAME and EXPLAIN "
+            "(e.g. Present value, Discount rate, Annuity factor),\n"
+            '  "edges": [{"src": "concept_A", "dst": "concept_B", '
+            '"link_type": "CAUSES|ENABLES|PREVENTS|INCREASES|DECREASES", '
+            '"explanation": "1 sentence describing the relationship or step"}] '
+            "-- the relationships/steps linking the quantities that must be ARTICULATED "
+            "(e.g. how one term determines another, how terms combine),\n"
+            '  "extensions": [{"label": "concept", "connection": "how this extends beyond the base setup"}] '
+            "-- 1-3 bonus ideas for students who go deeper}\n"
+            + ('- "sources": the excerpt tags (e.g. ["S2", "S5"]) the question is drawn from\n'
+               if cite else "")
+            + '\nReturn format: {"questions": [...]}'
+        )
+    else:
+        user_prompt += (
+            f"Generate exactly {count} oral exam questions. "
+            "For each question, return a JSON object with:\n"
+            '- "topic": the concept/topic this question targets (short label, 2-5 words)\n'
+            '- "question": the actual question text (1-2 sentences, Socratic style)\n'
+            '- "difficulty": one of "recall", "balanced", or "deep"\n'
+            '- "concept_ids": list of concept labels this question covers\n'
+            '- "expected_path": the expected reasoning path a strong student should demonstrate:\n'
+            '  {"nodes": [{"label": "concept name", "definition": "1-sentence definition"}] '
+            "-- the key concepts that must be DEMONSTRATED with understanding (not just named),\n"
+            '  "edges": [{"src": "concept_A", "dst": "concept_B", '
+            '"link_type": "CAUSES|ENABLES|PREVENTS|INCREASES|DECREASES", '
+            '"explanation": "1 sentence explaining the causal mechanism"}] '
+            "-- the causal links between concepts that must be ARTICULATED,\n"
+            '  "extensions": [{"label": "concept", "connection": "how this extends beyond the base expected path"}] '
+            "-- 1-3 bonus concepts for students who go deeper}\n"
+            + ('- "sources": the excerpt tags (e.g. ["S2", "S5"]) the question is drawn from\n'
+               if cite else "")
+            + '\nReturn format: {"questions": [...]}'
+        )
 
     data = call_bedrock(
         settings, system_prompt, user_prompt,
@@ -5100,6 +5160,7 @@ def _build_question_dicts(settings, *, concepts, chunks, difficulty, domain, cou
             "topic": topic,
             "question": q["question"],
             "difficulty": q.get("difficulty", difficulty),
+            "modality": modality,
             "concept_ids": q.get("concept_ids", [topic]),
             "expected_path": q.get("expected_path", {}),
             "source_chunks": _qsrc.map_cited_sources(q.get("sources"), used_ids) if cite else [],
@@ -5387,16 +5448,24 @@ def _register_questions(app: FastAPI, deps) -> None:
                 stored_questions = _build_question_dicts(
                     settings, concepts=concepts, chunks=chunks,
                     difficulty=req.difficulty, domain=req.domain, count=req.count,
-                    chunk_ids=chunk_ids,
+                    chunk_ids=chunk_ids, modality=req.modality,
                 )
 
                 insert_params = []
                 for sq in stored_questions:
                     sq["status"] = "draft"
-                    difficulty_json = _json.dumps({
+                    # Modality rides in the difficulty JSONB (no schema change): question_type
+                    # stays 'oral' to satisfy the CHECK constraint. sub_mode is the quant
+                    # answer style (v1: explain_setup).
+                    _mod = sq.get("modality", "conceptual")
+                    difficulty_payload = {
                         "level": sq["difficulty"],
                         "eds_score": {"recall": 0.3, "balanced": 0.55, "deep": 0.8}.get(sq["difficulty"], 0.55),
-                    })
+                        "modality": _mod,
+                    }
+                    if _mod == "quantitative":
+                        difficulty_payload["sub_mode"] = "explain_setup"
+                    difficulty_json = _json.dumps(difficulty_payload)
                     insert_params.append((
                         sq["question_id"], course_id, caller.org_id,
                         _json.dumps(sq["concept_ids"]), sq["question"],
