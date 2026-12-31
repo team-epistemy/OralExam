@@ -38,6 +38,10 @@ interface QuestionState {
   feedback: string;
   // The one-per-question alternate (or the stress swap) has been used here.
   alternateUsed?: boolean;
+  // Per-question follow-up budget from the backend (P-Q-2): turn depth scales with the
+  // question's complexity. Falls back to the assignment-level maxTurns until an answer
+  // response reveals it.
+  maxTurns?: number;
 }
 
 type Phase = 'loading' | 'ready' | 'taking' | 'review' | 'done';
@@ -1157,7 +1161,8 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
       //    cap is hit. (`data.probe` carries the spoken offer.)
       if (data.offer_move_on) {
         const attempt = (qData[questionIndex]?.attempts || 0) + 1;
-        const maxed = attempt >= maxTurns;
+        const qBudget = data.max_turns ?? qData[questionIndex]?.maxTurns ?? maxTurns;
+        const maxed = attempt >= qBudget;
         const reply = data.probe || 'No pressure — would you like to move on to the next question, or give it another try?';
         setQData((prev) => prev.map((q, i) => i === questionIndex ? {
           ...q,
@@ -1166,6 +1171,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
           attempted: true,
           done: maxed,
           offerMoveOn: !maxed,
+          maxTurns: data.max_turns ?? q.maxTurns,
         } : q));
         setDraft('');
         spokenRef.current = '';   // narrate the offer
@@ -1175,7 +1181,10 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
       }
 
       const attempt = (qData[questionIndex]?.attempts || 0) + 1;
-      const maxed = attempt >= maxTurns;
+      // Per-question budget (P-Q-2): the backend sizes turn depth to the question's
+      // complexity; fall back to the stored/assignment max until it's known.
+      const qBudget = data.max_turns ?? qData[questionIndex]?.maxTurns ?? maxTurns;
+      const maxed = attempt >= qBudget;
       // Advance when: the answer is adequate (the examiner only sets adequate=true
       // for clear mechanistic/causal reasoning, so a genuinely good answer stops the
       // probe loop instead of being re-asked up to maxTurns times), OR the turn cap
@@ -1205,6 +1214,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
               done: advance,
               score: data.eds_question ?? Math.min(1, q.score + data.eds_delta / 10),
               edsComponents: data.eds_components ?? null,
+              maxTurns: data.max_turns ?? q.maxTurns,
               // Keep the latest non-empty assessment (the final answer's, once the
               // question is done). Shown on the practice done-screen, not mid-exam.
               feedback: (data.feedback || '').trim() || q.feedback,
@@ -1988,7 +1998,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
             className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-gold/10 text-gold font-medium"
             title="Follow-up turns within this question's conversation"
           >
-            <MessageSquare className="w-3 h-3" /> Turn {Math.min((cur?.attempts || 0) + 1, maxTurns)} of {maxTurns}
+            <MessageSquare className="w-3 h-3" /> Turn {Math.min((cur?.attempts || 0) + 1, cur?.maxTurns ?? maxTurns)} of {cur?.maxTurns ?? maxTurns}
           </span>
           <span>{attemptedCount} answered &middot; {N - attemptedCount} remaining</span>
         </div>
@@ -2258,7 +2268,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
                 {questions[current]?.topic || `Question ${current + 1}`}
               </p>
               <p className="text-xs text-muted mt-1">
-                Turn {Math.min((cur?.attempts || 0) + 1, maxTurns)} of {maxTurns} in this conversation
+                Turn {Math.min((cur?.attempts || 0) + 1, cur?.maxTurns ?? maxTurns)} of {cur?.maxTurns ?? maxTurns} in this conversation
               </p>
             </div>
           </div>

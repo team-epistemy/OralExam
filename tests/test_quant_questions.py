@@ -123,3 +123,47 @@ def test_quant_does_not_ask_the_student_to_compute(monkeypatch):
     # The prompt tells the model never to ask the student to compute/calculate a number;
     # it should instead ask to "set up" and "explain".
     assert "set up" in blob and "explain" in blob
+
+
+# ── Dynamic turn budget (P-Q-2): turn_budget() ───────────────────────────────
+
+def _path(n_nodes, n_edges):
+    return {
+        "nodes": [{"label": f"c{i}"} for i in range(n_nodes)],
+        "edges": [{"src": "a", "dst": "b"} for _ in range(n_edges)],
+    }
+
+
+def test_budget_unauthored_path_falls_back_to_assignment_max():
+    # No nodes yet (path not filled) → never under-probe; use the assignment max.
+    assert H.turn_budget({}, "balanced", 5) == 5
+    assert H.turn_budget({"nodes": [], "edges": []}, "balanced", 5) == 5
+    assert H.turn_budget(None, "balanced", 4) == 4  # non-dict → treated as unauthored
+
+
+def test_budget_focused_question_gets_one_turn():
+    # Real focused question: has a concept but no causal links → ask once, no follow-up.
+    assert H.turn_budget(_path(1, 0), "recall", 5) == 1
+    assert H.turn_budget(_path(2, 0), "balanced", 5) == 1
+
+
+def test_budget_scales_with_edges():
+    assert H.turn_budget(_path(3, 1), "balanced", 5) == 2
+    assert H.turn_budget(_path(4, 2), "balanced", 5) == 3
+    assert H.turn_budget(_path(5, 3), "balanced", 5) == 4
+
+
+def test_budget_deep_adds_one():
+    assert H.turn_budget(_path(3, 1), "deep", 5) == 3   # 1 + 1 edge + 1 deep
+    assert H.turn_budget(_path(2, 0), "deep", 5) == 2   # focused but deep → 2
+
+
+def test_budget_clamps_to_assignment_max():
+    # Many links, but the professor's max is the outer cap.
+    assert H.turn_budget(_path(9, 8), "deep", 5) == 5
+    assert H.turn_budget(_path(6, 4), "deep", 5) == 5   # 1+4+1 = 6 → capped at 5
+
+
+def test_budget_floor_and_bad_max():
+    assert H.turn_budget(_path(1, 0), "balanced", 0) == 1      # cap floored to >=1
+    assert H.turn_budget(_path(3, 1), "balanced", "oops") == 2  # bad max → DEFAULT cap (5)

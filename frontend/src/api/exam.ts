@@ -34,6 +34,9 @@ export interface AnswerResponse {
   // Hybrid eval mode: the real EDS is scored asynchronously, so this answer carries
   // no eds_question yet. The exam screen polls getSessionEds to fill it in.
   eds_pending?: boolean;
+  // Per-question follow-up budget (P-Q-2): scales with the question's complexity,
+  // capped by the assignment max. Drives the "Turn X of N" display and the advance.
+  max_turns?: number;
   // Examiner gave up probing a stuck question (repeated answer) → advance.
   move_on?: boolean;
   // Student couldn't answer after one scaffolding probe → stop probing and OFFER

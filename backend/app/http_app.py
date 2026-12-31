@@ -3638,6 +3638,37 @@ def effective_max_turns(config) -> int:
     return DEFAULT_MAX_TURNS
 
 
+def turn_budget(expected_path, difficulty_level, assignment_max: int) -> int:
+    """Per-question follow-up budget (P-Q-2): turn depth should scale with how much
+    there is to probe, not be a flat per-assignment cap.
+
+    Driven by the number of causal LINKS (edges) in the question's expected_path —
+    edges are the "why" chains worth following up on; a question with many concepts but
+    no links is still shallow. ``budget = 1 + edges`` (+1 for a ``deep`` question),
+    clamped to ``[1, assignment_max]`` so the professor's max is always the outer cap.
+
+    Two guards:
+    - A path that hasn't been authored yet (no nodes) returns ``assignment_max`` — we
+      must not under-probe a question just because its expected_path hasn't filled.
+    - A real focused question (nodes but 0 edges) returns 1 — ask once, no follow-up.
+
+    This is a ceiling: coverage/adequacy still ends a question earlier.
+    """
+    try:
+        cap = max(1, int(assignment_max))
+    except (TypeError, ValueError):
+        cap = DEFAULT_MAX_TURNS
+    ep = expected_path if isinstance(expected_path, dict) else {}
+    nodes = ep.get("nodes") or []
+    edges = ep.get("edges") or []
+    if not nodes:
+        return cap  # unauthored path — fall back to the assignment max, never under-probe
+    base = 1 + len(edges)
+    if difficulty_level == "deep":
+        base += 1
+    return max(1, min(base, cap))
+
+
 def latest_session_per_student(rows: list) -> list:
     """Assignments/exams: one roster row per student — their most recent completed
     attempt (a retake replaces the earlier score), else their most recent session
@@ -7479,13 +7510,32 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     question_text = qrow[1]
                     concept_ids_for_question = qrow[2] if isinstance(qrow[2], list) else []
 
-                # ── Turn cap (professor's config.max_turns, default 5) ────
-                # Enforced here, not just in the UI: once the student has given
-                # max_turns answers to this question, further submits are not
-                # recorded or graded — the response tells the client to move on.
-                # Clarifying questions don't count (the client doesn't count them
-                # either), nor do turns of a question that was swapped out.
-                max_turns = effective_max_turns(a_config)
+                # ── Fetch expected_path + difficulty (for EDS and the turn budget) ──
+                # Loaded before the cap because the per-question turn budget scales with
+                # how many causal links the question has to probe.
+                expected_path = {}
+                q_difficulty_level = "balanced"
+                with repo.conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT expected_path, difficulty FROM question WHERE question_id = %s::uuid",
+                        (question_id,),
+                    )
+                    ep_row = cur.fetchone()
+                    if ep_row:
+                        if ep_row[0]:
+                            expected_path = ep_row[0] if isinstance(ep_row[0], dict) else _json.loads(ep_row[0])
+                        _diff = ep_row[1] if isinstance(ep_row[1], dict) else (_json.loads(ep_row[1]) if ep_row[1] else {})
+                        q_difficulty_level = (_diff or {}).get("level", "balanced")
+
+                # ── Turn cap: per-question budget, capped by the professor's max ────
+                # Enforced here, not just in the UI: once the student has given the
+                # budgeted answers to this question, further submits are not recorded or
+                # graded — the response tells the client to move on. The budget scales
+                # with the question's causal links (see turn_budget); coverage/adequacy
+                # still ends a question earlier. Clarifying questions don't count (the
+                # client doesn't count them either), nor do turns of a swapped-out question.
+                assignment_max = effective_max_turns(a_config)
+                max_turns = turn_budget(expected_path, q_difficulty_level, assignment_max)
                 with repo.conn.cursor() as cur:
                     cur.execute(
                         """SELECT student_answer FROM session_turn
@@ -7502,17 +7552,6 @@ def _register_delivery(app: FastAPI, deps) -> None:
                             "probe": "That's all the answers for this question — let's move on.",
                             "eds_delta": 0, "move_on": True, "turn_cap_reached": True,
                             "max_turns": max_turns}
-
-                # ── Fetch expected_path for EDS scoring ──────────────────
-                expected_path = {}
-                with repo.conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT expected_path FROM question WHERE question_id = %s::uuid",
-                        (question_id,),
-                    )
-                    ep_row = cur.fetchone()
-                    if ep_row and ep_row[0]:
-                        expected_path = ep_row[0] if isinstance(ep_row[0], dict) else _json.loads(ep_row[0])
 
                 # A missing path used to be generated right here, so the first answer
                 # to a question paid ~10s (up to 3x that on a malformed sample) while
@@ -7811,7 +7850,8 @@ def _register_delivery(app: FastAPI, deps) -> None:
                                 _MOVE_ON_LINE if move_on else h_probe),
                             "eds_delta": 0, "eds_pending": True, "move_on": move_on,
                             "offer_move_on": h_offer_move_on,
-                            "transcription_suspect": h_suspect}
+                            "transcription_suspect": h_suspect,
+                            "max_turns": max_turns}
 
                 answered = False
                 adequate = False
@@ -7928,6 +7968,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         "move_on": move_on,
                         "offer_move_on": offer_move_on,
                         "transcription_suspect": transcription_suspect,
+                        "max_turns": max_turns,
                     }
 
                 # ── EDS Formula Path ─────────────────────────────────────
@@ -8078,6 +8119,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         "r_gate": agg_R,
                         "gen_score": agg_gen,
                     },
+                    "max_turns": max_turns,
                 }
             finally:
                 _release_repo(d, repo)
