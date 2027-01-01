@@ -129,6 +129,35 @@ def safe_eval_arithmetic(formula, inputs=None):
         return None
 
 
+# Execution weight (P-Q): the most a quantitative question's final numeric answer can be
+# worth, as a fraction of its EDS. A professor sets execution_weight in [0, this]; 0 (the
+# default) means the number never affects the score — reasoning only.
+EXECUTION_WEIGHT_MAX = 0.10
+
+
+def blend_execution(coverage_eds: float, execution_score: float, weight) -> float:
+    """Blend setup-coverage EDS with a final-answer (execution) score (P-Q slice 3).
+
+    ``final = (1 - w)·coverage + w·execution``, with ``w`` clamped to
+    [0, EXECUTION_WEIGHT_MAX]. At w=0 (default) this returns ``coverage_eds`` unchanged,
+    so the blend is inert unless a professor opts in. ``execution_score`` is in [0,1]
+    (1.0 = within tolerance, 0.0 = wrong or no typed answer). All inputs tolerated.
+    """
+    try:
+        w = float(weight)
+    except (TypeError, ValueError):
+        return round(float(coverage_eds), 4)
+    w = min(max(w, 0.0), EXECUTION_WEIGHT_MAX)
+    if w <= 0.0:
+        return round(float(coverage_eds), 4)
+    try:
+        cov = float(coverage_eds)
+        ex = min(max(float(execution_score), 0.0), 1.0)
+    except (TypeError, ValueError):
+        return round(float(coverage_eds), 4)
+    return round(min(1.0, max(0.0, (1.0 - w) * cov + w * ex)), 4)
+
+
 def apply_hint_penalty(eds: float, hints_used: int,
                        per_rung: float = HINT_EDS_PENALTY,
                        max_rungs: int = MAX_HINT_RUNGS) -> float:

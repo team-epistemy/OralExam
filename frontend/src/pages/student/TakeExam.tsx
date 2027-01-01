@@ -113,10 +113,12 @@ interface AssignmentMeta {
   attempts_used?: number;
   // Answers allowed per question (professor-set, else 5). Enforced server-side too.
   max_turns?: number;
+  // P-Q: >0 ⇒ quantitative questions show a typed Final-answer field. 0 = off (default).
+  execution_weight?: number;
 }
 
 async function fetchAssignmentMeta(assignmentId: string): Promise<AssignmentMeta> {
-  const data = await get<{ config?: { time_limit_minutes?: number; max_questions?: number; answer_time_limit_seconds?: number | null }; assignment_type?: string; text_first?: boolean; max_attempts?: number; attempts_used?: number; max_turns?: number }>(`/api/assignments/${assignmentId}`);
+  const data = await get<{ config?: { time_limit_minutes?: number; max_questions?: number; answer_time_limit_seconds?: number | null }; assignment_type?: string; text_first?: boolean; max_attempts?: number; attempts_used?: number; max_turns?: number; execution_weight?: number }>(`/api/assignments/${assignmentId}`);
   return {
     duration_minutes: data.config?.time_limit_minutes ?? null,
     question_count: data.config?.max_questions ?? null,
@@ -126,6 +128,7 @@ async function fetchAssignmentMeta(assignmentId: string): Promise<AssignmentMeta
     max_attempts: data.max_attempts,
     attempts_used: data.attempts_used,
     max_turns: data.max_turns,
+    execution_weight: data.execution_weight ?? 0,
   };
 }
 
@@ -464,6 +467,9 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
   const [current, setCurrent] = useState(0);
   const [qData, setQData] = useState<QuestionState[]>([]);
   const [draft, setDraft] = useState('');
+  // P-Q execution model: the student's typed final numeric answer (only shown when the
+  // assignment weights execution and the question has a verified expected answer).
+  const [finalAnswer, setFinalAnswer] = useState('');
   // Live knowledge graph (demo): accumulates the concept nodes + causal edges the
   // answers are measured against, and which the student has demonstrated — the
   // "watch it think" panel. Fed by each answer's `graph` payload.
@@ -689,6 +695,10 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
   // P-Q: quantitative questions show the optional math input pad (type a formula or
   // insert symbols; the student may still just speak the setup).
   const isQuant = questions[current]?.modality === 'quantitative';
+  // Show the typed Final-answer field only when the assignment weights execution AND this
+  // question carries a verified expected answer (P-Q execution model).
+  const showFinalAnswer = !isDemo && isQuant
+    && (meta?.execution_weight ?? 0) > 0 && !!questions[current]?.has_execution;
   const insertMath = (token: string) => {
     const ta = textareaRef.current;
     const start = ta ? ta.selectionStart : draft.length;
@@ -1138,10 +1148,10 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
   // ── Submit answer mutation ─────────────────────────────────────────────────
 
   const answerMutation = useMutation({
-    mutationFn: async ({ questionIndex, text, audioKey }: { questionIndex: number; text: string; audioKey?: string }) => {
+    mutationFn: async ({ questionIndex, text, audioKey, finalAnswer }: { questionIndex: number; text: string; audioKey?: string; finalAnswer?: string }) => {
       if (!sessionId) throw new Error('No session');
       return isDemo ? demoAnswer(demoToken!, sessionId, questionIndex, text)
-                    : submitAnswer(sessionId, questionIndex, text, audioKey);
+                    : submitAnswer(sessionId, questionIndex, text, audioKey, finalAnswer);
     },
     onSuccess: (data: AnswerResponse, variables) => {
       const { questionIndex } = variables;
@@ -1321,10 +1331,16 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
           audioKey = audio_key;
         }
       } catch { /* audio is best-effort; answer must still submit */ }
-      answerMutation.mutate({ questionIndex: current, text: studentText, audioKey });
+      answerMutation.mutate({ questionIndex: current, text: studentText, audioKey,
+                              finalAnswer: showFinalAnswer ? (finalAnswer.trim() || undefined) : undefined });
+      // Keep the typed number across this question's sub-turns (cleared on question
+      // change) so the highest-coverage turn also carries the execution credit.
     })();
   }, [draft, current, answerMutation, scrollBottom, timerExpired, stopMic,
-      qData, isDemo, sessionId, stopRecordingAndGetBlob]);
+      qData, isDemo, sessionId, stopRecordingAndGetBlob, showFinalAnswer, finalAnswer]);
+
+  // Clear the typed final answer when moving to a different question.
+  useEffect(() => { setFinalAnswer(''); }, [current]);
 
   // ── Per-answer time limit (optional, professor-set; off by default) ────────
   // Each examiner turn (question or follow-up probe) gets its own countdown.
@@ -2160,6 +2176,20 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
                         className="text-base text-ink font-serif"
                         // Student's own draft, HTML-escaped inside mathPreview before formatting.
                         dangerouslySetInnerHTML={{ __html: mathPreview(draft) }}
+                      />
+                    </div>
+                  )}
+                  {/* Final-answer field (P-Q execution model): typed only; optional. Shown
+                      when the assignment weights the final number and this question has one. */}
+                  {showFinalAnswer && (
+                    <div className="mt-2.5 flex items-center gap-2 border-t border-border/60 pt-2.5">
+                      <label htmlFor="final-answer" className="text-xs font-medium text-ink-light whitespace-nowrap">Final answer</label>
+                      <input
+                        id="final-answer" type="text" inputMode="decimal"
+                        value={finalAnswer} onChange={(e) => setFinalAnswer(e.target.value)}
+                        disabled={answerMutation.isPending}
+                        placeholder="optional — the number this works out to"
+                        className="flex-1 px-3 py-1.5 border border-border rounded-lg text-sm focus:outline-none focus:ring-2 focus:ring-gold disabled:opacity-50"
                       />
                     </div>
                   )}

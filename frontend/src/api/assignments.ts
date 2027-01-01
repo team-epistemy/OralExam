@@ -11,6 +11,9 @@ export interface AssignmentSettings {
   // fraction) and how many hints the examiner offers. null = the global defaults.
   hint_penalty?: number | null;
   max_hint_rungs?: number | null;
+  // P-Q execution weight (quantitative): fraction (0..0.10) the final numeric answer is
+  // worth. 0/null = off (scored on reasoning only).
+  execution_weight?: number | null;
 }
 export function updateAssignmentSettings(assignmentId: string, body: AssignmentSettings) {
   return post<{ status: string } & AssignmentSettings>(`/api/assignments/${assignmentId}/settings`, body);
