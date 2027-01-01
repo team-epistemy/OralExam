@@ -3,7 +3,7 @@ import { useSearchParams, useNavigate } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { Loader2, CheckCircle, GraduationCap, Copy, Check, Pencil, Trash2, RefreshCw, Eye, AlertTriangle, Network, Plus, ArrowUp, ArrowDown, Search } from 'lucide-react';
 import { get, post } from '../../api/client';
-import { buildExam, regenerateExam, assignExam, updateAssignment, publishAssignment, discardDraft, getAssignmentPreview, type ExamVariantQuestion, type AssignmentType } from '../../api/exam';
+import { buildExam, regenerateExam, assignExam, updateAssignment, publishAssignment, discardDraft, getAssignmentPreview, type ExamVariantQuestion, type AssignmentType, type QuestionModality } from '../../api/exam';
 import { Breadcrumbs } from '../../components/Breadcrumbs';
 import QuestionSourceLine from '../../components/QuestionSourceLine';
 import { useToast } from '../../components/Toast';
@@ -63,6 +63,9 @@ export default function CreateAssignment() {
   const [answerLimit, setAnswerLimit] = useState<number | null>(null);
   // Difficulty is fixed to "balanced" (recall + reasoning) for now — no picker.
   const difficulty: Difficulty = 'balanced';
+  // Question modality (P-Q): conceptual (mechanisms) vs quantitative (set up the
+  // calculation + explain, no final number). Quantitative authors fresh with the LLM.
+  const [modality, setModality] = useState<QuestionModality>('conceptual');
   const [assignmentType, setAssignmentType] = useState<AssignmentType>('assignment');
   // Topics (concept-graph labels) this assignment draws from. Empty = whole
   // course (all topics). This is the ONLY scoping control — class sessions/weeks
@@ -201,7 +204,7 @@ export default function CreateAssignment() {
     setRebuildFired(false);
     try {
       const built = await buildExam(courseId, {
-        q_count: qCount, exam_len: duration, difficulty,
+        q_count: qCount, exam_len: duration, difficulty, modality,
         // Scope to this assignment's effective topics, if any — else the whole graph.
         concept_ids: hasScope ? effectiveConcepts : undefined,
       });
@@ -237,6 +240,7 @@ export default function CreateAssignment() {
         title: title.trim(),
         questions: previewQuestions,
         difficulty,
+        modality,
         duration_minutes: duration,
         answer_time_limit_seconds: answerLimit ?? undefined,
         assignment_type: assignmentType,
@@ -316,6 +320,7 @@ export default function CreateAssignment() {
         title: title.trim() || 'Untitled',
         questions: previewQuestions,
         difficulty,
+        modality,
         duration_minutes: duration,
         answer_time_limit_seconds: answerLimit ?? undefined,
         assignment_type: assignmentType,
@@ -367,7 +372,7 @@ export default function CreateAssignment() {
     setError('');
     try {
       const res = await regenerateExam(courseId, {
-        q_count: qCount, exam_len: duration, difficulty,
+        q_count: qCount, exam_len: duration, difficulty, modality,
         concept_ids: hasScope ? effectiveConcepts : undefined,
       });
       if (res.status !== 'completed' || !res.variants?.length) {
@@ -429,7 +434,7 @@ export default function CreateAssignment() {
     try {
       const target = previewQuestions[i];
       const res = await regenerateExam(courseId, {
-        q_count: 1, exam_len: duration, difficulty,
+        q_count: 1, exam_len: duration, difficulty, modality,
         concept_ids: target.concept_id ? [target.concept_id] : (hasScope ? effectiveConcepts : undefined),
       });
       const fresh = res.variants?.[0]?.questions?.[0];
@@ -803,6 +808,34 @@ export default function CreateAssignment() {
               </button>
             ))}
           </div>
+        </div>
+
+        {/* Question style (P-Q): conceptual mechanisms vs quantitative set-up-and-explain */}
+        <div>
+          <label className="block text-sm font-medium text-ink mb-1">Question style</label>
+          <div className="grid grid-cols-2 gap-2">
+            {([
+              ['conceptual', 'Conceptual', 'Explain mechanisms & causal links'],
+              ['quantitative', 'Quantitative', 'Set up the calculation & explain — no final number'],
+            ] as const).map(([val, label, desc]) => (
+              <button
+                key={val}
+                type="button"
+                onClick={() => setModality(val)}
+                className={`rounded-lg border px-3 py-2 text-left transition-colors ${
+                  modality === val ? 'border-navy bg-parchment ring-1 ring-navy' : 'border-border hover:bg-parchment'
+                }`}
+              >
+                <div className="text-sm font-semibold text-navy">{label}</div>
+                <div className="text-xs text-muted">{desc}</div>
+              </button>
+            ))}
+          </div>
+          {modality === 'quantitative' && (
+            <p className="mt-1.5 text-xs text-muted">
+              Quantitative questions are authored fresh (a few seconds longer) and ask students to set up the calculation and explain each term — they're scored on the reasoning, not the arithmetic.
+            </p>
+          )}
         </div>
       </FormSection>
 

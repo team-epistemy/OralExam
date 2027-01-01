@@ -262,11 +262,16 @@ export interface BuildExamResponse {
   needs_rebuild?: boolean;   // stored banks were empty -> generic templates used
 }
 
+export type QuestionModality = 'conceptual' | 'quantitative';
+
 export interface BuildExamConfig {
   q_count: number;
   exam_len: number;
   difficulty: 'recall' | 'balanced' | 'deep';
   concept_ids?: string[];
+  // P-Q: "quantitative" authors explain-the-setup questions (set up the calculation,
+  // explain each term, no final number required). Defaults to "conceptual" server-side.
+  modality?: QuestionModality;
 }
 
 export async function buildExam(courseId: string, cfg: BuildExamConfig): Promise<BuildExamResponse> {
@@ -290,7 +295,7 @@ export type AssignmentType = 'practice' | 'assignment' | 'exam';
 
 export async function assignExam(
   courseId: string,
-  body: { title: string; questions: ExamVariantQuestion[]; difficulty: string; duration_minutes?: number; answer_time_limit_seconds?: number; assignment_type?: AssignmentType; include_case?: boolean; session_id?: string; scope_concepts?: string[]; draft?: boolean },
+  body: { title: string; questions: ExamVariantQuestion[]; difficulty: string; modality?: QuestionModality; duration_minutes?: number; answer_time_limit_seconds?: number; assignment_type?: AssignmentType; include_case?: boolean; session_id?: string; scope_concepts?: string[]; draft?: boolean },
 ): Promise<AssignExamResult> {
   return post<AssignExamResult>(`/api/courses/${courseId}/exams/assign`, body);
 }
@@ -301,7 +306,7 @@ export async function assignExam(
 // code 'has_attempts' if a real student has already started it.
 export async function updateAssignment(
   assignmentId: string,
-  body: { title: string; questions: ExamVariantQuestion[]; difficulty: string; duration_minutes?: number; answer_time_limit_seconds?: number; assignment_type?: AssignmentType; include_case?: boolean; session_id?: string; scope_concepts?: string[] },
+  body: { title: string; questions: ExamVariantQuestion[]; difficulty: string; modality?: QuestionModality; duration_minutes?: number; answer_time_limit_seconds?: number; assignment_type?: AssignmentType; include_case?: boolean; session_id?: string; scope_concepts?: string[] },
 ): Promise<AssignExamResult & { code?: string }> {
   return post<AssignExamResult & { code?: string }>(`/api/assignments/${assignmentId}/update`, body);
 }

@@ -167,3 +167,65 @@ def test_budget_clamps_to_assignment_max():
 def test_budget_floor_and_bad_max():
     assert H.turn_budget(_path(1, 0), "balanced", 0) == 1      # cap floored to >=1
     assert H.turn_budget(_path(3, 1), "balanced", "oops") == 2  # bad max → DEFAULT cap (5)
+
+
+# ── Bank generator honors modality (reachable via build/regenerate) ──────────
+
+def _bank_prompt(modality, monkeypatch):
+    seen = _capture_prompts(monkeypatch)
+    H._generate_concept_banks(
+        None, [{"label": "Present value", "definition": "worth today"}],
+        [], "balanced", modality=modality,
+    )
+    return seen
+
+
+def test_concept_banks_conceptual_prompt_unchanged(monkeypatch):
+    seen = _bank_prompt("conceptual", monkeypatch)
+    assert "Favor conceptual understanding over low-level arithmetic" in seen["system"]
+    assert "SET UP the calculation" not in seen["system"]
+
+
+def test_concept_banks_quantitative_is_explain_the_setup(monkeypatch):
+    seen = _bank_prompt("quantitative", monkeypatch)
+    sys = seen["system"]
+    assert "QUANTITATIVE" in sys
+    assert "SET UP the calculation" in sys
+    assert "no final number is required" in sys
+    assert "NEVER ask the student to 'compute'" in sys
+
+
+# ── Expected-path fill honors modality (so quant scores on the setup) ────────
+
+def _path_prompt(modality, monkeypatch):
+    seen = _capture_prompts(monkeypatch)
+    # call_bedrock is stubbed to return a reply dict; _generate_expected_path returns it.
+    H._generate_expected_path(None, "Set up the PV of a loan.", ["Present value"], modality=modality)
+    return seen
+
+
+def test_expected_path_conceptual_prompt_unchanged(monkeypatch):
+    seen = _path_prompt("conceptual", monkeypatch)
+    assert "expected reasoning path" in seen["system"]
+    assert "quantities/concepts" not in seen["system"]
+
+
+def test_expected_path_quantitative_captures_the_setup(monkeypatch):
+    seen = _path_prompt("quantitative", monkeypatch)
+    sys = seen["system"]
+    assert "expected SETUP" in sys
+    assert "quantities/concepts to name and explain" in sys
+    assert "NOT the arithmetic" in sys
+
+
+# ── Build / Assign request models carry modality ─────────────────────────────
+
+def test_build_and_assign_requests_default_conceptual():
+    assert H.BuildExamRequest().modality == "conceptual"
+    aq = [H.ExamAssignQuestion(q="Set up the PV.")]
+    assert H.AssignExamRequest(title="t", questions=aq).modality == "conceptual"
+    assert H.UpdateAssignmentRequest(title="t", questions=aq).modality == "conceptual"
+
+
+def test_build_request_accepts_quantitative():
+    assert H.BuildExamRequest(modality="quantitative").modality == "quantitative"
