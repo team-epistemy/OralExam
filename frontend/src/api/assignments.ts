@@ -7,6 +7,10 @@ export interface AssignmentSettings {
   time_limit_minutes?: number | null;
   max_attempts?: number | null;
   max_turns?: number | null;
+  // P-Q hint-ladder tuning (quantitative questions): EDS cost per graded hint (0..0.5
+  // fraction) and how many hints the examiner offers. null = the global defaults.
+  hint_penalty?: number | null;
+  max_hint_rungs?: number | null;
 }
 export function updateAssignmentSettings(assignmentId: string, body: AssignmentSettings) {
   return post<{ status: string } & AssignmentSettings>(`/api/assignments/${assignmentId}/settings`, body);

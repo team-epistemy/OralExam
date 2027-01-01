@@ -78,13 +78,26 @@ HINT_EDS_PENALTY = 0.05   # per rung (5 points on the 0-100 scale)
 MAX_HINT_RUNGS = 2        # at most this many graded hints per question
 
 
-def apply_hint_penalty(eds: float, hints_used: int) -> float:
-    """Reduce a question's EDS [0,1] by the (capped) hint penalty, floored at 0."""
+def apply_hint_penalty(eds: float, hints_used: int,
+                       per_rung: float = HINT_EDS_PENALTY,
+                       max_rungs: int = MAX_HINT_RUNGS) -> float:
+    """Reduce a question's EDS [0,1] by the (capped) hint penalty, floored at 0.
+
+    `per_rung` and `max_rungs` default to the global knobs but may be overridden per
+    assignment (the professor's hint-ladder tuning)."""
     try:
         n = max(0, int(hints_used))
     except (TypeError, ValueError):
         n = 0
-    penalty = min(n, MAX_HINT_RUNGS) * HINT_EDS_PENALTY
+    try:
+        cap = max(0, int(max_rungs))
+    except (TypeError, ValueError):
+        cap = MAX_HINT_RUNGS
+    try:
+        rung = max(0.0, float(per_rung))
+    except (TypeError, ValueError):
+        rung = HINT_EDS_PENALTY
+    penalty = min(n, cap) * rung
     return round(max(0.0, float(eds) - penalty), 4)
 
 

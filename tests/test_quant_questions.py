@@ -254,3 +254,26 @@ def test_raw_is_hint_parses_flag():
     assert H._raw_is_hint({"answered": False}) is False
     assert H._raw_is_hint('{"hint": true}') is True
     assert H._raw_is_hint(None) is False
+
+
+# ── Professor knob: hint-ladder tuning (per-assignment config) ────────────────
+
+def test_hint_config_defaults_and_overrides():
+    from backend.constants import HINT_EDS_PENALTY, MAX_HINT_RUNGS
+    assert H._hint_config({}) == (HINT_EDS_PENALTY, MAX_HINT_RUNGS)
+    assert H._hint_config(None) == (HINT_EDS_PENALTY, MAX_HINT_RUNGS)
+    assert H._hint_config({"hint_penalty": 0.1, "max_hint_rungs": 3}) == (0.1, 3)
+    # Bad values fall back to the defaults.
+    assert H._hint_config({"hint_penalty": "x", "max_hint_rungs": "y"}) == (HINT_EDS_PENALTY, MAX_HINT_RUNGS)
+
+
+def test_apply_hint_penalty_respects_overrides():
+    from backend.constants import apply_hint_penalty
+    assert apply_hint_penalty(0.8, 1, per_rung=0.1, max_rungs=2) == 0.70
+    assert apply_hint_penalty(0.8, 5, per_rung=0.1, max_rungs=2) == 0.60   # capped at 2
+
+
+def test_settings_request_accepts_hint_tuning():
+    req = H.AssignmentSettingsRequest(hint_penalty=0.1, max_hint_rungs=3)
+    assert req.hint_penalty == 0.1 and req.max_hint_rungs == 3
+    assert H.AssignmentSettingsRequest().hint_penalty is None  # omitted = unchanged

@@ -65,7 +65,19 @@ export default function CreateAssignment() {
   const difficulty: Difficulty = 'balanced';
   // Question modality (P-Q): conceptual (mechanisms) vs quantitative (set up the
   // calculation + explain, no final number). Quantitative authors fresh with the LLM.
+  // Default remembered per course (localStorage) so a quant-heavy course pre-selects it.
   const [modality, setModality] = useState<QuestionModality>('conceptual');
+  const pickModality = (m: QuestionModality) => {
+    setModality(m);
+    if (courseId) { try { localStorage.setItem(`epistemy_modality_${courseId}`, m); } catch { /* ignore */ } }
+  };
+  useEffect(() => {
+    if (!courseId) return;
+    try {
+      const saved = localStorage.getItem(`epistemy_modality_${courseId}`);
+      if (saved === 'conceptual' || saved === 'quantitative') setModality(saved);
+    } catch { /* ignore */ }
+  }, [courseId]);
   const [assignmentType, setAssignmentType] = useState<AssignmentType>('assignment');
   // Topics (concept-graph labels) this assignment draws from. Empty = whole
   // course (all topics). This is the ONLY scoping control — class sessions/weeks
@@ -821,7 +833,7 @@ export default function CreateAssignment() {
               <button
                 key={val}
                 type="button"
-                onClick={() => setModality(val)}
+                onClick={() => pickModality(val)}
                 className={`rounded-lg border px-3 py-2 text-left transition-colors ${
                   modality === val ? 'border-navy bg-parchment ring-1 ring-navy' : 'border-border hover:bg-parchment'
                 }`}

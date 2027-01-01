@@ -30,7 +30,7 @@ from backend.constants import (
     MAX_CHUNKS_FOR_GRAPH, MAX_CHUNKS_FOR_GENERATION,
     MAX_QUESTION_COUNT, MAX_ANSWER_LENGTH, LLM_MAX_TOKENS_GENERATION,
     LLM_MAX_TOKENS_EVALUATION, LLM_MAX_TOKENS_GRAPH,
-    compute_eds, apply_hint_penalty, MAX_HINT_RUNGS,
+    compute_eds, apply_hint_penalty, HINT_EDS_PENALTY, MAX_HINT_RUNGS,
     DEFAULT_MAX_ATTEMPTS, MAX_ATTEMPTS_LIMIT, DEFAULT_MAX_TURNS, MAX_TURNS_LIMIT,
     MIN_MATERIAL_WEEK, MAX_MATERIAL_WEEK,
     DEMO_LINK_DEFAULT_DAYS, DEMO_LINK_MAX_DAYS,
@@ -3704,6 +3704,22 @@ def effective_max_turns(config) -> int:
     return DEFAULT_MAX_TURNS
 
 
+def _hint_config(config) -> tuple:
+    """(per-rung EDS penalty, max hint rungs) for an assignment — the professor's
+    hint-ladder tuning from config, falling back to the global knobs."""
+    cfg = config if isinstance(config, dict) else {}
+    pen, rung = cfg.get("hint_penalty"), cfg.get("max_hint_rungs")
+    try:
+        pen = float(pen) if pen is not None else HINT_EDS_PENALTY
+    except (TypeError, ValueError):
+        pen = HINT_EDS_PENALTY
+    try:
+        rung = int(rung) if rung is not None else MAX_HINT_RUNGS
+    except (TypeError, ValueError):
+        rung = MAX_HINT_RUNGS
+    return pen, rung
+
+
 def turn_budget(expected_path, difficulty_level, assignment_max: int) -> int:
     """Per-question follow-up budget (P-Q-2): turn depth should scale with how much
     there is to probe, not be a flat per-assignment cap.
@@ -4446,6 +4462,12 @@ def _query_exam_results(repo, assignment_id: str, student_id: str,
             (session_id,),
         )
         rows = cur.fetchall()
+        # The assignment's hint-ladder tuning (P-Q), for the per-question hint penalty.
+        cur.execute("SELECT config FROM assignment WHERE assignment_id = %s::uuid", (assignment_id,))
+        _crow = cur.fetchone()
+    _a_config = (_crow[0] if _crow and isinstance(_crow[0], dict)
+                 else (_json.loads(_crow[0]) if _crow and _crow[0] else {}))
+    _hint_pen, _hint_rungs = _hint_config(_a_config)
     # Group a question's probe turns into ONE result. The old code emitted a row per
     # turn, so a multi-turn question appeared several times (same prompt, duplicate
     # React keys) and the overall EDS averaged per-TURN cumulative scores — diluted by
@@ -4474,8 +4496,10 @@ def _query_exam_results(repo, assignment_id: str, student_id: str,
         # question's sub-turns, so the max is the final.
         basis = [t for t in turns if not _replaced(t)] or turns
         eds = max((float(t[3] or 0) for t in basis), default=0.0)
-        # Hint-ladder penalty (P-Q): each graded hint on this question costs a little EDS.
-        eds = apply_hint_penalty(eds, sum(1 for t in basis if _raw_is_hint(t[4])))
+        # Hint-ladder penalty (P-Q): each graded hint on this question costs a little EDS
+        # (the professor's per-assignment tuning, else the global defaults).
+        eds = apply_hint_penalty(eds, sum(1 for t in basis if _raw_is_hint(t[4])),
+                                 per_rung=_hint_pen, max_rungs=_hint_rungs)
         comp = next((t[5] for t in reversed(turns) if isinstance(t[5], dict)), None)
         feedback = next((fb for t in reversed(turns) if (fb := _extract_feedback(t[4]))), "")
         student_answers = [t[2] for t in turns if (t[2] or "").strip()]
@@ -6554,6 +6578,11 @@ class AssignmentSettingsRequest(BaseModel):
     max_attempts: Optional[int] = Field(default=None, ge=1, le=MAX_ATTEMPTS_LIMIT)
     # Answers per question (opening answer + follow-ups); null clears → DEFAULT_MAX_TURNS.
     max_turns: Optional[int] = Field(default=None, ge=1, le=MAX_TURNS_LIMIT)
+    # Hint-ladder tuning (P-Q): EDS cost per graded hint and how many hints the examiner
+    # offers on a quantitative question. null clears → the global defaults
+    # (HINT_EDS_PENALTY / MAX_HINT_RUNGS). hint_penalty is a 0..1 EDS fraction.
+    hint_penalty: Optional[float] = Field(default=None, ge=0.0, le=0.5)
+    max_hint_rungs: Optional[int] = Field(default=None, ge=0, le=5)
 
 
 class IntegrityEventRequest(BaseModel):
@@ -6850,6 +6879,16 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     elif "max_turns" in req.model_fields_set:
                         config.pop("max_turns", None)
 
+                    # Hint-ladder tuning (P-Q): set/clear like max_turns.
+                    if req.hint_penalty is not None:
+                        config["hint_penalty"] = req.hint_penalty
+                    elif "hint_penalty" in req.model_fields_set:
+                        config.pop("hint_penalty", None)
+                    if req.max_hint_rungs is not None:
+                        config["max_hint_rungs"] = req.max_hint_rungs
+                    elif "max_hint_rungs" in req.model_fields_set:
+                        config.pop("max_hint_rungs", None)
+
                     # Parse / clear the deadline. "" or null clears it.
                     set_deadline = "deadline_at" in req.model_fields_set
                     deadline_val = None
@@ -6876,7 +6915,9 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         "deadline_at": deadline_val.isoformat() if deadline_val else None,
                         "time_limit_minutes": config.get("time_limit_minutes"),
                         "max_attempts": config.get("max_attempts"),
-                        "max_turns": config.get("max_turns")}
+                        "max_turns": config.get("max_turns"),
+                        "hint_penalty": config.get("hint_penalty"),
+                        "max_hint_rungs": config.get("max_hint_rungs")}
             finally:
                 _release_repo(d, repo)
         return _guard(deps, _do)
@@ -7948,8 +7989,9 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     stalled = (
                         not h_answered and not move_on
                         and _nonanswer_streak(repo, session_id, question_id, actual_turn_id) >= 1)
+                    _, _hint_rungs = _hint_config(a_config)
                     give_hint = (q_modality == "quantitative" and stalled
-                                 and _count_hints(repo, session_id, question_index) < MAX_HINT_RUNGS)
+                                 and _count_hints(repo, session_id, question_index) < _hint_rungs)
                     h_offer_move_on = stalled and not give_hint
 
                     # Preliminary evaluation row; EDS score filled in by the async worker.
@@ -8308,9 +8350,20 @@ def _register_delivery(app: FastAPI, deps) -> None:
                            ORDER BY st.turn_index, e.eds_score DESC""",
                         (session_id,))
                     comps = {r[0]: (r[1] if isinstance(r[1], dict) else None) for r in cur.fetchall()}
+                    # The assignment's hint-ladder tuning (P-Q) for the penalty.
+                    cur.execute(
+                        """SELECT a.config FROM assignment a
+                           JOIN exam_session es ON es.assignment_id = a.assignment_id
+                           WHERE es.session_id = %s::uuid""",
+                        (session_id,))
+                    _crow = cur.fetchone()
+                _a_config = (_crow[0] if _crow and isinstance(_crow[0], dict)
+                             else (_json.loads(_crow[0]) if _crow and _crow[0] else {}))
+                _hint_pen, _hint_rungs = _hint_config(_a_config)
                 # Apply the hint-ladder penalty so the live gauge matches the final score.
                 questions = [{"question_index": r[0],
-                              "eds": apply_hint_penalty(float(r[1] or 0), r[3] if len(r) > 3 else 0),
+                              "eds": apply_hint_penalty(float(r[1] or 0), r[3] if len(r) > 3 else 0,
+                                                        per_rung=_hint_pen, max_rungs=_hint_rungs),
                               "pending": bool(r[2]), "components": comps.get(r[0])}
                              for r in rows]
                 return {"questions": questions}
