@@ -78,7 +78,7 @@ def test_store_expected_path_skips_the_write_when_generation_is_empty(monkeypatc
 def test_fill_bg_continues_after_one_question_fails(monkeypatch):
     calls = []
 
-    def flaky(settings, text, concepts):
+    def flaky(settings, text, concepts, modality="conceptual"):
         calls.append(text)
         if text == "boom":
             raise RuntimeError("model said no")
@@ -99,6 +99,26 @@ def test_fill_bg_continues_after_one_question_fails(monkeypatch):
     assert conn.closed is True
     # set_config + the two successful UPDATEs
     assert sum(1 for sql, _ in conn.log if sql.startswith("UPDATE question")) == 2
+
+
+def test_fill_bg_passes_modality_through(monkeypatch):
+    """P-Q: a 4-tuple item carries modality into path generation; a 3-tuple defaults
+    to conceptual (backward compatible)."""
+    seen = []
+
+    def gen(settings, text, concepts, modality="conceptual"):
+        seen.append((text, modality))
+        return {"nodes": [{"label": "n"}], "edges": []}
+
+    conn = FakeConn()
+    monkeypatch.setattr(http_app, "_generate_expected_path", gen)
+    monkeypatch.setattr(http_app.factory, "db_connection", lambda s: conn)
+    http_app._fill_expected_paths_bg(object(), "org-1", [
+        ("a" * 36, "conceptual-q", ["c"]),                # 3-tuple → conceptual
+        ("b" * 36, "quant-q", ["c"], "quantitative"),     # 4-tuple → quantitative
+    ])
+    assert ("conceptual-q", "conceptual") in seen
+    assert ("quant-q", "quantitative") in seen
 
 
 def test_fill_bg_always_releases_the_inflight_ids(monkeypatch):
@@ -215,7 +235,9 @@ def test_prefill_queues_only_questions_missing_a_path(monkeypatch):
 
     class Cur(FakeCursor):
         def fetchall(self):
-            return [("b" * 36,)]        # only the second question lacks a path
+            # (question_id, difficulty) — only the second question lacks a path;
+            # its difficulty carries the quantitative modality.
+            return [("b" * 36, {"level": "balanced", "modality": "quantitative"})]
 
     conn = FakeConn()
     conn.cursor = lambda: Cur(conn.log)
@@ -223,7 +245,8 @@ def test_prefill_queues_only_questions_missing_a_path(monkeypatch):
     qrows = [("a" * 36, "q one", ["c1"], 0), ("b" * 36, "q two", ["c2"], 1)]
 
     http_app._prefill_session_paths(repo, object(), "org-1", qrows)
-    assert queued == [("b" * 36, "q two", ["c2"])]
+    # The queued item carries the modality read from the question's difficulty.
+    assert queued == [("b" * 36, "q two", ["c2"], "quantitative")]
 
 
 def test_prefill_is_silent_on_an_unmigrated_db(monkeypatch):

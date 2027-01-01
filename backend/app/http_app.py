@@ -30,7 +30,7 @@ from backend.constants import (
     MAX_CHUNKS_FOR_GRAPH, MAX_CHUNKS_FOR_GENERATION,
     MAX_QUESTION_COUNT, MAX_ANSWER_LENGTH, LLM_MAX_TOKENS_GENERATION,
     LLM_MAX_TOKENS_EVALUATION, LLM_MAX_TOKENS_GRAPH,
-    compute_eds,
+    compute_eds, apply_hint_penalty, HINT_EDS_PENALTY, MAX_HINT_RUNGS,
     DEFAULT_MAX_ATTEMPTS, MAX_ATTEMPTS_LIMIT, DEFAULT_MAX_TURNS, MAX_TURNS_LIMIT,
     MIN_MATERIAL_WEEK, MAX_MATERIAL_WEEK,
     DEMO_LINK_DEFAULT_DAYS, DEMO_LINK_MAX_DAYS,
@@ -448,6 +448,37 @@ def _nonanswer_streak(repo, session_id, question_id, exclude_turn_id) -> int:
     return streak
 
 
+def _count_hints(repo, session_id, question_index) -> int:
+    """Graded hints already given on this question (P-Q hint ladder). Counts turns
+    whose evaluation is flagged `hint` — used to cap the ladder and, at scoring time,
+    to apply the EDS penalty."""
+    try:
+        with repo.conn.cursor() as cur:
+            cur.execute(
+                """SELECT COUNT(*) FROM session_turn st
+                   JOIN evaluation e ON e.turn_id = st.turn_id
+                   WHERE st.session_id = %s::uuid AND st.turn_index = %s
+                         AND NOT COALESCE(st.replaced, false)
+                         AND COALESCE((e.raw_llm_output->>'hint')::boolean, false)""",
+                (session_id, question_index),
+            )
+            row = cur.fetchone()
+        return int(row[0]) if row else 0
+    except Exception:
+        repo.conn.rollback()
+        return 0
+
+
+def _raw_is_hint(raw) -> bool:
+    """True if a turn's raw_llm_output marks it as a graded hint (P-Q hint ladder)."""
+    import json as _json
+    try:
+        r = raw if isinstance(raw, dict) else (_json.loads(raw) if raw else {})
+        return bool(r.get("hint")) if isinstance(r, dict) else False
+    except Exception:
+        return False
+
+
 # Spoken-clarification prompt: when a student asks the examiner to clarify/rephrase
 # the question (rather than answering it), produce a helpful conversational reply.
 # Per product decision, it MAY include an illustrative example/analogy — but must
@@ -840,21 +871,43 @@ def _probe_target(expected_path: dict, seen_nodes: set, seen_edges: set) -> str:
     return ""
 
 
-def _generate_expected_path(settings, question_text: str, concept_labels: list) -> dict:
-    """Generate expected reasoning path for a question (used for backfill/lazy generation)."""
+def _generate_expected_path(settings, question_text: str, concept_labels: list,
+                            modality: str = "conceptual") -> dict:
+    """Generate expected reasoning path for a question (used for backfill/lazy generation).
+
+    `modality` (P-Q): for a "quantitative" question the nodes are the quantities/concepts
+    the SETUP must name and explain, and the edges are the relationships/steps linking
+    them — not a causal mechanism. Same {nodes, edges, extensions} shape, so EDS is
+    unchanged (0.4·node + 0.6·edge; arithmetic has no term).
+    """
     import json as _json
-    system_prompt = (
-        "You are building the expected reasoning path for an oral exam question. "
-        "Given the question and related concepts, produce the CORE causal chain a "
-        "strong student should demonstrate. Keep it TIGHT — at most 5 nodes and at "
-        "most 5 edges, only the concepts and links this specific question needs "
-        "(a single oral answer can't cover more). Keep definitions and explanations "
-        "to one short sentence each.\n\n"
-        "Return ONLY valid JSON, no prose:\n"
-        '{"nodes": [{"label": "...", "definition": "1-sentence def"}], '
-        '"edges": [{"src": "concept_A", "dst": "concept_B", "link_type": "CAUSES|ENABLES|PREVENTS|INCREASES|DECREASES", "explanation": "the mechanism"}], '
-        '"extensions": [{"label": "...", "connection": "how this goes beyond the base path"}]}'
-    )
+    if modality == "quantitative":
+        system_prompt = (
+            "You are building the expected SETUP for a quantitative oral exam question. "
+            "Given the question and related concepts, produce the CORE setup a strong "
+            "student should articulate — the quantities/concepts to name and explain, and "
+            "the relationships/steps linking them. Keep it TIGHT — at most 5 nodes and at "
+            "most 5 edges (a single oral answer can't cover more). It is about the SETUP "
+            "and reasoning, NOT the arithmetic: never include computing a final number. "
+            "Keep definitions and explanations to one short sentence each.\n\n"
+            "Return ONLY valid JSON, no prose:\n"
+            '{"nodes": [{"label": "quantity or concept", "definition": "1-sentence meaning"}], '
+            '"edges": [{"src": "concept_A", "dst": "concept_B", "link_type": "CAUSES|ENABLES|PREVENTS|INCREASES|DECREASES", "explanation": "the relationship or step"}], '
+            '"extensions": [{"label": "...", "connection": "how this goes beyond the base setup"}]}'
+        )
+    else:
+        system_prompt = (
+            "You are building the expected reasoning path for an oral exam question. "
+            "Given the question and related concepts, produce the CORE causal chain a "
+            "strong student should demonstrate. Keep it TIGHT — at most 5 nodes and at "
+            "most 5 edges, only the concepts and links this specific question needs "
+            "(a single oral answer can't cover more). Keep definitions and explanations "
+            "to one short sentence each.\n\n"
+            "Return ONLY valid JSON, no prose:\n"
+            '{"nodes": [{"label": "...", "definition": "1-sentence def"}], '
+            '"edges": [{"src": "concept_A", "dst": "concept_B", "link_type": "CAUSES|ENABLES|PREVENTS|INCREASES|DECREASES", "explanation": "the mechanism"}], '
+            '"extensions": [{"label": "...", "connection": "how this goes beyond the base path"}]}'
+        )
     user_msg = (
         f"Question: {question_text}\n"
         f"Related concepts: {', '.join(concept_labels)}\n\n"
@@ -904,10 +957,16 @@ def _timed(step: str, **fields):
                     int((time.monotonic() - start) * 1000), extra)
 
 
-def _store_expected_path(conn, settings, qid: str, text: str, concepts: list) -> None:
-    """Generate one question's expected path and commit it."""
+def _store_expected_path(conn, settings, qid: str, text: str, concepts: list,
+                         modality: str = "conceptual") -> None:
+    """Generate one question's expected path and commit it.
+
+    `modality` (P-Q) picks the path style: "quantitative" produces set-up-and-explain
+    nodes/edges; "conceptual" (default) a causal chain. The caller resolves it from the
+    question's difficulty JSONB (the fill callers already read the question rows).
+    """
     import json as _json
-    path = _generate_expected_path(settings, text, concepts)
+    path = _generate_expected_path(settings, text, concepts, modality=modality)
     if not path.get("nodes"):
         logger.warning("expected_path came back empty for question %s — EDS degrades "
                        "to the no-path Socratic rubric", qid[:8])
@@ -932,9 +991,11 @@ def _fill_expected_paths_bg(settings, org_id: str, items: list) -> None:
         with conn.cursor() as cur:
             cur.execute("SELECT set_config('app.org_id', %s, false)", (org_id,))
         conn.commit()
-        for qid, text, concepts in items:
+        for item in items:
+            qid, text, concepts = item[0], item[1], item[2]
+            modality = item[3] if len(item) > 3 else "conceptual"
             try:
-                _store_expected_path(conn, settings, qid, text, concepts)
+                _store_expected_path(conn, settings, qid, text, concepts, modality)
             except Exception as exc:  # noqa: BLE001 - one question isn't the batch
                 logger.warning("expected_path failed for question %s: %s", qid[:8], exc)
                 conn.rollback()
@@ -972,21 +1033,26 @@ def _prefill_session_paths(repo, settings, org_id: str, qrows: list) -> None:
         ids = [str(qr[0]) for qr in qrows]
         if not ids:
             return
+        import json as _json
         with repo.conn.cursor() as cur:
             cur.execute(
-                """SELECT question_id FROM question
+                """SELECT question_id, difficulty FROM question
                    WHERE question_id = ANY(%s::uuid[])
                      AND (expected_path IS NULL
                           OR expected_path->'nodes' IS NULL
                           OR jsonb_array_length(expected_path->'nodes') = 0)""",
                 (ids,),
             )
-            missing = {str(r[0]) for r in cur.fetchall()}
+            # {qid: modality} — quant questions need a set-up-and-explain path.
+            missing = {}
+            for r in cur.fetchall():
+                diff = r[1] if isinstance(r[1], dict) else (_json.loads(r[1]) if r[1] else {})
+                missing[str(r[0])] = (diff or {}).get("modality", "conceptual")
     except Exception as exc:  # noqa: BLE001 - un-migrated DB: nothing to prefill
         repo.conn.rollback()
         logger.info("expected_path prefill skipped: %s", exc)
         return
-    items = [(str(qr[0]), qr[1], qr[2] if isinstance(qr[2], list) else [])
+    items = [(str(qr[0]), qr[1], qr[2] if isinstance(qr[2], list) else [], missing[str(qr[0])])
              for qr in qrows if str(qr[0]) in missing]
     if items:
         logger.info("Prefilling %d expected paths at session start", len(items))
@@ -3638,6 +3704,53 @@ def effective_max_turns(config) -> int:
     return DEFAULT_MAX_TURNS
 
 
+def _hint_config(config) -> tuple:
+    """(per-rung EDS penalty, max hint rungs) for an assignment — the professor's
+    hint-ladder tuning from config, falling back to the global knobs."""
+    cfg = config if isinstance(config, dict) else {}
+    pen, rung = cfg.get("hint_penalty"), cfg.get("max_hint_rungs")
+    try:
+        pen = float(pen) if pen is not None else HINT_EDS_PENALTY
+    except (TypeError, ValueError):
+        pen = HINT_EDS_PENALTY
+    try:
+        rung = int(rung) if rung is not None else MAX_HINT_RUNGS
+    except (TypeError, ValueError):
+        rung = MAX_HINT_RUNGS
+    return pen, rung
+
+
+def turn_budget(expected_path, difficulty_level, assignment_max: int) -> int:
+    """Per-question follow-up budget (P-Q-2): turn depth should scale with how much
+    there is to probe, not be a flat per-assignment cap.
+
+    Driven by the number of causal LINKS (edges) in the question's expected_path —
+    edges are the "why" chains worth following up on; a question with many concepts but
+    no links is still shallow. ``budget = 1 + edges`` (+1 for a ``deep`` question),
+    clamped to ``[1, assignment_max]`` so the professor's max is always the outer cap.
+
+    Two guards:
+    - A path that hasn't been authored yet (no nodes) returns ``assignment_max`` — we
+      must not under-probe a question just because its expected_path hasn't filled.
+    - A real focused question (nodes but 0 edges) returns 1 — ask once, no follow-up.
+
+    This is a ceiling: coverage/adequacy still ends a question earlier.
+    """
+    try:
+        cap = max(1, int(assignment_max))
+    except (TypeError, ValueError):
+        cap = DEFAULT_MAX_TURNS
+    ep = expected_path if isinstance(expected_path, dict) else {}
+    nodes = ep.get("nodes") or []
+    edges = ep.get("edges") or []
+    if not nodes:
+        return cap  # unauthored path — fall back to the assignment max, never under-probe
+    base = 1 + len(edges)
+    if difficulty_level == "deep":
+        base += 1
+    return max(1, min(base, cap))
+
+
 def latest_session_per_student(rows: list) -> list:
     """Assignments/exams: one roster row per student — their most recent completed
     attempt (a retake replaces the earlier score), else their most recent session
@@ -4349,6 +4462,12 @@ def _query_exam_results(repo, assignment_id: str, student_id: str,
             (session_id,),
         )
         rows = cur.fetchall()
+        # The assignment's hint-ladder tuning (P-Q), for the per-question hint penalty.
+        cur.execute("SELECT config FROM assignment WHERE assignment_id = %s::uuid", (assignment_id,))
+        _crow = cur.fetchone()
+    _a_config = (_crow[0] if _crow and isinstance(_crow[0], dict)
+                 else (_json.loads(_crow[0]) if _crow and _crow[0] else {}))
+    _hint_pen, _hint_rungs = _hint_config(_a_config)
     # Group a question's probe turns into ONE result. The old code emitted a row per
     # turn, so a multi-turn question appeared several times (same prompt, duplicate
     # React keys) and the overall EDS averaged per-TURN cumulative scores — diluted by
@@ -4377,6 +4496,10 @@ def _query_exam_results(repo, assignment_id: str, student_id: str,
         # question's sub-turns, so the max is the final.
         basis = [t for t in turns if not _replaced(t)] or turns
         eds = max((float(t[3] or 0) for t in basis), default=0.0)
+        # Hint-ladder penalty (P-Q): each graded hint on this question costs a little EDS
+        # (the professor's per-assignment tuning, else the global defaults).
+        eds = apply_hint_penalty(eds, sum(1 for t in basis if _raw_is_hint(t[4])),
+                                 per_rung=_hint_pen, max_rungs=_hint_rungs)
         comp = next((t[5] for t in reversed(turns) if isinstance(t[5], dict)), None)
         feedback = next((fb for t in reversed(turns) if (fb := _extract_feedback(t[4]))), "")
         student_answers = [t[2] for t in turns if (t[2] or "").strip()]
@@ -4828,7 +4951,8 @@ def _query_graph_version(repo, org_id: str, course_id: str) -> dict:
 
 
 
-def _generate_concept_banks(settings, concepts: list, relations: list, difficulty: str) -> dict:
+def _generate_concept_banks(settings, concepts: list, relations: list, difficulty: str,
+                            modality: str = "conceptual") -> dict:
     """Generate a FRESH per-concept oral-exam question bank with the LLM at
     assignment-creation time, grounded in the course's concept graph.
 
@@ -4837,6 +4961,10 @@ def _generate_concept_banks(settings, concepts: list, relations: list, difficult
     so each assignment gets different questions. Falls back to each concept's
     stored/extracted bank (and ultimately the generic templates) only when
     generation fails or omits a concept — never silently returns nothing.
+
+    `modality` (P-Q): "conceptual" (default) writes mechanism questions; "quantitative"
+    writes explain-the-setup questions — the student sets up a calculation and explains
+    each term, and is never asked to compute a final number.
     """
     labels = [c.get("label", "") for c in concepts if c.get("label")]
     if not labels:
@@ -4849,24 +4977,47 @@ def _generate_concept_banks(settings, concepts: list, relations: list, difficult
     rel_lines = "\n".join(
         f"- {r.get('src')} {r.get('edge_type') or r.get('link_type') or 'RELATED_TO'} {r.get('dst')}"
         for r in (relations or []) if r.get("src") and r.get("dst"))
-    system_prompt = (
-        "You are writing questions for a university ORAL exam, grounded ONLY in the "
-        f"provided concept graph. For EACH concept listed, write exactly 2 questions emphasising {focus}: "
-        "the FIRST a single short sentence (max ~20 words) that probes understanding, with no "
-        "preamble or restating the concept name; the SECOND a CASE-BASED question that opens "
-        "with a brief one-sentence mini-case (a realistic scenario) and then asks the student "
-        "to apply the concept to it. "
-        "Both are open-ended (never yes/no), specific to the named concept, answerable from the "
-        "course concepts and their relationships, and phrased the way an examiner would speak "
-        "them aloud. Each question is self-contained — it carries its own context and NEVER "
-        "references the material's structure or location ('in Module 4', 'the reading', 'the "
-        "slides') and NEVER asks the student to 'list' a fixed number of items. Favor conceptual "
-        "understanding over low-level arithmetic. Do NOT invent facts beyond the graph, and do "
-        "NOT use a generic template. "
-        "Return ONLY valid JSON, no prose, no markdown fences: "
-        '{"banks": [{"label": "<exact concept label>", '
-        '"questions": ["<short probe>", "Mini-case: <one-sentence scenario>. <question applying the concept>"]}]}'
-    )
+    if modality == "quantitative":
+        system_prompt = (
+            "You are writing QUANTITATIVE questions for a university ORAL exam, grounded "
+            "ONLY in the provided concept graph. In quantitative subjects the mathematics "
+            "IS the concept, but an oral exam tests the reasoning, not the arithmetic. "
+            f"For EACH concept listed, write exactly 2 questions emphasising {focus}: "
+            "the FIRST a single short sentence (max ~25 words) grounded in a concrete problem "
+            "with specific numbers that asks the student to SET UP the calculation and EXPLAIN "
+            "why each term is there; the SECOND a CASE-BASED question that opens with a brief "
+            "one-sentence mini-case (a realistic scenario with numbers) and asks the student to "
+            "set up and explain the approach. "
+            "NEVER ask the student to 'compute', 'calculate', or give a final numeric answer — "
+            "each question must make clear that no final number is required. Both are open-ended "
+            "(never yes/no), specific to the named concept, answerable from the course concepts "
+            "and their relationships, and phrased the way an examiner would speak them aloud. Each "
+            "question is self-contained — it NEVER references the material's structure or location "
+            "('in Module 4', 'the slides') and NEVER asks the student to 'list' a fixed number of "
+            "items. Do NOT invent facts beyond the graph, and do NOT use a generic template. "
+            "Return ONLY valid JSON, no prose, no markdown fences: "
+            '{"banks": [{"label": "<exact concept label>", '
+            '"questions": ["<short set-up-and-explain probe>", "Mini-case: <one-sentence scenario with numbers>. <set-up-and-explain question>"]}]}'
+        )
+    else:
+        system_prompt = (
+            "You are writing questions for a university ORAL exam, grounded ONLY in the "
+            f"provided concept graph. For EACH concept listed, write exactly 2 questions emphasising {focus}: "
+            "the FIRST a single short sentence (max ~20 words) that probes understanding, with no "
+            "preamble or restating the concept name; the SECOND a CASE-BASED question that opens "
+            "with a brief one-sentence mini-case (a realistic scenario) and then asks the student "
+            "to apply the concept to it. "
+            "Both are open-ended (never yes/no), specific to the named concept, answerable from the "
+            "course concepts and their relationships, and phrased the way an examiner would speak "
+            "them aloud. Each question is self-contained — it carries its own context and NEVER "
+            "references the material's structure or location ('in Module 4', 'the reading', 'the "
+            "slides') and NEVER asks the student to 'list' a fixed number of items. Favor conceptual "
+            "understanding over low-level arithmetic. Do NOT invent facts beyond the graph, and do "
+            "NOT use a generic template. "
+            "Return ONLY valid JSON, no prose, no markdown fences: "
+            '{"banks": [{"label": "<exact concept label>", '
+            '"questions": ["<short probe>", "Mini-case: <one-sentence scenario>. <question applying the concept>"]}]}'
+        )
     user = (f"Difficulty focus: {focus}\n\n"
             f"Concepts:\n{concept_lines}\n\n"
             f"Relationships:\n{rel_lines or '(none provided)'}")
@@ -4902,6 +5053,10 @@ class GenerateQuestionsRequest(BaseModel):
     count: int = Field(default=DEFAULT_GENERATE_COUNT, ge=1, le=MAX_QUESTION_COUNT)
     difficulty: str = Field(default="balanced", pattern=r"^(recall|balanced|deep)$")
     domain: str = Field(default="general", min_length=1, max_length=200)
+    # Question modality (P-Q-1): "conceptual" (default) asks for mechanisms; "quantitative"
+    # asks the student to SET UP a calculation and EXPLAIN the reasoning — never to compute
+    # a number. Scored by the same EDS (0.4·concepts + 0.6·links); arithmetic has no term.
+    modality: str = Field(default="conceptual", pattern=r"^(conceptual|quantitative)$")
 
 
 class BuildExamRequest(BaseModel):
@@ -4910,6 +5065,10 @@ class BuildExamRequest(BaseModel):
     q_count: int = Field(default=DEFAULT_EXAM_QUESTION_COUNT, ge=1, le=MAX_QUESTION_COUNT)
     exam_len: int = Field(default=DEFAULT_EXAM_MINUTES, ge=MIN_EXAM_MINUTES, le=MAX_EXAM_MINUTES)
     difficulty: str = Field(default="balanced", pattern=r"^(recall|balanced|deep)$")
+    # P-Q: "conceptual" (default) builds mechanism questions; "quantitative" authors
+    # explain-the-setup questions (set up the calculation, explain each term, no final
+    # number). Quantitative always authors fresh (stored banks are conceptual).
+    modality: str = Field(default="conceptual", pattern=r"^(conceptual|quantitative)$")
 
 
 class ExamAssignQuestion(BaseModel):
@@ -4934,6 +5093,9 @@ class AssignExamRequest(BaseModel):
     title: str = Field(min_length=1, max_length=300)
     questions: List[ExamAssignQuestion]
     difficulty: str = Field(default="balanced", pattern=r"^(recall|balanced|deep)$")
+    # P-Q: recorded on each saved question (in difficulty JSONB) so the exam path and
+    # the expected_path fill know to treat it as a set-up-and-explain quantitative item.
+    modality: str = Field(default="conceptual", pattern=r"^(conceptual|quantitative)$")
     duration_minutes: Optional[int] = None
     # Optional per-answer time limit (seconds). None = no per-answer limit (default);
     # the whole-exam duration_minutes still applies. Lockdown deterrent: leaves no
@@ -4964,6 +5126,9 @@ class UpdateAssignmentRequest(BaseModel):
     title: str = Field(min_length=1, max_length=300)
     questions: List[ExamAssignQuestion]
     difficulty: str = Field(default="balanced", pattern=r"^(recall|balanced|deep)$")
+    # P-Q: recorded on each saved question (in difficulty JSONB) so the exam path and
+    # the expected_path fill know to treat it as a set-up-and-explain quantitative item.
+    modality: str = Field(default="conceptual", pattern=r"^(conceptual|quantitative)$")
     duration_minutes: Optional[int] = None
     # Optional per-answer time limit (seconds). None = no per-answer limit (default);
     # the whole-exam duration_minutes still applies. Lockdown deterrent: leaves no
@@ -4976,9 +5141,15 @@ class UpdateAssignmentRequest(BaseModel):
 
 
 def _build_question_dicts(settings, *, concepts, chunks, difficulty, domain, count,
-                          chunk_ids=None):
+                          chunk_ids=None, modality="conceptual"):
     """Author `count` oral-exam questions for the given concepts + chunks via
     Bedrock and parse them into question dicts — NO DB writes.
+
+    `modality` (P-Q-1): "conceptual" (default) probes causal mechanisms; "quantitative"
+    asks the student to SET UP a calculation and EXPLAIN the reasoning — never to compute
+    a final number — with an expected_path whose nodes are the quantities/concepts in the
+    setup and whose edges are the relationships/steps linking them. Both are scored by the
+    same EDS (0.4·node + 0.6·edge), so arithmetic never enters the score.
 
     Used by the professor `generate_questions` materials-task endpoint. NOTE: the
     assignment flow students actually take does NOT use this — build_exam assembles
@@ -5033,23 +5204,45 @@ def _build_question_dicts(settings, *, concepts, chunks, difficulty, domain, cou
         ),
     }.get(difficulty, "Generate questions that mix recall with causal reasoning.")
 
-    system_prompt = (
-        "You are an expert Socratic oral examiner designing assessment questions "
-        "for university-level courses. Your questions must probe EPISTEMIC DEPTH — "
-        "they test whether a student truly understands causal mechanisms, not just "
-        "whether they can parrot definitions.\n\n"
-        "Design principles:\n"
-        "- Prefer 'explain why' and 'trace how' over 'define' or 'list'\n"
-        "- Questions should require articulating causal chains and mechanisms\n"
-        "- Each question should be standalone and clearly worded\n"
-        "- Questions should be answerable from the provided source material\n"
-        "- Frame questions as an oral examiner would ask them — direct, probing, "
-        "concise (1-2 sentences)\n"
-        "- Never ask trivial yes/no questions\n"
-        "- Target specific concept clusters from the knowledge graph\n\n"
-        f"Difficulty focus: {difficulty_guidance}\n\n"
-        "Return ONLY valid JSON. No markdown fences, no prose outside the JSON."
-    )
+    is_quant = modality == "quantitative"
+
+    if is_quant:
+        system_prompt = (
+            "You are an expert oral examiner designing QUANTITATIVE assessment questions "
+            "for university-level courses. In quantitative subjects the mathematics IS the "
+            "concept, but an oral exam must test the reasoning, not the arithmetic.\n\n"
+            "Design principles:\n"
+            "- Ask the student to SET UP the calculation and EXPLAIN why each term is "
+            "there — NEVER ask them to 'compute', 'calculate', or give a final numeric "
+            "answer\n"
+            "- Ground each question in a concrete problem with specific numbers, so the "
+            "student commits to a real setup rather than hand-waving\n"
+            "- State explicitly that no final number is required\n"
+            "- Each question should be standalone, clearly worded, and answerable from "
+            "the provided source material\n"
+            "- Frame questions as an oral examiner would ask them — direct, probing, "
+            "concise (1-2 sentences)\n\n"
+            f"Difficulty focus: {difficulty_guidance}\n\n"
+            "Return ONLY valid JSON. No markdown fences, no prose outside the JSON."
+        )
+    else:
+        system_prompt = (
+            "You are an expert Socratic oral examiner designing assessment questions "
+            "for university-level courses. Your questions must probe EPISTEMIC DEPTH — "
+            "they test whether a student truly understands causal mechanisms, not just "
+            "whether they can parrot definitions.\n\n"
+            "Design principles:\n"
+            "- Prefer 'explain why' and 'trace how' over 'define' or 'list'\n"
+            "- Questions should require articulating causal chains and mechanisms\n"
+            "- Each question should be standalone and clearly worded\n"
+            "- Questions should be answerable from the provided source material\n"
+            "- Frame questions as an oral examiner would ask them — direct, probing, "
+            "concise (1-2 sentences)\n"
+            "- Never ask trivial yes/no questions\n"
+            "- Target specific concept clusters from the knowledge graph\n\n"
+            f"Difficulty focus: {difficulty_guidance}\n\n"
+            "Return ONLY valid JSON. No markdown fences, no prose outside the JSON."
+        )
 
     user_prompt = (
         f"Domain: {domain}\n"
@@ -5063,26 +5256,54 @@ def _build_question_dicts(settings, *, concepts, chunks, difficulty, domain, cou
     if combined_chunks:
         user_prompt += f"Source material:\n{combined_chunks}\n\n"
 
-    user_prompt += (
-        f"Generate exactly {count} oral exam questions. "
-        "For each question, return a JSON object with:\n"
-        '- "topic": the concept/topic this question targets (short label, 2-5 words)\n'
-        '- "question": the actual question text (1-2 sentences, Socratic style)\n'
-        '- "difficulty": one of "recall", "balanced", or "deep"\n'
-        '- "concept_ids": list of concept labels this question covers\n'
-        '- "expected_path": the expected reasoning path a strong student should demonstrate:\n'
-        '  {"nodes": [{"label": "concept name", "definition": "1-sentence definition"}] '
-        "-- the key concepts that must be DEMONSTRATED with understanding (not just named),\n"
-        '  "edges": [{"src": "concept_A", "dst": "concept_B", '
-        '"link_type": "CAUSES|ENABLES|PREVENTS|INCREASES|DECREASES", '
-        '"explanation": "1 sentence explaining the causal mechanism"}] '
-        "-- the causal links between concepts that must be ARTICULATED,\n"
-        '  "extensions": [{"label": "concept", "connection": "how this extends beyond the base expected path"}] '
-        "-- 1-3 bonus concepts for students who go deeper}\n"
-        + ('- "sources": the excerpt tags (e.g. ["S2", "S5"]) the question is drawn from\n'
-           if cite else "")
-        + '\nReturn format: {"questions": [...]}'
-    )
+    if is_quant:
+        user_prompt += (
+            f"Generate exactly {count} quantitative oral exam questions. Each must ask the "
+            "student to SET UP a calculation and EXPLAIN the reasoning — which formula "
+            "applies, what each term represents, and why it is structured that way — and "
+            "must explicitly tell the student that no final number is required. Ground each "
+            "question in a concrete problem with specific numbers.\n"
+            "For each question, return a JSON object with:\n"
+            '- "topic": the concept/topic this question targets (short label, 2-5 words)\n'
+            '- "question": the actual question text (1-2 sentences; a concrete set-up-and-explain prompt)\n'
+            '- "difficulty": one of "recall", "balanced", or "deep"\n'
+            '- "concept_ids": list of concept labels this question covers\n'
+            '- "expected_path": the setup a strong student should articulate:\n'
+            '  {"nodes": [{"label": "quantity or concept", "definition": "1-sentence meaning"}] '
+            "-- the quantities/concepts the setup must NAME and EXPLAIN "
+            "(e.g. Present value, Discount rate, Annuity factor),\n"
+            '  "edges": [{"src": "concept_A", "dst": "concept_B", '
+            '"link_type": "CAUSES|ENABLES|PREVENTS|INCREASES|DECREASES", '
+            '"explanation": "1 sentence describing the relationship or step"}] '
+            "-- the relationships/steps linking the quantities that must be ARTICULATED "
+            "(e.g. how one term determines another, how terms combine),\n"
+            '  "extensions": [{"label": "concept", "connection": "how this extends beyond the base setup"}] '
+            "-- 1-3 bonus ideas for students who go deeper}\n"
+            + ('- "sources": the excerpt tags (e.g. ["S2", "S5"]) the question is drawn from\n'
+               if cite else "")
+            + '\nReturn format: {"questions": [...]}'
+        )
+    else:
+        user_prompt += (
+            f"Generate exactly {count} oral exam questions. "
+            "For each question, return a JSON object with:\n"
+            '- "topic": the concept/topic this question targets (short label, 2-5 words)\n'
+            '- "question": the actual question text (1-2 sentences, Socratic style)\n'
+            '- "difficulty": one of "recall", "balanced", or "deep"\n'
+            '- "concept_ids": list of concept labels this question covers\n'
+            '- "expected_path": the expected reasoning path a strong student should demonstrate:\n'
+            '  {"nodes": [{"label": "concept name", "definition": "1-sentence definition"}] '
+            "-- the key concepts that must be DEMONSTRATED with understanding (not just named),\n"
+            '  "edges": [{"src": "concept_A", "dst": "concept_B", '
+            '"link_type": "CAUSES|ENABLES|PREVENTS|INCREASES|DECREASES", '
+            '"explanation": "1 sentence explaining the causal mechanism"}] '
+            "-- the causal links between concepts that must be ARTICULATED,\n"
+            '  "extensions": [{"label": "concept", "connection": "how this extends beyond the base expected path"}] '
+            "-- 1-3 bonus concepts for students who go deeper}\n"
+            + ('- "sources": the excerpt tags (e.g. ["S2", "S5"]) the question is drawn from\n'
+               if cite else "")
+            + '\nReturn format: {"questions": [...]}'
+        )
 
     data = call_bedrock(
         settings, system_prompt, user_prompt,
@@ -5100,6 +5321,7 @@ def _build_question_dicts(settings, *, concepts, chunks, difficulty, domain, cou
             "topic": topic,
             "question": q["question"],
             "difficulty": q.get("difficulty", difficulty),
+            "modality": modality,
             "concept_ids": q.get("concept_ids", [topic]),
             "expected_path": q.get("expected_path", {}),
             "source_chunks": _qsrc.map_cited_sources(q.get("sources"), used_ids) if cite else [],
@@ -5387,16 +5609,24 @@ def _register_questions(app: FastAPI, deps) -> None:
                 stored_questions = _build_question_dicts(
                     settings, concepts=concepts, chunks=chunks,
                     difficulty=req.difficulty, domain=req.domain, count=req.count,
-                    chunk_ids=chunk_ids,
+                    chunk_ids=chunk_ids, modality=req.modality,
                 )
 
                 insert_params = []
                 for sq in stored_questions:
                     sq["status"] = "draft"
-                    difficulty_json = _json.dumps({
+                    # Modality rides in the difficulty JSONB (no schema change): question_type
+                    # stays 'oral' to satisfy the CHECK constraint. sub_mode is the quant
+                    # answer style (v1: explain_setup).
+                    _mod = sq.get("modality", "conceptual")
+                    difficulty_payload = {
                         "level": sq["difficulty"],
                         "eds_score": {"recall": 0.3, "balanced": 0.55, "deep": 0.8}.get(sq["difficulty"], 0.55),
-                    })
+                        "modality": _mod,
+                    }
+                    if _mod == "quantitative":
+                        difficulty_payload["sub_mode"] = "explain_setup"
+                    difficulty_json = _json.dumps(difficulty_payload)
                     insert_params.append((
                         sq["question_id"], course_id, caller.org_id,
                         _json.dumps(sq["concept_ids"]), sq["question"],
@@ -5487,7 +5717,14 @@ def _register_questions(app: FastAPI, deps) -> None:
                 # assemble_questions falls back to a generic template for it; the
                 # `needs_rebuild` flag tells the professor to rebuild the concept
                 # graph, which authors real, case-based questions asynchronously.
-                banks = _concept_banks(concepts, req.difficulty)
+                # Conceptual uses the instant stored bank (authored at graph-build time).
+                # Quantitative has no stored bank, so author explain-the-setup questions
+                # fresh with the LLM; it degrades to the stored bank on failure.
+                if req.modality == "quantitative":
+                    banks = _generate_concept_banks(d["settings"], concepts, relations,
+                                                    req.difficulty, modality="quantitative")
+                else:
+                    banks = _concept_banks(concepts, req.difficulty)
                 populated = sum(1 for c in concepts
                                 if (banks.get(c.get("id")) or banks.get(c.get("label"))))
                 needs_rebuild = populated < max(1, (len(concepts) + 1) // 2)
@@ -5571,7 +5808,8 @@ def _register_questions(app: FastAPI, deps) -> None:
 
                 simple = [{"id": c.get("id") or c.get("label", ""), "label": c.get("label", "")}
                           for c in capped]
-                banks = _generate_concept_banks(d["settings"], capped, relations, req.difficulty)
+                banks = _generate_concept_banks(d["settings"], capped, relations, req.difficulty,
+                                                modality=req.modality)
                 variant = build_variants(simple, req.q_count, req.difficulty, req.exam_len)[0]
                 variant["title"] = variant["title"].split(" · ")[0]
                 variant["angle_label"] = None
@@ -5608,10 +5846,14 @@ def _register_questions(app: FastAPI, deps) -> None:
                 if not req.questions:
                     return {"status": "error", "message": "no questions to assign"}
 
-                diff_json = _json.dumps({
+                _diff_payload = {
                     "level": req.difficulty,
                     "eds_score": {"recall": 0.3, "balanced": 0.55, "deep": 0.8}.get(req.difficulty, 0.55),
-                })
+                    "modality": req.modality,
+                }
+                if req.modality == "quantitative":
+                    _diff_payload["sub_mode"] = "explain_setup"
+                diff_json = _json.dumps(_diff_payload)
                 # Questions are inserted with an empty expected_path and filled by a
                 # background thread queued after the commit below. Generating them
                 # synchronously here — one large Claude call for every question —
@@ -5771,10 +6013,14 @@ def _register_questions(app: FastAPI, deps) -> None:
                             ),
                         }
 
-                diff_json = _json.dumps({
+                _diff_payload = {
                     "level": req.difficulty,
                     "eds_score": {"recall": 0.3, "balanced": 0.55, "deep": 0.8}.get(req.difficulty, 0.55),
-                })
+                    "modality": req.modality,
+                }
+                if req.modality == "quantitative":
+                    _diff_payload["sub_mode"] = "explain_setup"
+                diff_json = _json.dumps(_diff_payload)
                 paths: dict = {}
                 question_ids = []
                 with repo.conn.cursor() as cur:
@@ -6332,6 +6578,11 @@ class AssignmentSettingsRequest(BaseModel):
     max_attempts: Optional[int] = Field(default=None, ge=1, le=MAX_ATTEMPTS_LIMIT)
     # Answers per question (opening answer + follow-ups); null clears → DEFAULT_MAX_TURNS.
     max_turns: Optional[int] = Field(default=None, ge=1, le=MAX_TURNS_LIMIT)
+    # Hint-ladder tuning (P-Q): EDS cost per graded hint and how many hints the examiner
+    # offers on a quantitative question. null clears → the global defaults
+    # (HINT_EDS_PENALTY / MAX_HINT_RUNGS). hint_penalty is a 0..1 EDS fraction.
+    hint_penalty: Optional[float] = Field(default=None, ge=0.0, le=0.5)
+    max_hint_rungs: Optional[int] = Field(default=None, ge=0, le=5)
 
 
 class IntegrityEventRequest(BaseModel):
@@ -6628,6 +6879,16 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     elif "max_turns" in req.model_fields_set:
                         config.pop("max_turns", None)
 
+                    # Hint-ladder tuning (P-Q): set/clear like max_turns.
+                    if req.hint_penalty is not None:
+                        config["hint_penalty"] = req.hint_penalty
+                    elif "hint_penalty" in req.model_fields_set:
+                        config.pop("hint_penalty", None)
+                    if req.max_hint_rungs is not None:
+                        config["max_hint_rungs"] = req.max_hint_rungs
+                    elif "max_hint_rungs" in req.model_fields_set:
+                        config.pop("max_hint_rungs", None)
+
                     # Parse / clear the deadline. "" or null clears it.
                     set_deadline = "deadline_at" in req.model_fields_set
                     deadline_val = None
@@ -6654,7 +6915,9 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         "deadline_at": deadline_val.isoformat() if deadline_val else None,
                         "time_limit_minutes": config.get("time_limit_minutes"),
                         "max_attempts": config.get("max_attempts"),
-                        "max_turns": config.get("max_turns")}
+                        "max_turns": config.get("max_turns"),
+                        "hint_penalty": config.get("hint_penalty"),
+                        "max_hint_rungs": config.get("max_hint_rungs")}
             finally:
                 _release_repo(d, repo)
         return _guard(deps, _do)
@@ -7279,7 +7542,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
 
                 with repo.conn.cursor() as cur:
                     cur.execute(
-                        """SELECT q.question_id, q.text, q.concept_ids, qsm.position
+                        """SELECT q.question_id, q.text, q.concept_ids, qsm.position, q.difficulty
                            FROM question_set_membership qsm
                            JOIN question q ON q.question_id = qsm.question_id
                            WHERE qsm.question_set_id = %s::uuid
@@ -7296,8 +7559,13 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 for qr in qrows:
                     concept_ids = qr[2] if isinstance(qr[2], list) else []
                     topic = concept_ids[0] if concept_ids else "general"
+                    # Modality (P-Q) rides in the difficulty JSONB; the client shows the
+                    # math pad for quantitative questions. Default conceptual.
+                    _qdiff = qr[4] if len(qr) > 4 else None
+                    _qdiff = _qdiff if isinstance(_qdiff, dict) else (_json.loads(_qdiff) if _qdiff else {})
                     q = {"question_id": str(qr[0]), "topic": topic, "text": qr[1],
-                         "index": qr[3], "alternate_used": False}
+                         "index": qr[3], "alternate_used": False,
+                         "modality": (_qdiff or {}).get("modality", "conceptual")}
                     ov = session_overrides.get(str(qr[3]))
                     if ov and ov.get("question_id"):
                         q.update(question_id=str(ov["question_id"]), text=ov.get("text") or qr[1],
@@ -7410,13 +7678,34 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     question_text = qrow[1]
                     concept_ids_for_question = qrow[2] if isinstance(qrow[2], list) else []
 
-                # ── Turn cap (professor's config.max_turns, default 5) ────
-                # Enforced here, not just in the UI: once the student has given
-                # max_turns answers to this question, further submits are not
-                # recorded or graded — the response tells the client to move on.
-                # Clarifying questions don't count (the client doesn't count them
-                # either), nor do turns of a question that was swapped out.
-                max_turns = effective_max_turns(a_config)
+                # ── Fetch expected_path + difficulty (for EDS and the turn budget) ──
+                # Loaded before the cap because the per-question turn budget scales with
+                # how many causal links the question has to probe.
+                expected_path = {}
+                q_difficulty_level = "balanced"
+                q_modality = "conceptual"
+                with repo.conn.cursor() as cur:
+                    cur.execute(
+                        "SELECT expected_path, difficulty FROM question WHERE question_id = %s::uuid",
+                        (question_id,),
+                    )
+                    ep_row = cur.fetchone()
+                    if ep_row:
+                        if ep_row[0]:
+                            expected_path = ep_row[0] if isinstance(ep_row[0], dict) else _json.loads(ep_row[0])
+                        _diff = ep_row[1] if isinstance(ep_row[1], dict) else (_json.loads(ep_row[1]) if ep_row[1] else {})
+                        q_difficulty_level = (_diff or {}).get("level", "balanced")
+                        q_modality = (_diff or {}).get("modality", "conceptual")
+
+                # ── Turn cap: per-question budget, capped by the professor's max ────
+                # Enforced here, not just in the UI: once the student has given the
+                # budgeted answers to this question, further submits are not recorded or
+                # graded — the response tells the client to move on. The budget scales
+                # with the question's causal links (see turn_budget); coverage/adequacy
+                # still ends a question earlier. Clarifying questions don't count (the
+                # client doesn't count them either), nor do turns of a swapped-out question.
+                assignment_max = effective_max_turns(a_config)
+                max_turns = turn_budget(expected_path, q_difficulty_level, assignment_max)
                 with repo.conn.cursor() as cur:
                     cur.execute(
                         """SELECT student_answer FROM session_turn
@@ -7434,17 +7723,6 @@ def _register_delivery(app: FastAPI, deps) -> None:
                             "eds_delta": 0, "move_on": True, "turn_cap_reached": True,
                             "max_turns": max_turns}
 
-                # ── Fetch expected_path for EDS scoring ──────────────────
-                expected_path = {}
-                with repo.conn.cursor() as cur:
-                    cur.execute(
-                        "SELECT expected_path FROM question WHERE question_id = %s::uuid",
-                        (question_id,),
-                    )
-                    ep_row = cur.fetchone()
-                    if ep_row and ep_row[0]:
-                        expected_path = ep_row[0] if isinstance(ep_row[0], dict) else _json.loads(ep_row[0])
-
                 # A missing path used to be generated right here, so the first answer
                 # to a question paid ~10s (up to 3x that on a malformed sample) while
                 # the student waited. Queue it in the background instead and grade
@@ -7454,7 +7732,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 if not expected_path.get("nodes"):
                     _fill_expected_paths_async(
                         settings, org_id,
-                        [(question_id, question_text, concept_ids_for_question)])
+                        [(question_id, question_text, concept_ids_for_question, q_modality)])
                     # start_exam already queued this, so normally it has landed by now.
                     # If it is still running, a few seconds is cheaper than grading
                     # blind: without the path no eds_components is written, so the
@@ -7704,6 +7982,18 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         return {"answered": False, "adequate": False, "feedback": "",
                                 "probe": _MOVE_ON_ACK_LINE, "eds_delta": 0,
                                 "move_on": True}
+                    # Hint ladder (P-Q): on a quantitative question, when the student
+                    # stalls, give a graded hint (keep nudging toward an uncovered part)
+                    # instead of offering move-on — up to MAX_HINT_RUNGS. The hint is
+                    # recorded on this turn and costs a little EDS at scoring time.
+                    stalled = (
+                        not h_answered and not move_on
+                        and _nonanswer_streak(repo, session_id, question_id, actual_turn_id) >= 1)
+                    _, _hint_rungs = _hint_config(a_config)
+                    give_hint = (q_modality == "quantitative" and stalled
+                                 and _count_hints(repo, session_id, question_index) < _hint_rungs)
+                    h_offer_move_on = stalled and not give_hint
+
                     # Preliminary evaluation row; EDS score filled in by the async worker.
                     # eds_bucket must satisfy evaluation_bucket_chk (low|medium|high), so use
                     # a provisional bucket from answered/adequate; the async EDS overwrites it.
@@ -7712,6 +8002,8 @@ def _register_delivery(app: FastAPI, deps) -> None:
                               "feedback": h_feedback, "probe": h_probe,
                               "transcription_suspect": h_suspect,
                               "eds_pending": True, "eval_mode": "hybrid"}
+                    if give_hint:
+                        prelim["hint"] = True
                     prelim_bucket = ("high" if h_adequate
                                      else ("medium" if h_answered else "low"))
                     with repo.conn.cursor() as cur:
@@ -7732,17 +8024,17 @@ def _register_delivery(app: FastAPI, deps) -> None:
                                session_id, question_index, actual_turn_id, question_id,
                                question_text, expected_path, ctx, h_answered, h_adequate,
                                h_feedback, h_probe)
-                    # Can't-answer: after one probe on a non-answer, offer to move on.
-                    h_offer_move_on = (
-                        not h_answered and not move_on
-                        and _nonanswer_streak(repo, session_id, question_id, actual_turn_id) >= 1)
+                    # On a graded hint keep the nudge (h_probe); only offer move-on once
+                    # the ladder is spent (h_offer_move_on, computed above).
                     return {"answered": h_answered, "adequate": h_adequate,
                             "feedback": h_feedback,
                             "probe": _OFFER_MOVE_ON_LINE if h_offer_move_on else (
                                 _MOVE_ON_LINE if move_on else h_probe),
                             "eds_delta": 0, "eds_pending": True, "move_on": move_on,
                             "offer_move_on": h_offer_move_on,
-                            "transcription_suspect": h_suspect}
+                            "hint": give_hint,
+                            "transcription_suspect": h_suspect,
+                            "max_turns": max_turns}
 
                 answered = False
                 adequate = False
@@ -7859,6 +8151,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         "move_on": move_on,
                         "offer_move_on": offer_move_on,
                         "transcription_suspect": transcription_suspect,
+                        "max_turns": max_turns,
                     }
 
                 # ── EDS Formula Path ─────────────────────────────────────
@@ -8009,6 +8302,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         "r_gate": agg_R,
                         "gen_score": agg_gen,
                     },
+                    "max_turns": max_turns,
                 }
             finally:
                 _release_repo(d, repo)
@@ -8032,6 +8326,14 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
                 repo.set_tenant(caller.org_id)
+                # A student may read only their OWN session's live EDS.
+                with repo.conn.cursor() as cur:
+                    cur.execute("SELECT student_id, course_id FROM exam_session WHERE session_id = %s::uuid",
+                                (session_id,))
+                    srow = cur.fetchone()
+                if not srow:
+                    raise AuthorizationError("session not found")
+                _require_own_session(repo, caller, srow[0], srow[1])
                 with repo.conn.cursor() as cur:
                     # One row per question (turn_index); EDS is cumulative across a
                     # question's sub-turns, so MAX is the current score. pending = any
@@ -8039,7 +8341,8 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     cur.execute(
                         """SELECT st.turn_index,
                                   COALESCE(MAX(e.eds_score), 0) AS eds,
-                                  bool_or(COALESCE((e.raw_llm_output->>'eds_pending')::boolean, false)) AS pending
+                                  bool_or(COALESCE((e.raw_llm_output->>'eds_pending')::boolean, false)) AS pending,
+                                  COUNT(*) FILTER (WHERE COALESCE((e.raw_llm_output->>'hint')::boolean, false)) AS hints
                            FROM session_turn st
                            LEFT JOIN evaluation e ON e.turn_id = st.turn_id
                            WHERE st.session_id = %s::uuid AND NOT COALESCE(st.replaced, false)
@@ -8055,7 +8358,20 @@ def _register_delivery(app: FastAPI, deps) -> None:
                            ORDER BY st.turn_index, e.eds_score DESC""",
                         (session_id,))
                     comps = {r[0]: (r[1] if isinstance(r[1], dict) else None) for r in cur.fetchall()}
-                questions = [{"question_index": r[0], "eds": float(r[1] or 0),
+                    # The assignment's hint-ladder tuning (P-Q) for the penalty.
+                    cur.execute(
+                        """SELECT a.config FROM assignment a
+                           JOIN exam_session es ON es.assignment_id = a.assignment_id
+                           WHERE es.session_id = %s::uuid""",
+                        (session_id,))
+                    _crow = cur.fetchone()
+                _a_config = (_crow[0] if _crow and isinstance(_crow[0], dict)
+                             else (_json.loads(_crow[0]) if _crow and _crow[0] else {}))
+                _hint_pen, _hint_rungs = _hint_config(_a_config)
+                # Apply the hint-ladder penalty so the live gauge matches the final score.
+                questions = [{"question_index": r[0],
+                              "eds": apply_hint_penalty(float(r[1] or 0), r[3] if len(r) > 3 else 0,
+                                                        per_rung=_hint_pen, max_rungs=_hint_rungs),
                               "pending": bool(r[2]), "components": comps.get(r[0])}
                              for r in rows]
                 return {"questions": questions}

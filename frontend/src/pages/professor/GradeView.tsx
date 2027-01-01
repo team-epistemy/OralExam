@@ -228,7 +228,7 @@ export default function GradeView() {
 
   // Deadline / time-limit / attempts settings (P-S-4.1).
   const settingsMutation = useMutation({
-    mutationFn: (body: { deadline_at?: string | null; time_limit_minutes?: number | null; max_attempts?: number | null; max_turns?: number | null }) =>
+    mutationFn: (body: { deadline_at?: string | null; time_limit_minutes?: number | null; max_attempts?: number | null; max_turns?: number | null; hint_penalty?: number | null; max_hint_rungs?: number | null }) =>
       updateAssignmentSettings(assignmentId!, body),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['assignment', assignmentId] });
@@ -393,6 +393,8 @@ export default function GradeView() {
           timeLimit={(assignment?.config?.['time_limit_minutes'] as number | undefined) ?? null}
           maxAttempts={(assignment?.config?.['max_attempts'] as number | undefined) ?? null}
           maxTurns={(assignment?.config?.['max_turns'] as number | undefined) ?? null}
+          hintPenalty={(assignment?.config?.['hint_penalty'] as number | undefined) ?? null}
+          maxHintRungs={(assignment?.config?.['max_hint_rungs'] as number | undefined) ?? null}
           defaultAttempts={defaultAttemptsFor(assignment?.assignment_type)}
           saving={settingsMutation.isPending}
           onClose={() => setShowSettings(false)}
@@ -442,22 +444,28 @@ function toLocalInput(iso: string | null): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-function SettingsModal({ deadlineAt, timeLimit, maxAttempts, maxTurns, defaultAttempts, saving, onClose, onSave }: {
+function SettingsModal({ deadlineAt, timeLimit, maxAttempts, maxTurns, hintPenalty, maxHintRungs, defaultAttempts, saving, onClose, onSave }: {
   deadlineAt: string | null;
   timeLimit: number | null;
   maxAttempts: number | null;
   // Answers per question; null = DEFAULT_MAX_TURNS.
   maxTurns: number | null;
+  // P-Q hint-ladder tuning (quantitative): EDS % cost per hint, and how many hints.
+  hintPenalty: number | null;
+  maxHintRungs: number | null;
   // Applied when Attempts is left blank (DEFAULT_MAX_ATTEMPTS by type).
   defaultAttempts: number;
   saving: boolean;
   onClose: () => void;
-  onSave: (body: { deadline_at: string | null; time_limit_minutes: number | null; max_attempts: number | null; max_turns: number | null }) => void;
+  onSave: (body: { deadline_at: string | null; time_limit_minutes: number | null; max_attempts: number | null; max_turns: number | null; hint_penalty: number | null; max_hint_rungs: number | null }) => void;
 }) {
   const [deadline, setDeadline] = useState(toLocalInput(deadlineAt));
   const [limit, setLimit] = useState(timeLimit != null ? String(timeLimit) : '');
   const [attempts, setAttempts] = useState(maxAttempts != null ? String(maxAttempts) : '');
   const [turns, setTurns] = useState(maxTurns != null ? String(maxTurns) : '');
+  // hintPenalty is stored as a 0..1 fraction; show it to the professor as a percentage.
+  const [hintPct, setHintPct] = useState(hintPenalty != null ? String(Math.round(hintPenalty * 100)) : '');
+  const [rungs, setRungs] = useState(maxHintRungs != null ? String(maxHintRungs) : '');
 
   const save = () => onSave({
     // local datetime → UTC ISO; empty clears the deadline
@@ -465,6 +473,8 @@ function SettingsModal({ deadlineAt, timeLimit, maxAttempts, maxTurns, defaultAt
     time_limit_minutes: limit ? Number(limit) : null,
     max_attempts: attempts ? Number(attempts) : null,
     max_turns: turns ? Number(turns) : null,
+    hint_penalty: hintPct ? Number(hintPct) / 100 : null,
+    max_hint_rungs: rungs ? Number(rungs) : null,
   });
 
   return (
@@ -500,6 +510,20 @@ function SettingsModal({ deadlineAt, timeLimit, maxAttempts, maxTurns, defaultAt
                    className="mt-1 w-full border border-gray-300 rounded-lg px-3 py-2 text-sm" />
             <span className="text-[11px] text-gray-400">Max answers a student gives per question, including follow-ups (1–{MAX_TURNS_LIMIT}). Blank = {DEFAULT_MAX_TURNS}.</span>
           </label>
+          <div className="grid grid-cols-2 gap-3">
+            <label className="block">
+              <span className="text-xs font-medium text-gray-600">Hint cost (EDS %)</span>
+              <input type="number" min={0} max={50} value={hintPct} onChange={(e) => setHintPct(e.target.value)} placeholder="default (5)"
+                     className="mt-1 w-full border border-gray-300 rounded-lg px-3 py-2 text-sm" />
+              <span className="text-[11px] text-gray-400">EDS dropped per hint on a quantitative question. Blank = 5%.</span>
+            </label>
+            <label className="block">
+              <span className="text-xs font-medium text-gray-600">Hints offered</span>
+              <input type="number" min={0} max={5} value={rungs} onChange={(e) => setRungs(e.target.value)} placeholder="default (2)"
+                     className="mt-1 w-full border border-gray-300 rounded-lg px-3 py-2 text-sm" />
+              <span className="text-[11px] text-gray-400">Max graded hints before moving on (0–5). Blank = 2.</span>
+            </label>
+          </div>
         </div>
         <div className="flex justify-end gap-2 px-5 py-4 border-t border-gray-100">
           <button onClick={onClose} className="px-4 py-2 text-sm text-gray-600 hover:text-gray-900">Cancel</button>

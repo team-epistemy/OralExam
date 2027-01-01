@@ -1,0 +1,279 @@
+"""Quantitative question modality (P-Q-1).
+
+`_build_question_dicts` gains a `modality`:
+  - "conceptual" (default) — the existing causal-mechanism prompt, unchanged.
+  - "quantitative" — an explain-the-setup prompt (set up the calculation, explain each
+    term, NEVER compute a number) whose expected_path captures setup quantities (nodes)
+    and the relationships between them (edges).
+
+These tests stub the Bedrock call and inspect the prompts the generator sends and the
+dicts it returns. Scoring is intentionally untouched (EDS = 0.4·node + 0.6·edge already
+ignores arithmetic), so there is nothing modality-specific to test there.
+"""
+from __future__ import annotations
+
+import os
+
+os.environ.setdefault("EPISTEMY_ACCOUNT", "000000000000")
+os.environ.setdefault("AWS_REGION", "us-west-2")
+
+from backend.app import http_app as H  # noqa: E402
+
+
+# A valid-looking generator payload so parsing produces one question dict.
+_FAKE_LLM_REPLY = {
+    "questions": [{
+        "topic": "Present value",
+        "question": "Set up the present value of a $300/month, 48-month loan at 0.5%/mo.",
+        "difficulty": "balanced",
+        "concept_ids": ["Present value", "Annuity"],
+        "expected_path": {
+            "nodes": [{"label": "Present value", "definition": "worth today"}],
+            "edges": [], "extensions": [],
+        },
+    }]
+}
+
+
+def _capture_prompts(monkeypatch):
+    """Stub H.call_bedrock; return a dict that fills with the prompts it was sent."""
+    seen: dict = {}
+
+    def fake_call_bedrock(settings, system_prompt, user_prompt, **kwargs):
+        seen["system"] = system_prompt
+        seen["user"] = user_prompt
+        return _FAKE_LLM_REPLY
+
+    monkeypatch.setattr(H, "call_bedrock", fake_call_bedrock)
+    return seen
+
+
+def _build(modality, monkeypatch):
+    seen = _capture_prompts(monkeypatch)
+    out = H._build_question_dicts(
+        None, concepts=[{"label": "Present value", "definition": "worth today"}],
+        chunks=["Discounting moves future cash to the present."],
+        difficulty="balanced", domain="finance", count=1, modality=modality,
+    )
+    return seen, out
+
+
+# ── Defaults & plumbing ──────────────────────────────────────────────────────
+
+def test_request_defaults_to_conceptual():
+    req = H.GenerateQuestionsRequest()
+    assert req.modality == "conceptual"
+
+
+def test_request_accepts_quantitative():
+    req = H.GenerateQuestionsRequest(modality="quantitative")
+    assert req.modality == "quantitative"
+
+
+def test_request_rejects_unknown_modality():
+    import pytest
+    from pydantic import ValidationError
+    with pytest.raises(ValidationError):
+        H.GenerateQuestionsRequest(modality="multiple_choice")
+
+
+def test_modality_flows_into_output_dicts(monkeypatch):
+    _, out = _build("quantitative", monkeypatch)
+    assert out and out[0]["modality"] == "quantitative"
+    _, out2 = _build("conceptual", monkeypatch)
+    assert out2[0]["modality"] == "conceptual"
+
+
+# ── Conceptual prompt is unchanged (regression) ──────────────────────────────
+
+def test_conceptual_prompt_is_the_mechanism_prompt(monkeypatch):
+    seen, _ = _build("conceptual", monkeypatch)
+    assert "causal mechanisms" in seen["system"]
+    assert "parrot definitions" in seen["system"]
+    # Must NOT leak the quantitative framing into the default path.
+    assert "no final number is required" not in seen["system"]
+    assert "SET UP the calculation" not in seen["system"]
+
+
+# ── Quantitative prompt: explain-the-setup, never compute ─────────────────────
+
+def test_quant_system_prompt_is_explain_the_setup(monkeypatch):
+    seen, _ = _build("quantitative", monkeypatch)
+    sys = seen["system"]
+    assert "QUANTITATIVE" in sys
+    assert "SET UP the calculation" in sys
+    assert "no final number is required" in sys
+    # The anti-compute instruction must be present.
+    assert "NEVER ask them to 'compute'" in sys
+
+
+def test_quant_user_prompt_frames_setup_expected_path(monkeypatch):
+    seen, _ = _build("quantitative", monkeypatch)
+    user = seen["user"]
+    assert "quantitative oral exam questions" in user
+    assert "no final number is required" in user
+    # expected_path reframed: nodes = quantities/concepts, edges = relationships/steps.
+    assert "quantities/concepts the setup must NAME and EXPLAIN" in user
+    assert "relationships/steps linking the quantities" in user
+
+
+def test_quant_does_not_ask_the_student_to_compute(monkeypatch):
+    seen, _ = _build("quantitative", monkeypatch)
+    blob = (seen["system"] + "\n" + seen["user"]).lower()
+    # The prompt tells the model never to ask the student to compute/calculate a number;
+    # it should instead ask to "set up" and "explain".
+    assert "set up" in blob and "explain" in blob
+
+
+# ── Dynamic turn budget (P-Q-2): turn_budget() ───────────────────────────────
+
+def _path(n_nodes, n_edges):
+    return {
+        "nodes": [{"label": f"c{i}"} for i in range(n_nodes)],
+        "edges": [{"src": "a", "dst": "b"} for _ in range(n_edges)],
+    }
+
+
+def test_budget_unauthored_path_falls_back_to_assignment_max():
+    # No nodes yet (path not filled) → never under-probe; use the assignment max.
+    assert H.turn_budget({}, "balanced", 5) == 5
+    assert H.turn_budget({"nodes": [], "edges": []}, "balanced", 5) == 5
+    assert H.turn_budget(None, "balanced", 4) == 4  # non-dict → treated as unauthored
+
+
+def test_budget_focused_question_gets_one_turn():
+    # Real focused question: has a concept but no causal links → ask once, no follow-up.
+    assert H.turn_budget(_path(1, 0), "recall", 5) == 1
+    assert H.turn_budget(_path(2, 0), "balanced", 5) == 1
+
+
+def test_budget_scales_with_edges():
+    assert H.turn_budget(_path(3, 1), "balanced", 5) == 2
+    assert H.turn_budget(_path(4, 2), "balanced", 5) == 3
+    assert H.turn_budget(_path(5, 3), "balanced", 5) == 4
+
+
+def test_budget_deep_adds_one():
+    assert H.turn_budget(_path(3, 1), "deep", 5) == 3   # 1 + 1 edge + 1 deep
+    assert H.turn_budget(_path(2, 0), "deep", 5) == 2   # focused but deep → 2
+
+
+def test_budget_clamps_to_assignment_max():
+    # Many links, but the professor's max is the outer cap.
+    assert H.turn_budget(_path(9, 8), "deep", 5) == 5
+    assert H.turn_budget(_path(6, 4), "deep", 5) == 5   # 1+4+1 = 6 → capped at 5
+
+
+def test_budget_floor_and_bad_max():
+    assert H.turn_budget(_path(1, 0), "balanced", 0) == 1      # cap floored to >=1
+    assert H.turn_budget(_path(3, 1), "balanced", "oops") == 2  # bad max → DEFAULT cap (5)
+
+
+# ── Bank generator honors modality (reachable via build/regenerate) ──────────
+
+def _bank_prompt(modality, monkeypatch):
+    seen = _capture_prompts(monkeypatch)
+    H._generate_concept_banks(
+        None, [{"label": "Present value", "definition": "worth today"}],
+        [], "balanced", modality=modality,
+    )
+    return seen
+
+
+def test_concept_banks_conceptual_prompt_unchanged(monkeypatch):
+    seen = _bank_prompt("conceptual", monkeypatch)
+    assert "Favor conceptual understanding over low-level arithmetic" in seen["system"]
+    assert "SET UP the calculation" not in seen["system"]
+
+
+def test_concept_banks_quantitative_is_explain_the_setup(monkeypatch):
+    seen = _bank_prompt("quantitative", monkeypatch)
+    sys = seen["system"]
+    assert "QUANTITATIVE" in sys
+    assert "SET UP the calculation" in sys
+    assert "no final number is required" in sys
+    assert "NEVER ask the student to 'compute'" in sys
+
+
+# ── Expected-path fill honors modality (so quant scores on the setup) ────────
+
+def _path_prompt(modality, monkeypatch):
+    seen = _capture_prompts(monkeypatch)
+    # call_bedrock is stubbed to return a reply dict; _generate_expected_path returns it.
+    H._generate_expected_path(None, "Set up the PV of a loan.", ["Present value"], modality=modality)
+    return seen
+
+
+def test_expected_path_conceptual_prompt_unchanged(monkeypatch):
+    seen = _path_prompt("conceptual", monkeypatch)
+    assert "expected reasoning path" in seen["system"]
+    assert "quantities/concepts" not in seen["system"]
+
+
+def test_expected_path_quantitative_captures_the_setup(monkeypatch):
+    seen = _path_prompt("quantitative", monkeypatch)
+    sys = seen["system"]
+    assert "expected SETUP" in sys
+    assert "quantities/concepts to name and explain" in sys
+    assert "NOT the arithmetic" in sys
+
+
+# ── Build / Assign request models carry modality ─────────────────────────────
+
+def test_build_and_assign_requests_default_conceptual():
+    assert H.BuildExamRequest().modality == "conceptual"
+    aq = [H.ExamAssignQuestion(q="Set up the PV.")]
+    assert H.AssignExamRequest(title="t", questions=aq).modality == "conceptual"
+    assert H.UpdateAssignmentRequest(title="t", questions=aq).modality == "conceptual"
+
+
+def test_build_request_accepts_quantitative():
+    assert H.BuildExamRequest(modality="quantitative").modality == "quantitative"
+
+
+# ── Hint ladder penalty (P-Q): apply_hint_penalty ────────────────────────────
+
+def test_hint_penalty_none_and_scaling():
+    from backend.constants import apply_hint_penalty, HINT_EDS_PENALTY, MAX_HINT_RUNGS
+    assert apply_hint_penalty(0.8, 0) == 0.8              # no hints → unchanged
+    assert apply_hint_penalty(0.8, 1) == round(0.8 - HINT_EDS_PENALTY, 4)
+    assert apply_hint_penalty(0.8, 2) == round(0.8 - 2 * HINT_EDS_PENALTY, 4)
+    # Capped at MAX_HINT_RUNGS — a 3rd hint costs nothing extra.
+    assert apply_hint_penalty(0.8, 5) == round(0.8 - MAX_HINT_RUNGS * HINT_EDS_PENALTY, 4)
+
+
+def test_hint_penalty_floors_at_zero_and_tolerates_bad_input():
+    from backend.constants import apply_hint_penalty
+    assert apply_hint_penalty(0.03, 1) == 0.0            # never below 0
+    assert apply_hint_penalty(0.8, None) == 0.8          # bad count → no penalty
+    assert apply_hint_penalty(0.8, -2) == 0.8
+
+
+def test_raw_is_hint_parses_flag():
+    assert H._raw_is_hint({"hint": True}) is True
+    assert H._raw_is_hint({"answered": False}) is False
+    assert H._raw_is_hint('{"hint": true}') is True
+    assert H._raw_is_hint(None) is False
+
+
+# ── Professor knob: hint-ladder tuning (per-assignment config) ────────────────
+
+def test_hint_config_defaults_and_overrides():
+    from backend.constants import HINT_EDS_PENALTY, MAX_HINT_RUNGS
+    assert H._hint_config({}) == (HINT_EDS_PENALTY, MAX_HINT_RUNGS)
+    assert H._hint_config(None) == (HINT_EDS_PENALTY, MAX_HINT_RUNGS)
+    assert H._hint_config({"hint_penalty": 0.1, "max_hint_rungs": 3}) == (0.1, 3)
+    # Bad values fall back to the defaults.
+    assert H._hint_config({"hint_penalty": "x", "max_hint_rungs": "y"}) == (HINT_EDS_PENALTY, MAX_HINT_RUNGS)
+
+
+def test_apply_hint_penalty_respects_overrides():
+    from backend.constants import apply_hint_penalty
+    assert apply_hint_penalty(0.8, 1, per_rung=0.1, max_rungs=2) == 0.70
+    assert apply_hint_penalty(0.8, 5, per_rung=0.1, max_rungs=2) == 0.60   # capped at 2
+
+
+def test_settings_request_accepts_hint_tuning():
+    req = H.AssignmentSettingsRequest(hint_penalty=0.1, max_hint_rungs=3)
+    assert req.hint_penalty == 0.1 and req.max_hint_rungs == 3
+    assert H.AssignmentSettingsRequest().hint_penalty is None  # omitted = unchanged

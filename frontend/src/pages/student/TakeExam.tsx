@@ -13,6 +13,7 @@ import { get } from '../../api/client';
 import { API_BASE_URL } from '../../config';
 import DocumentViewerModal from '../../components/DocumentViewerModal';
 import { EDSGauge, EDSBreakdown, EDSExplainer } from '../../components/Eds';
+import { mathPreview, insertToken, MATH_KEYS } from '../../lib/mathPreview';
 import type { ExamQuestion, AnswerResponse, EDSComponents } from '../../api/exam';
 import { DEFAULT_MAX_TURNS, TIMER_WARNING_SECONDS, TIMER_CRITICAL_SECONDS } from '../../config';
 
@@ -21,6 +22,8 @@ import { DEFAULT_MAX_TURNS, TIMER_WARNING_SECONDS, TIMER_CRITICAL_SECONDS } from
 interface Turn {
   role: 'evaluator' | 'student';
   text: string;
+  // P-Q: this examiner turn was a graded hint (costs a little EDS) — shown with a badge.
+  hint?: boolean;
 }
 
 interface QuestionState {
@@ -38,6 +41,10 @@ interface QuestionState {
   feedback: string;
   // The one-per-question alternate (or the stress swap) has been used here.
   alternateUsed?: boolean;
+  // Per-question follow-up budget from the backend (P-Q-2): turn depth scales with the
+  // question's complexity. Falls back to the assignment-level maxTurns until an answer
+  // response reveals it.
+  maxTurns?: number;
 }
 
 type Phase = 'loading' | 'ready' | 'taking' | 'review' | 'done';
@@ -679,6 +686,19 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
   // Derived
   const N = questions.length;
   const cur = qData[current];
+  // P-Q: quantitative questions show the optional math input pad (type a formula or
+  // insert symbols; the student may still just speak the setup).
+  const isQuant = questions[current]?.modality === 'quantitative';
+  const insertMath = (token: string) => {
+    const ta = textareaRef.current;
+    const start = ta ? ta.selectionStart : draft.length;
+    const end = ta ? ta.selectionEnd : draft.length;
+    const { value, caret } = insertToken(draft, start, end, token);
+    setDraft(value);
+    requestAnimationFrame(() => {
+      if (ta) { ta.focus(); ta.setSelectionRange(caret, caret); }
+    });
+  };
   const assignmentType = meta?.assignment_type || 'assignment';
   const maxTurns = meta?.max_turns && meta.max_turns >= 1 ? meta.max_turns : DEFAULT_MAX_TURNS;
   const isPractice = assignmentType === 'practice';
@@ -1157,7 +1177,8 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
       //    cap is hit. (`data.probe` carries the spoken offer.)
       if (data.offer_move_on) {
         const attempt = (qData[questionIndex]?.attempts || 0) + 1;
-        const maxed = attempt >= maxTurns;
+        const qBudget = data.max_turns ?? qData[questionIndex]?.maxTurns ?? maxTurns;
+        const maxed = attempt >= qBudget;
         const reply = data.probe || 'No pressure — would you like to move on to the next question, or give it another try?';
         setQData((prev) => prev.map((q, i) => i === questionIndex ? {
           ...q,
@@ -1166,6 +1187,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
           attempted: true,
           done: maxed,
           offerMoveOn: !maxed,
+          maxTurns: data.max_turns ?? q.maxTurns,
         } : q));
         setDraft('');
         spokenRef.current = '';   // narrate the offer
@@ -1175,7 +1197,10 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
       }
 
       const attempt = (qData[questionIndex]?.attempts || 0) + 1;
-      const maxed = attempt >= maxTurns;
+      // Per-question budget (P-Q-2): the backend sizes turn depth to the question's
+      // complexity; fall back to the stored/assignment max until it's known.
+      const qBudget = data.max_turns ?? qData[questionIndex]?.maxTurns ?? maxTurns;
+      const maxed = attempt >= qBudget;
       // Advance when: the answer is adequate (the examiner only sets adequate=true
       // for clear mechanistic/causal reasoning, so a genuinely good answer stops the
       // probe loop instead of being re-asked up to maxTurns times), OR the turn cap
@@ -1199,12 +1224,13 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
             if (idx !== questionIndex) return q;
             return {
               ...q,
-              turns: [...q.turns, { role: 'evaluator', text: bubble }],
+              turns: [...q.turns, { role: 'evaluator', text: bubble, hint: !!data.hint }],
               attempts: attempt,
               attempted: true,
               done: advance,
               score: data.eds_question ?? Math.min(1, q.score + data.eds_delta / 10),
               edsComponents: data.eds_components ?? null,
+              maxTurns: data.max_turns ?? q.maxTurns,
               // Keep the latest non-empty assessment (the final answer's, once the
               // question is done). Shown on the practice done-screen, not mid-exam.
               feedback: (data.feedback || '').trim() || q.feedback,
@@ -1988,7 +2014,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
             className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-gold/10 text-gold font-medium"
             title="Follow-up turns within this question's conversation"
           >
-            <MessageSquare className="w-3 h-3" /> Turn {Math.min((cur?.attempts || 0) + 1, maxTurns)} of {maxTurns}
+            <MessageSquare className="w-3 h-3" /> Turn {Math.min((cur?.attempts || 0) + 1, cur?.maxTurns ?? maxTurns)} of {cur?.maxTurns ?? maxTurns}
           </span>
           <span>{attemptedCount} answered &middot; {N - attemptedCount} remaining</span>
         </div>
@@ -2030,17 +2056,24 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
                 className={`flex flex-col ${t.role === 'student' ? 'items-end' : 'items-start'}`}
               >
                 <span
-                  className={`text-[10px] font-bold uppercase tracking-wide mb-1 ${
+                  className={`text-[10px] font-bold uppercase tracking-wide mb-1 flex items-center gap-1.5 ${
                     t.role === 'student' ? 'text-gold' : 'text-navy'
                   }`}
                 >
                   {t.role === 'student' ? 'You' : 'Evaluator'}
+                  {t.hint && (
+                    <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 text-[9px] font-semibold normal-case">
+                      Hint · −5 EDS
+                    </span>
+                  )}
                 </span>
                 <div
                   className={`max-w-[85%] px-4 py-3 text-sm leading-relaxed whitespace-pre-wrap rounded-xl ${
                     t.role === 'student'
                       ? 'bg-navy text-white rounded-br-sm'
-                      : 'bg-parchment/60 border border-border text-ink rounded-bl-sm'
+                      : t.hint
+                        ? 'bg-amber-50 border border-amber-200 text-ink rounded-bl-sm'
+                        : 'bg-parchment/60 border border-border text-ink rounded-bl-sm'
                   }`}
                 >
                   {t.text}
@@ -2096,6 +2129,43 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
                   {listening ? 'Listening — speak your answer…' : 'Tap the mic and speak your answer.'}
                 </div>
               )}
+
+              {/* Math input (P-Q): on quantitative questions, a formula pad to insert
+                  symbols + a live rendered preview. Optional — the student may also just
+                  type or speak the setup. */}
+              {!isDemo && isQuant && (
+                <div className="mt-2 rounded-xl border border-border bg-parchment/40 p-2.5">
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-xs font-medium text-ink-light">Math input — type, or insert a symbol</span>
+                    <span className="text-[11px] text-muted">no final number needed</span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {MATH_KEYS.map((k) => (
+                      <button
+                        key={k.label}
+                        type="button"
+                        onClick={() => insertMath(k.insert)}
+                        disabled={answerMutation.isPending}
+                        title={`Insert ${k.label}`}
+                        className="min-w-[2.2rem] px-2 py-1 rounded-md border border-border bg-white text-sm text-ink hover:bg-parchment disabled:opacity-50 transition-colors"
+                      >
+                        {k.label}
+                      </button>
+                    ))}
+                  </div>
+                  {draft.trim() && (
+                    <div className="mt-2 flex items-baseline gap-2">
+                      <span className="text-[11px] uppercase tracking-wide text-muted">Preview</span>
+                      <span
+                        className="text-base text-ink font-serif"
+                        // Student's own draft, HTML-escaped inside mathPreview before formatting.
+                        dangerouslySetInnerHTML={{ __html: mathPreview(draft) }}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="flex gap-2 mt-2">
                 <button
                   onClick={toggleMic}
@@ -2258,7 +2328,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
                 {questions[current]?.topic || `Question ${current + 1}`}
               </p>
               <p className="text-xs text-muted mt-1">
-                Turn {Math.min((cur?.attempts || 0) + 1, maxTurns)} of {maxTurns} in this conversation
+                Turn {Math.min((cur?.attempts || 0) + 1, cur?.maxTurns ?? maxTurns)} of {cur?.maxTurns ?? maxTurns} in this conversation
               </p>
             </div>
           </div>

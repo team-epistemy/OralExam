@@ -67,11 +67,15 @@ def test_submit_answer_enforces_cap_before_grading():
     start = src.index("def submit_answer(")
     body = src[start:src.index("@app.post(R.SESSION_ANSWER_AUDIO_URL)")]
     cap = body.index("answers_given >= max_turns")
-    # Checked before the turn is recorded and before any grading work.
+    # Checked before the turn is recorded and before any grading work. (The question's
+    # expected_path is read before the cap now — it sizes the per-question turn budget —
+    # but that is a cheap read, not grading, and the cap still precedes the LLM eval.)
     assert cap < body.index("INSERT INTO session_turn")
-    assert cap < body.index("expected_path = {}")
+    assert cap < body.index("EDS Formula Path")
     assert "NOT COALESCE(replaced, false)" in body[:cap]
     assert '"turn_cap_reached": True' in body
+    # The cap is now a per-question budget, not the flat assignment max.
+    assert "max_turns = turn_budget(" in body
 
 
 # ── Demo links default to 45 days / 50 attempts ──

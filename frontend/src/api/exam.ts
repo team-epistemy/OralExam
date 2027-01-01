@@ -9,6 +9,8 @@ export interface ExamQuestion {
   // This position already holds a swapped-in question (alternate or stress
   // fallback) — the one-per-question alternate is spent.
   alternate_used?: boolean;
+  // P-Q: "quantitative" questions show the math input pad; "conceptual" (default) don't.
+  modality?: QuestionModality;
 }
 
 export interface StartExamResponse {
@@ -34,6 +36,12 @@ export interface AnswerResponse {
   // Hybrid eval mode: the real EDS is scored asynchronously, so this answer carries
   // no eds_question yet. The exam screen polls getSessionEds to fill it in.
   eds_pending?: boolean;
+  // Per-question follow-up budget (P-Q-2): scales with the question's complexity,
+  // capped by the assignment max. Drives the "Turn X of N" display and the advance.
+  max_turns?: number;
+  // P-Q hint ladder: this examiner reply is a graded hint (a nudge on a stall) and
+  // costs a little EDS. Shown with a "Hint" badge.
+  hint?: boolean;
   // Examiner gave up probing a stuck question (repeated answer) → advance.
   move_on?: boolean;
   // Student couldn't answer after one scaffolding probe → stop probing and OFFER
@@ -259,11 +267,16 @@ export interface BuildExamResponse {
   needs_rebuild?: boolean;   // stored banks were empty -> generic templates used
 }
 
+export type QuestionModality = 'conceptual' | 'quantitative';
+
 export interface BuildExamConfig {
   q_count: number;
   exam_len: number;
   difficulty: 'recall' | 'balanced' | 'deep';
   concept_ids?: string[];
+  // P-Q: "quantitative" authors explain-the-setup questions (set up the calculation,
+  // explain each term, no final number required). Defaults to "conceptual" server-side.
+  modality?: QuestionModality;
 }
 
 export async function buildExam(courseId: string, cfg: BuildExamConfig): Promise<BuildExamResponse> {
@@ -287,7 +300,7 @@ export type AssignmentType = 'practice' | 'assignment' | 'exam';
 
 export async function assignExam(
   courseId: string,
-  body: { title: string; questions: ExamVariantQuestion[]; difficulty: string; duration_minutes?: number; answer_time_limit_seconds?: number; assignment_type?: AssignmentType; include_case?: boolean; session_id?: string; scope_concepts?: string[]; draft?: boolean },
+  body: { title: string; questions: ExamVariantQuestion[]; difficulty: string; modality?: QuestionModality; duration_minutes?: number; answer_time_limit_seconds?: number; assignment_type?: AssignmentType; include_case?: boolean; session_id?: string; scope_concepts?: string[]; draft?: boolean },
 ): Promise<AssignExamResult> {
   return post<AssignExamResult>(`/api/courses/${courseId}/exams/assign`, body);
 }
@@ -298,7 +311,7 @@ export async function assignExam(
 // code 'has_attempts' if a real student has already started it.
 export async function updateAssignment(
   assignmentId: string,
-  body: { title: string; questions: ExamVariantQuestion[]; difficulty: string; duration_minutes?: number; answer_time_limit_seconds?: number; assignment_type?: AssignmentType; include_case?: boolean; session_id?: string; scope_concepts?: string[] },
+  body: { title: string; questions: ExamVariantQuestion[]; difficulty: string; modality?: QuestionModality; duration_minutes?: number; answer_time_limit_seconds?: number; assignment_type?: AssignmentType; include_case?: boolean; session_id?: string; scope_concepts?: string[] },
 ): Promise<AssignExamResult & { code?: string }> {
   return post<AssignExamResult & { code?: string }>(`/api/assignments/${assignmentId}/update`, body);
 }

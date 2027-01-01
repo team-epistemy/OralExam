@@ -100,7 +100,8 @@ def _results_rows(grade_row, assignment_type):
             ["concept-x"])   # 7th col: q.concept_ids (focus_areas / S-C-5.3)
     # trailing None → the course_id/org_id lookup for focus_areas finds no row,
     # so it falls back to raw concept ids without needing a graph.
-    return [("s1", "completed", None), [turn], grade_row, ("1",), (assignment_type,), None]
+    # ({},) is the assignment-config row (P-Q hint-ladder tuning; empty → defaults).
+    return [("s1", "completed", None), [turn], ({},), grade_row, ("1",), (assignment_type,), None]
 
 
 def test_student_sees_no_score_until_the_professor_releases_it():
@@ -153,7 +154,7 @@ def test_one_questions_probe_turns_collapse_to_a_single_result():
     comp = {"node_score": 0.8, "edge_score": 0.0, "r_gate": 1.0, "gen_score": 0.5}
     t1 = ("q1", "Explain X", "a1", 0.4, {"feedback": "go deeper"}, comp, ["c"], False)
     t2 = ("q1", "Explain X", "a2", 0.8, {"feedback": "better"}, comp, ["c"], False)
-    rows = [("s1", "completed", None), [t1, t2], None, ("1",), ("practice",), None]
+    rows = [("s1", "completed", None), [t1, t2], ({},), None, ("1",), ("practice",), None]
     out = _query_exam_results(_Repo(rows), "a1", "stud@x.edu", for_student=True)
     qr = out["question_results"]
     assert len(qr) == 1                       # not two rows for the same prompt
@@ -165,13 +166,39 @@ def test_one_questions_probe_turns_collapse_to_a_single_result():
         ("student", "a2"), ("evaluator", "better")]
 
 
+def test_hint_turns_apply_the_eds_penalty():
+    """A graded hint on a question costs a little EDS (P-Q hint ladder): the final
+    score is the question's max coverage minus the capped hint penalty."""
+    comp = {"node_score": 0.8, "edge_score": 0.0, "r_gate": 1.0, "gen_score": 0.5}
+    # Two turns on one question: a hint nudge, then the full answer.
+    hint = ("q1", "Explain X", "a1", 0.4, {"feedback": "nudge", "hint": True}, comp, ["c"], False)
+    final = ("q1", "Explain X", "a2", 0.8, {"feedback": "good"}, comp, ["c"], False)
+    rows = [("s1", "completed", None), [hint, final], ({},), None, ("1",), ("practice",), None]
+    out = _query_exam_results(_Repo(rows), "a1", "stud@x.edu", for_student=True)
+    # max coverage 0.8 → 80, minus 5 for the single hint → 75.
+    assert out["question_results"][0]["score"] == 75
+    assert out["score"] == 75
+
+
+def test_hint_penalty_honors_per_assignment_tuning():
+    """The professor's hint_penalty knob (in the assignment config) overrides the default."""
+    comp = {"node_score": 0.8, "edge_score": 0.0, "r_gate": 1.0, "gen_score": 0.5}
+    hint = ("q1", "Explain X", "a1", 0.4, {"feedback": "nudge", "hint": True}, comp, ["c"], False)
+    final = ("q1", "Explain X", "a2", 0.8, {"feedback": "good"}, comp, ["c"], False)
+    # config row sets a steeper 0.10 penalty per rung → 80 − 10 = 70.
+    rows = [("s1", "completed", None), [hint, final],
+            ({"hint_penalty": 0.10, "max_hint_rungs": 2},), None, ("1",), ("practice",), None]
+    out = _query_exam_results(_Repo(rows), "a1", "stud@x.edu", for_student=True)
+    assert out["question_results"][0]["score"] == 70
+
+
 def test_replaced_turns_are_shown_but_left_out_of_the_score():
     """A question swapped for an alternate: its old turn stays in the transcript
     (marked replaced) but the score averages only the alternate's turns."""
     comp = {"node_score": 0.8, "edge_score": 0.0, "r_gate": 1.0, "gen_score": 0.5}
     old = ("q-old", "Original", "I don't know", 0.0, {"feedback": ""}, None, ["c"], True)
     new = ("q-alt", "Alternate", "because Y", 0.8, {"feedback": "good"}, comp, ["c"], False)
-    rows = [("s1", "completed", None), [old, new], None, ("1",), ("practice",), None]
+    rows = [("s1", "completed", None), [old, new], ({},), None, ("1",), ("practice",), None]
     out = _query_exam_results(_Repo(rows), "a1", "stud@x.edu", for_student=True)
     assert [q["replaced"] for q in out["question_results"]] == [True, False]
     assert out["total_questions"] == 1 and out["questions_answered"] == 1
