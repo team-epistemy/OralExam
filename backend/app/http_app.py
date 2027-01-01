@@ -31,6 +31,7 @@ from backend.constants import (
     MAX_QUESTION_COUNT, MAX_ANSWER_LENGTH, LLM_MAX_TOKENS_GENERATION,
     LLM_MAX_TOKENS_EVALUATION, LLM_MAX_TOKENS_GRAPH,
     compute_eds, apply_hint_penalty, HINT_EDS_PENALTY, MAX_HINT_RUNGS,
+    safe_eval_arithmetic,
     DEFAULT_MAX_ATTEMPTS, MAX_ATTEMPTS_LIMIT, DEFAULT_MAX_TURNS, MAX_TURNS_LIMIT,
     MIN_MATERIAL_WEEK, MAX_MATERIAL_WEEK,
     DEMO_LINK_DEFAULT_DAYS, DEMO_LINK_MAX_DAYS,
@@ -871,6 +872,35 @@ def _probe_target(expected_path: dict, seen_nodes: set, seen_edges: set) -> str:
     return ""
 
 
+def _verify_execution(path: dict) -> dict:
+    """Verify/clean the optional `execution` block on an expected_path (P-Q execution
+    model, slice 1). A quantitative question may carry a worked answer as
+    {formula, inputs, value, unit, rel_tol}; we recompute `value` deterministically from
+    formula+inputs and KEEP it only if it evaluates — the LLM's own `value` is discarded.
+    If it can't be verified, the block is dropped and the question falls back to
+    setup-only scoring. No-op on paths without an execution block.
+    """
+    if not isinstance(path, dict) or not isinstance(path.get("execution"), dict):
+        return path
+    ex = path["execution"]
+    inputs = ex.get("inputs") if isinstance(ex.get("inputs"), dict) else {}
+    computed = safe_eval_arithmetic(ex.get("formula"), inputs)
+    out = dict(path)
+    if computed is None:
+        out.pop("execution", None)   # unverifiable → setup-only scoring
+        return out
+    try:
+        rel_tol = float(ex.get("rel_tol"))
+    except (TypeError, ValueError):
+        rel_tol = 0.01
+    cleaned = {"formula": ex.get("formula"), "inputs": inputs,
+               "value": round(computed, 6), "rel_tol": min(max(rel_tol, 0.0), 0.5)}
+    if ex.get("unit"):
+        cleaned["unit"] = str(ex["unit"])[:16]
+    out["execution"] = cleaned
+    return out
+
+
 def _generate_expected_path(settings, question_text: str, concept_labels: list,
                             modality: str = "conceptual") -> dict:
     """Generate expected reasoning path for a question (used for backfill/lazy generation).
@@ -887,13 +917,19 @@ def _generate_expected_path(settings, question_text: str, concept_labels: list,
             "Given the question and related concepts, produce the CORE setup a strong "
             "student should articulate — the quantities/concepts to name and explain, and "
             "the relationships/steps linking them. Keep it TIGHT — at most 5 nodes and at "
-            "most 5 edges (a single oral answer can't cover more). It is about the SETUP "
-            "and reasoning, NOT the arithmetic: never include computing a final number. "
-            "Keep definitions and explanations to one short sentence each.\n\n"
+            "most 5 edges (a single oral answer can't cover more). The nodes/edges are "
+            "about the SETUP and reasoning, NOT the arithmetic. Keep definitions and "
+            "explanations to one short sentence each.\n\n"
+            "If (and only if) the question has a single definite numeric answer, ALSO "
+            "include an \"execution\" object with the canonical formula and the input "
+            "values so the answer can be checked automatically: use ** for powers and "
+            "only the input names as variables. Omit \"execution\" entirely if there is "
+            "no clean numeric answer.\n\n"
             "Return ONLY valid JSON, no prose:\n"
             '{"nodes": [{"label": "quantity or concept", "definition": "1-sentence meaning"}], '
             '"edges": [{"src": "concept_A", "dst": "concept_B", "link_type": "CAUSES|ENABLES|PREVENTS|INCREASES|DECREASES", "explanation": "the relationship or step"}], '
-            '"extensions": [{"label": "...", "connection": "how this goes beyond the base setup"}]}'
+            '"extensions": [{"label": "...", "connection": "how this goes beyond the base setup"}], '
+            '"execution": {"formula": "PMT * (1 - (1 + r)**-n) / r", "inputs": {"PMT": 300, "r": 0.005, "n": 48}, "unit": "USD", "rel_tol": 0.01}}'
         )
     else:
         system_prompt = (
@@ -919,9 +955,11 @@ def _generate_expected_path(settings, question_text: str, concept_labels: list,
         # bounded is the retry budget and the wall clock: a malformed sample used to
         # cost up to 3 sequential ~10s calls, which is what pushed a first answer
         # past CloudFront's 60s origin read timeout.
-        return call_bedrock(settings, system_prompt, user_msg, max_tokens=LLM_MAX_TOKENS_EXPECTED_PATH,
+        path = call_bedrock(settings, system_prompt, user_msg, max_tokens=LLM_MAX_TOKENS_EXPECTED_PATH,
                             temperature=0.1, retries=1,
                             timeout=EXPECTED_PATH_TIMEOUT_S)
+        # Verify/clean the execution block — keep only a deterministically-recomputed answer.
+        return _verify_execution(path)
     except Exception:
         return {"nodes": [], "edges": [], "extensions": []}
 
@@ -5320,7 +5358,12 @@ def _build_question_dicts(settings, *, concepts, chunks, difficulty, domain, cou
             "-- the relationships/steps linking the quantities that must be ARTICULATED "
             "(e.g. how one term determines another, how terms combine),\n"
             '  "extensions": [{"label": "concept", "connection": "how this extends beyond the base setup"}] '
-            "-- 1-3 bonus ideas for students who go deeper}\n"
+            "-- 1-3 bonus ideas for students who go deeper,\n"
+            '  "execution": {"formula": "PMT * (1 - (1 + r)**-n) / r", "inputs": {"PMT": 300, "r": 0.005, "n": 48}, "unit": "USD", "rel_tol": 0.01} '
+            "-- OPTIONAL: include ONLY if the question has a single definite numeric "
+            "answer; give the canonical formula (use ** for powers, input names as the "
+            "only variables) and the input values so the answer can be checked "
+            "automatically. Omit it entirely when there is no clean numeric answer}\n"
             + ('- "sources": the excerpt tags (e.g. ["S2", "S5"]) the question is drawn from\n'
                if cite else "")
             + '\nReturn format: {"questions": [...]}'
@@ -5365,7 +5408,8 @@ def _build_question_dicts(settings, *, concepts, chunks, difficulty, domain, cou
             "difficulty": q.get("difficulty", difficulty),
             "modality": modality,
             "concept_ids": q.get("concept_ids", [topic]),
-            "expected_path": q.get("expected_path", {}),
+            # Verify the execution block (keep only a recomputed answer) for quant questions.
+            "expected_path": _verify_execution(q.get("expected_path", {})),
             "source_chunks": _qsrc.map_cited_sources(q.get("sources"), used_ids) if cite else [],
         })
     return out

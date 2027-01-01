@@ -78,6 +78,57 @@ HINT_EDS_PENALTY = 0.05   # per rung (5 points on the 0-100 scale)
 MAX_HINT_RUNGS = 2        # at most this many graded hints per question
 
 
+def safe_eval_arithmetic(formula, inputs=None):
+    """Deterministically evaluate a plain arithmetic formula with variable substitution.
+
+    P-Q execution model: a quantitative question's expected answer is stored as a
+    formula + inputs, and the VALUE we keep is the one this function computes — never the
+    LLM's own arithmetic. Returns a float, or None if the formula is empty, references an
+    unknown name, uses an unsupported construct, or is not finite.
+
+    Safe by construction: only numeric literals, the variables in `inputs`, the operators
+    + - * / // % **, unary +/-, and a small whitelist of math functions are allowed. No
+    attribute access, no arbitrary calls, no names outside `inputs`.
+    """
+    import ast as _ast
+    import math as _math
+    import operator as _op
+    if not isinstance(formula, str) or not formula.strip():
+        return None
+    inputs = inputs if isinstance(inputs, dict) else {}
+    ops = {
+        _ast.Add: _op.add, _ast.Sub: _op.sub, _ast.Mult: _op.mul, _ast.Div: _op.truediv,
+        _ast.Pow: _op.pow, _ast.Mod: _op.mod, _ast.FloorDiv: _op.floordiv,
+        _ast.USub: _op.neg, _ast.UAdd: _op.pos,
+    }
+    funcs = {"sqrt": _math.sqrt, "exp": _math.exp, "log": _math.log, "ln": _math.log,
+             "log10": _math.log10, "abs": abs, "pow": pow, "min": min, "max": max}
+
+    def _ev(n):
+        if isinstance(n, _ast.Constant):
+            if isinstance(n.value, bool) or not isinstance(n.value, (int, float)):
+                raise ValueError("non-numeric literal")
+            return n.value
+        if isinstance(n, _ast.BinOp) and type(n.op) in ops:
+            return ops[type(n.op)](_ev(n.left), _ev(n.right))
+        if isinstance(n, _ast.UnaryOp) and type(n.op) in ops:
+            return ops[type(n.op)](_ev(n.operand))
+        if isinstance(n, _ast.Name):
+            v = inputs.get(n.id)
+            if isinstance(v, bool) or not isinstance(v, (int, float)):
+                raise ValueError(f"unknown name {n.id}")
+            return v
+        if isinstance(n, _ast.Call) and isinstance(n.func, _ast.Name) and n.func.id in funcs:
+            return funcs[n.func.id](*[_ev(a) for a in n.args])
+        raise ValueError("unsupported expression")
+
+    try:
+        result = _ev(_ast.parse(formula.replace("^", "**"), mode="eval").body)
+        return float(result) if isinstance(result, (int, float)) and _math.isfinite(result) else None
+    except Exception:
+        return None
+
+
 def apply_hint_penalty(eds: float, hints_used: int,
                        per_rung: float = HINT_EDS_PENALTY,
                        max_rungs: int = MAX_HINT_RUNGS) -> float:
