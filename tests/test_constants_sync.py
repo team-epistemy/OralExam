@@ -3,6 +3,8 @@
 import re
 from pathlib import Path
 
+import pytest
+
 from backend import constants as C
 
 CONFIG_TS = (Path(__file__).resolve().parents[1] / "frontend" / "src" / "config.ts").read_text()
@@ -37,5 +39,8 @@ def test_default_attempts_match():
 def test_answer_audio_upload_cap_is_importable():
     # answer-audio-url presigns with MAX_UPLOAD_BYTES; it was referenced but never
     # imported, so every spoken-answer upload URL request raised NameError.
+    # Needs http_app (→ fastapi); skip on the lean CI that lacks it. The rest of this
+    # module checks constant parity and must keep running there.
+    pytest.importorskip("fastapi")
     from backend.app import http_app
     assert http_app.MAX_UPLOAD_BYTES == C.MAX_UPLOAD_BYTES
