@@ -14,6 +14,8 @@ from __future__ import annotations
 
 import os
 
+import pytest
+
 os.environ.setdefault("EPISTEMY_ACCOUNT", "000000000000")
 os.environ.setdefault("AWS_REGION", "us-west-2")
 
@@ -321,3 +323,62 @@ def test_assign_question_carries_optional_modality():
     assert H.ExamAssignQuestion(q="Set up the PV.").modality is None
     assert H.ExamAssignQuestion(q="Set up the PV.", modality="quantitative").modality == "quantitative"
     assert H.BuildExamRequest().quant_proportion is None
+
+
+# ── Execution model (slice 1): safe_eval_arithmetic ──────────────────────────
+
+def test_safe_eval_basic_and_variables():
+    from backend.constants import safe_eval_arithmetic as ev
+    assert ev("2 + 3 * 4") == 14.0
+    assert ev("PMT * n", {"PMT": 300, "n": 48}) == 14400.0
+    assert ev("(1 + r)**2", {"r": 0.1}) == pytest.approx(1.21)
+    assert ev("(1 + r)^2", {"r": 0.1}) == pytest.approx(1.21)   # ^ normalised to **
+    assert ev("sqrt(16)") == 4.0
+
+
+def test_safe_eval_annuity_formula():
+    from backend.constants import safe_eval_arithmetic as ev
+    v = ev("PMT * (1 - (1 + r)**-n) / r", {"PMT": 300, "r": 0.005, "n": 48})
+    assert 12700 < v < 12850   # ≈ 12774
+
+
+def test_safe_eval_rejects_unsafe_and_unknown():
+    from backend.constants import safe_eval_arithmetic as ev
+    import pytest as _pt  # noqa
+    assert ev("__import__('os').system('x')") is None
+    assert ev("x + 1", {}) is None              # unknown name
+    assert ev("foo(2)") is None                 # non-whitelisted call
+    assert ev("") is None and ev(None) is None
+    assert ev("1 / 0") is None                  # math error → None
+    assert ev("True + 1", {}) is None           # bool literal rejected
+
+
+# ── Execution model (slice 1): _verify_execution ─────────────────────────────
+
+def test_verify_execution_recomputes_and_discards_llm_value():
+    path = {"nodes": [], "edges": [],
+            "execution": {"formula": "PMT * n", "inputs": {"PMT": 300, "n": 48},
+                          "value": 999999, "unit": "USD", "rel_tol": 0.02}}
+    out = H._verify_execution(path)
+    assert out["execution"]["value"] == 14400.0    # recomputed, LLM's 999999 discarded
+    assert out["execution"]["formula"] == "PMT * n"
+    assert out["execution"]["unit"] == "USD"
+    assert out["execution"]["rel_tol"] == 0.02
+
+
+def test_verify_execution_drops_unverifiable_block():
+    bad = {"nodes": [{"label": "x"}], "edges": [],
+           "execution": {"formula": "PMT * unknown", "inputs": {"PMT": 300}}}
+    out = H._verify_execution(bad)
+    assert "execution" not in out          # unverifiable → dropped
+    assert out["nodes"] == [{"label": "x"}]  # rest preserved
+
+
+def test_verify_execution_noop_and_tolerance_defaults():
+    # No execution block → unchanged.
+    assert H._verify_execution({"nodes": [], "edges": []}) == {"nodes": [], "edges": []}
+    # Missing rel_tol defaults to 0.01; an absurd rel_tol is clamped to 0.5.
+    d = H._verify_execution({"execution": {"formula": "2*2", "inputs": {}}})
+    assert d["execution"]["value"] == 4.0 and d["execution"]["rel_tol"] == 0.01
+    c = H._verify_execution({"execution": {"formula": "2*2", "rel_tol": 5}})
+    assert c["execution"]["rel_tol"] == 0.5
