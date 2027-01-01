@@ -67,6 +67,10 @@ export default function CreateAssignment() {
   // calculation + explain, no final number). Quantitative authors fresh with the LLM.
   // Default remembered per course (localStorage) so a quant-heavy course pre-selects it.
   const [modality, setModality] = useState<QuestionModality>('conceptual');
+  // Mixed assignments (P-Q): % of questions that are quantitative (only when the style
+  // is Quantitative; Conceptual forces 0). 100% = fully quantitative.
+  const [quantPct, setQuantPct] = useState(100);
+  const quantProportion = modality === 'quantitative' ? quantPct / 100 : 0;
   const pickModality = (m: QuestionModality) => {
     setModality(m);
     if (courseId) { try { localStorage.setItem(`epistemy_modality_${courseId}`, m); } catch { /* ignore */ } }
@@ -216,7 +220,7 @@ export default function CreateAssignment() {
     setRebuildFired(false);
     try {
       const built = await buildExam(courseId, {
-        q_count: qCount, exam_len: duration, difficulty, modality,
+        q_count: qCount, exam_len: duration, difficulty, modality, quant_proportion: quantProportion,
         // Scope to this assignment's effective topics, if any — else the whole graph.
         concept_ids: hasScope ? effectiveConcepts : undefined,
       });
@@ -384,7 +388,7 @@ export default function CreateAssignment() {
     setError('');
     try {
       const res = await regenerateExam(courseId, {
-        q_count: qCount, exam_len: duration, difficulty, modality,
+        q_count: qCount, exam_len: duration, difficulty, modality, quant_proportion: quantProportion,
         concept_ids: hasScope ? effectiveConcepts : undefined,
       });
       if (res.status !== 'completed' || !res.variants?.length) {
@@ -446,7 +450,7 @@ export default function CreateAssignment() {
     try {
       const target = previewQuestions[i];
       const res = await regenerateExam(courseId, {
-        q_count: 1, exam_len: duration, difficulty, modality,
+        q_count: 1, exam_len: duration, difficulty, modality, quant_proportion: quantProportion,
         concept_ids: target.concept_id ? [target.concept_id] : (hasScope ? effectiveConcepts : undefined),
       });
       const fresh = res.variants?.[0]?.questions?.[0];
@@ -844,9 +848,25 @@ export default function CreateAssignment() {
             ))}
           </div>
           {modality === 'quantitative' && (
-            <p className="mt-1.5 text-xs text-muted">
-              Quantitative questions are authored fresh (a few seconds longer) and ask students to set up the calculation and explain each term — they're scored on the reasoning, not the arithmetic.
-            </p>
+            <>
+              <p className="mt-1.5 text-xs text-muted">
+                Quantitative questions are authored fresh (a few seconds longer) and ask students to set up the calculation and explain each term — they're scored on the reasoning, not the arithmetic.
+              </p>
+              <div className="mt-3">
+                <div className="flex items-center justify-between">
+                  <label htmlFor="quant-pct" className="text-sm font-medium text-ink">How much is quantitative?</label>
+                  <span className="text-sm font-semibold text-navy tabular-nums">{quantPct}% quant</span>
+                </div>
+                <input
+                  id="quant-pct" type="range" min={10} max={100} step={10}
+                  value={quantPct} onChange={(e) => setQuantPct(Number(e.target.value))}
+                  className="mt-1.5 w-full accent-navy"
+                />
+                <p className="text-[11px] text-muted">
+                  {quantPct === 100 ? 'Every question is quantitative.' : `About ${quantPct}% of questions are quantitative; the rest are conceptual.`}
+                </p>
+              </div>
+            </>
           )}
         </div>
       </FormSection>

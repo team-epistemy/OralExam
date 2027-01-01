@@ -3720,6 +3720,43 @@ def _hint_config(config) -> tuple:
     return pen, rung
 
 
+def _quant_proportion(req) -> float:
+    """Fraction of an assignment's questions that are quantitative (P-Q). An explicit
+    quant_proportion wins; otherwise derive from the binary modality (back-compat:
+    quantitative → 1.0, conceptual → 0.0)."""
+    p = getattr(req, "quant_proportion", None)
+    if p is not None:
+        try:
+            return max(0.0, min(1.0, float(p)))
+        except (TypeError, ValueError):
+            pass
+    return 1.0 if getattr(req, "modality", "conceptual") == "quantitative" else 0.0
+
+
+def _split_quant_concepts(concepts: list, proportion: float) -> tuple:
+    """Split concepts into (quant, conceptual) lists by proportion, plus the set of quant
+    ids. Deterministic: the first round(proportion·n) concepts are quantitative."""
+    n = len(concepts)
+    k = max(0, min(n, round(max(0.0, min(1.0, proportion)) * n)))
+    quant, conceptual = concepts[:k], concepts[k:]
+    quant_ids = {(c.get("id") or c.get("label", "")) for c in quant}
+    return quant, conceptual, quant_ids
+
+
+def _difficulty_json(difficulty, modality) -> str:
+    """The question.difficulty JSONB: level + eds_score + modality (+ sub_mode for quant)."""
+    import json as _json
+    mod = modality if modality in ("conceptual", "quantitative") else "conceptual"
+    payload = {
+        "level": difficulty,
+        "eds_score": {"recall": 0.3, "balanced": 0.55, "deep": 0.8}.get(difficulty, 0.55),
+        "modality": mod,
+    }
+    if mod == "quantitative":
+        payload["sub_mode"] = "explain_setup"
+    return _json.dumps(payload)
+
+
 def turn_budget(expected_path, difficulty_level, assignment_max: int) -> int:
     """Per-question follow-up budget (P-Q-2): turn depth should scale with how much
     there is to probe, not be a flat per-assignment cap.
@@ -5069,6 +5106,9 @@ class BuildExamRequest(BaseModel):
     # explain-the-setup questions (set up the calculation, explain each term, no final
     # number). Quantitative always authors fresh (stored banks are conceptual).
     modality: str = Field(default="conceptual", pattern=r"^(conceptual|quantitative)$")
+    # Fraction of the assignment that is quantitative (0..1), for a MIXED assignment.
+    # When omitted, derived from modality (quantitative → 1.0, conceptual → 0.0).
+    quant_proportion: Optional[float] = Field(default=None, ge=0.0, le=1.0)
 
 
 class ExamAssignQuestion(BaseModel):
@@ -5076,6 +5116,8 @@ class ExamAssignQuestion(BaseModel):
     concept_id: str = ""
     topic: str = ""
     q: str = Field(min_length=1, max_length=5000)
+    # P-Q per-question modality (mixed assignments). Falls back to the request modality.
+    modality: Optional[str] = None
 
 
 def _clean_answer_limit(v) -> Optional[int]:
@@ -5717,14 +5759,18 @@ def _register_questions(app: FastAPI, deps) -> None:
                 # assemble_questions falls back to a generic template for it; the
                 # `needs_rebuild` flag tells the professor to rebuild the concept
                 # graph, which authors real, case-based questions asynchronously.
-                # Conceptual uses the instant stored bank (authored at graph-build time).
-                # Quantitative has no stored bank, so author explain-the-setup questions
-                # fresh with the LLM; it degrades to the stored bank on failure.
-                if req.modality == "quantitative":
-                    banks = _generate_concept_banks(d["settings"], concepts, relations,
-                                                    req.difficulty, modality="quantitative")
-                else:
-                    banks = _concept_banks(concepts, req.difficulty)
+                # Quant proportion (P-Q): a fraction of concepts get explain-the-setup
+                # questions (authored fresh with the LLM — no stored quant bank), the rest
+                # get the instant stored conceptual bank. proportion 0 ⇒ all conceptual
+                # (no LLM, unchanged); 1 ⇒ all quant.
+                prop = _quant_proportion(req)
+                quant_concepts, conceptual_concepts, quant_ids = _split_quant_concepts(concepts, prop)
+                banks = {}
+                if conceptual_concepts:
+                    banks.update(_concept_banks(conceptual_concepts, req.difficulty))
+                if quant_concepts:
+                    banks.update(_generate_concept_banks(d["settings"], quant_concepts, relations,
+                                                         req.difficulty, modality="quantitative"))
                 populated = sum(1 for c in concepts
                                 if (banks.get(c.get("id")) or banks.get(c.get("label"))))
                 needs_rebuild = populated < max(1, (len(concepts) + 1) // 2)
@@ -5755,6 +5801,10 @@ def _register_questions(app: FastAPI, deps) -> None:
                 # Attach source provenance to every question, prereq prompts included
                 # (co-instructors — do this after the prereq append so they get sources too).
                 _attach_question_sources(repo, course_id, variant["questions"])
+                # Tag each question's modality so per-question persistence is correct in a
+                # mixed assignment (quant concepts → quantitative; prereqs + rest → conceptual).
+                for q in variant["questions"]:
+                    q["modality"] = "quantitative" if q.get("concept_id") in quant_ids else "conceptual"
                 return {"status": "completed", "concept_count": len(simple),
                         "prerequisite_count": prereq_count,
                         "variants": [variant], "needs_rebuild": needs_rebuild}
@@ -5808,13 +5858,24 @@ def _register_questions(app: FastAPI, deps) -> None:
 
                 simple = [{"id": c.get("id") or c.get("label", ""), "label": c.get("label", "")}
                           for c in capped]
-                banks = _generate_concept_banks(d["settings"], capped, relations, req.difficulty,
-                                                modality=req.modality)
+                # Quant proportion (P-Q): author the quant fraction as explain-the-setup and
+                # the rest as conceptual (regenerate authors both fresh with the LLM).
+                prop = _quant_proportion(req)
+                quant_concepts, conceptual_concepts, quant_ids = _split_quant_concepts(capped, prop)
+                banks = {}
+                if conceptual_concepts:
+                    banks.update(_generate_concept_banks(d["settings"], conceptual_concepts, relations,
+                                                         req.difficulty, modality="conceptual"))
+                if quant_concepts:
+                    banks.update(_generate_concept_banks(d["settings"], quant_concepts, relations,
+                                                         req.difficulty, modality="quantitative"))
                 variant = build_variants(simple, req.q_count, req.difficulty, req.exam_len)[0]
                 variant["title"] = variant["title"].split(" · ")[0]
                 variant["angle_label"] = None
                 variant["questions"] = assemble_questions(variant["distribution"], banks)
                 _attach_question_sources(repo, course_id, variant["questions"])
+                for q in variant["questions"]:
+                    q["modality"] = "quantitative" if q.get("concept_id") in quant_ids else "conceptual"
                 return {"status": "completed", "concept_count": len(simple),
                         "variants": [variant], "regenerated": True}
             finally:
@@ -5846,14 +5907,6 @@ def _register_questions(app: FastAPI, deps) -> None:
                 if not req.questions:
                     return {"status": "error", "message": "no questions to assign"}
 
-                _diff_payload = {
-                    "level": req.difficulty,
-                    "eds_score": {"recall": 0.3, "balanced": 0.55, "deep": 0.8}.get(req.difficulty, 0.55),
-                    "modality": req.modality,
-                }
-                if req.modality == "quantitative":
-                    _diff_payload["sub_mode"] = "explain_setup"
-                diff_json = _json.dumps(_diff_payload)
                 # Questions are inserted with an empty expected_path and filled by a
                 # background thread queued after the commit below. Generating them
                 # synchronously here — one large Claude call for every question —
@@ -5870,6 +5923,9 @@ def _register_questions(app: FastAPI, deps) -> None:
                         qid = str(_uuid.uuid4())
                         question_ids.append(qid)
                         concept_ids = _json.dumps([q.concept_id or q.topic or "general"])
+                        # Per-question modality (mixed assignments): the question's own
+                        # modality wins, else the request's overall modality.
+                        diff_json = _difficulty_json(req.difficulty, q.modality or req.modality)
                         if has_ep:
                             cur.execute(
                                 """INSERT INTO question
@@ -6013,14 +6069,6 @@ def _register_questions(app: FastAPI, deps) -> None:
                             ),
                         }
 
-                _diff_payload = {
-                    "level": req.difficulty,
-                    "eds_score": {"recall": 0.3, "balanced": 0.55, "deep": 0.8}.get(req.difficulty, 0.55),
-                    "modality": req.modality,
-                }
-                if req.modality == "quantitative":
-                    _diff_payload["sub_mode"] = "explain_setup"
-                diff_json = _json.dumps(_diff_payload)
                 paths: dict = {}
                 question_ids = []
                 with repo.conn.cursor() as cur:
@@ -6070,6 +6118,7 @@ def _register_questions(app: FastAPI, deps) -> None:
                         qid = str(_uuid.uuid4())
                         question_ids.append(qid)
                         concept_ids = _json.dumps([q.concept_id or q.topic or "general"])
+                        diff_json = _difficulty_json(req.difficulty, q.modality or req.modality)
                         if has_ep:
                             cur.execute(
                                 """INSERT INTO question

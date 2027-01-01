@@ -236,6 +236,8 @@ export interface ExamVariantQuestion {
   concept_id: string;
   q: string;
   sources?: QuestionSource[];
+  // P-Q per-question modality (mixed assignments). Carried from build → preview → assign.
+  modality?: QuestionModality;
 }
 
 export interface ExamVariantDistribution {
@@ -277,6 +279,8 @@ export interface BuildExamConfig {
   // P-Q: "quantitative" authors explain-the-setup questions (set up the calculation,
   // explain each term, no final number required). Defaults to "conceptual" server-side.
   modality?: QuestionModality;
+  // Fraction (0..1) of the assignment that is quantitative, for a MIXED assignment.
+  quant_proportion?: number;
 }
 
 export async function buildExam(courseId: string, cfg: BuildExamConfig): Promise<BuildExamResponse> {

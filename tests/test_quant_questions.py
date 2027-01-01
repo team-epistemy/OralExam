@@ -277,3 +277,47 @@ def test_settings_request_accepts_hint_tuning():
     req = H.AssignmentSettingsRequest(hint_penalty=0.1, max_hint_rungs=3)
     assert req.hint_penalty == 0.1 and req.max_hint_rungs == 3
     assert H.AssignmentSettingsRequest().hint_penalty is None  # omitted = unchanged
+
+
+# ── Professor knob: quant proportion (mixed assignments) ─────────────────────
+
+def test_quant_proportion_explicit_and_derived():
+    assert H._quant_proportion(H.BuildExamRequest(quant_proportion=0.4)) == 0.4
+    assert H._quant_proportion(H.BuildExamRequest(modality="quantitative")) == 1.0  # derived
+    assert H._quant_proportion(H.BuildExamRequest()) == 0.0                         # conceptual default
+    # Explicit 0 on a quant toggle still means all-conceptual generation.
+    assert H._quant_proportion(H.BuildExamRequest(modality="quantitative", quant_proportion=0.0)) == 0.0
+
+
+def _concepts(*ids):
+    return [{"id": i, "label": i.upper()} for i in ids]
+
+
+def test_split_quant_concepts():
+    quant, conceptual, ids = H._split_quant_concepts(_concepts("a", "b", "c", "d"), 0.5)
+    assert [c["id"] for c in quant] == ["a", "b"]
+    assert [c["id"] for c in conceptual] == ["c", "d"]
+    assert ids == {"a", "b"}
+    # Extremes.
+    assert H._split_quant_concepts(_concepts("a", "b"), 0.0)[2] == set()
+    q1, c1, ids1 = H._split_quant_concepts(_concepts("a", "b"), 1.0)
+    assert [c["id"] for c in q1] == ["a", "b"] and c1 == [] and ids1 == {"a", "b"}
+    # Falls back to label when a concept has no id.
+    _, _, ids2 = H._split_quant_concepts([{"label": "X"}], 1.0)
+    assert ids2 == {"X"}
+
+
+def test_difficulty_json_carries_modality():
+    import json as _json
+    q = _json.loads(H._difficulty_json("balanced", "quantitative"))
+    assert q["modality"] == "quantitative" and q["sub_mode"] == "explain_setup" and q["level"] == "balanced"
+    c = _json.loads(H._difficulty_json("deep", "conceptual"))
+    assert c["modality"] == "conceptual" and "sub_mode" not in c
+    bad = _json.loads(H._difficulty_json("recall", "nonsense"))
+    assert bad["modality"] == "conceptual"  # unknown → conceptual
+
+
+def test_assign_question_carries_optional_modality():
+    assert H.ExamAssignQuestion(q="Set up the PV.").modality is None
+    assert H.ExamAssignQuestion(q="Set up the PV.", modality="quantitative").modality == "quantitative"
+    assert H.BuildExamRequest().quant_proportion is None
