@@ -13,6 +13,7 @@ import { get } from '../../api/client';
 import { API_BASE_URL } from '../../config';
 import DocumentViewerModal from '../../components/DocumentViewerModal';
 import { EDSGauge, EDSBreakdown, EDSExplainer } from '../../components/Eds';
+import { mathPreview, insertToken, MATH_KEYS } from '../../lib/mathPreview';
 import type { ExamQuestion, AnswerResponse, EDSComponents } from '../../api/exam';
 import { DEFAULT_MAX_TURNS, TIMER_WARNING_SECONDS, TIMER_CRITICAL_SECONDS } from '../../config';
 
@@ -683,6 +684,19 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
   // Derived
   const N = questions.length;
   const cur = qData[current];
+  // P-Q: quantitative questions show the optional math input pad (type a formula or
+  // insert symbols; the student may still just speak the setup).
+  const isQuant = questions[current]?.modality === 'quantitative';
+  const insertMath = (token: string) => {
+    const ta = textareaRef.current;
+    const start = ta ? ta.selectionStart : draft.length;
+    const end = ta ? ta.selectionEnd : draft.length;
+    const { value, caret } = insertToken(draft, start, end, token);
+    setDraft(value);
+    requestAnimationFrame(() => {
+      if (ta) { ta.focus(); ta.setSelectionRange(caret, caret); }
+    });
+  };
   const assignmentType = meta?.assignment_type || 'assignment';
   const maxTurns = meta?.max_turns && meta.max_turns >= 1 ? meta.max_turns : DEFAULT_MAX_TURNS;
   const isPractice = assignmentType === 'practice';
@@ -2106,6 +2120,43 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
                   {listening ? 'Listening — speak your answer…' : 'Tap the mic and speak your answer.'}
                 </div>
               )}
+
+              {/* Math input (P-Q): on quantitative questions, a formula pad to insert
+                  symbols + a live rendered preview. Optional — the student may also just
+                  type or speak the setup. */}
+              {!isDemo && isQuant && (
+                <div className="mt-2 rounded-xl border border-border bg-parchment/40 p-2.5">
+                  <div className="flex items-center justify-between mb-2">
+                    <span className="text-xs font-medium text-ink-light">Math input — type, or insert a symbol</span>
+                    <span className="text-[11px] text-muted">no final number needed</span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {MATH_KEYS.map((k) => (
+                      <button
+                        key={k.label}
+                        type="button"
+                        onClick={() => insertMath(k.insert)}
+                        disabled={answerMutation.isPending}
+                        title={`Insert ${k.label}`}
+                        className="min-w-[2.2rem] px-2 py-1 rounded-md border border-border bg-white text-sm text-ink hover:bg-parchment disabled:opacity-50 transition-colors"
+                      >
+                        {k.label}
+                      </button>
+                    ))}
+                  </div>
+                  {draft.trim() && (
+                    <div className="mt-2 flex items-baseline gap-2">
+                      <span className="text-[11px] uppercase tracking-wide text-muted">Preview</span>
+                      <span
+                        className="text-base text-ink font-serif"
+                        // Student's own draft, HTML-escaped inside mathPreview before formatting.
+                        dangerouslySetInnerHTML={{ __html: mathPreview(draft) }}
+                      />
+                    </div>
+                  )}
+                </div>
+              )}
+
               <div className="flex gap-2 mt-2">
                 <button
                   onClick={toggleMic}

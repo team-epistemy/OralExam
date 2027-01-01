@@ -9,6 +9,8 @@ export interface ExamQuestion {
   // This position already holds a swapped-in question (alternate or stress
   // fallback) — the one-per-question alternate is spent.
   alternate_used?: boolean;
+  // P-Q: "quantitative" questions show the math input pad; "conceptual" (default) don't.
+  modality?: QuestionModality;
 }
 
 export interface StartExamResponse {

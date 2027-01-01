@@ -7468,7 +7468,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
 
                 with repo.conn.cursor() as cur:
                     cur.execute(
-                        """SELECT q.question_id, q.text, q.concept_ids, qsm.position
+                        """SELECT q.question_id, q.text, q.concept_ids, qsm.position, q.difficulty
                            FROM question_set_membership qsm
                            JOIN question q ON q.question_id = qsm.question_id
                            WHERE qsm.question_set_id = %s::uuid
@@ -7485,8 +7485,13 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 for qr in qrows:
                     concept_ids = qr[2] if isinstance(qr[2], list) else []
                     topic = concept_ids[0] if concept_ids else "general"
+                    # Modality (P-Q) rides in the difficulty JSONB; the client shows the
+                    # math pad for quantitative questions. Default conceptual.
+                    _qdiff = qr[4] if len(qr) > 4 else None
+                    _qdiff = _qdiff if isinstance(_qdiff, dict) else (_json.loads(_qdiff) if _qdiff else {})
                     q = {"question_id": str(qr[0]), "topic": topic, "text": qr[1],
-                         "index": qr[3], "alternate_used": False}
+                         "index": qr[3], "alternate_used": False,
+                         "modality": (_qdiff or {}).get("modality", "conceptual")}
                     ov = session_overrides.get(str(qr[3]))
                     if ov and ov.get("question_id"):
                         q.update(question_id=str(ov["question_id"]), text=ov.get("text") or qr[1],
