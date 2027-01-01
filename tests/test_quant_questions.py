@@ -229,3 +229,28 @@ def test_build_and_assign_requests_default_conceptual():
 
 def test_build_request_accepts_quantitative():
     assert H.BuildExamRequest(modality="quantitative").modality == "quantitative"
+
+
+# ── Hint ladder penalty (P-Q): apply_hint_penalty ────────────────────────────
+
+def test_hint_penalty_none_and_scaling():
+    from backend.constants import apply_hint_penalty, HINT_EDS_PENALTY, MAX_HINT_RUNGS
+    assert apply_hint_penalty(0.8, 0) == 0.8              # no hints → unchanged
+    assert apply_hint_penalty(0.8, 1) == round(0.8 - HINT_EDS_PENALTY, 4)
+    assert apply_hint_penalty(0.8, 2) == round(0.8 - 2 * HINT_EDS_PENALTY, 4)
+    # Capped at MAX_HINT_RUNGS — a 3rd hint costs nothing extra.
+    assert apply_hint_penalty(0.8, 5) == round(0.8 - MAX_HINT_RUNGS * HINT_EDS_PENALTY, 4)
+
+
+def test_hint_penalty_floors_at_zero_and_tolerates_bad_input():
+    from backend.constants import apply_hint_penalty
+    assert apply_hint_penalty(0.03, 1) == 0.0            # never below 0
+    assert apply_hint_penalty(0.8, None) == 0.8          # bad count → no penalty
+    assert apply_hint_penalty(0.8, -2) == 0.8
+
+
+def test_raw_is_hint_parses_flag():
+    assert H._raw_is_hint({"hint": True}) is True
+    assert H._raw_is_hint({"answered": False}) is False
+    assert H._raw_is_hint('{"hint": true}') is True
+    assert H._raw_is_hint(None) is False

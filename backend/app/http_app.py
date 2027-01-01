@@ -30,7 +30,7 @@ from backend.constants import (
     MAX_CHUNKS_FOR_GRAPH, MAX_CHUNKS_FOR_GENERATION,
     MAX_QUESTION_COUNT, MAX_ANSWER_LENGTH, LLM_MAX_TOKENS_GENERATION,
     LLM_MAX_TOKENS_EVALUATION, LLM_MAX_TOKENS_GRAPH,
-    compute_eds,
+    compute_eds, apply_hint_penalty, MAX_HINT_RUNGS,
     DEFAULT_MAX_ATTEMPTS, MAX_ATTEMPTS_LIMIT, DEFAULT_MAX_TURNS, MAX_TURNS_LIMIT,
     MIN_MATERIAL_WEEK, MAX_MATERIAL_WEEK,
     DEMO_LINK_DEFAULT_DAYS, DEMO_LINK_MAX_DAYS,
@@ -446,6 +446,37 @@ def _nonanswer_streak(repo, session_id, question_id, exclude_turn_id) -> int:
         else:
             break
     return streak
+
+
+def _count_hints(repo, session_id, question_index) -> int:
+    """Graded hints already given on this question (P-Q hint ladder). Counts turns
+    whose evaluation is flagged `hint` — used to cap the ladder and, at scoring time,
+    to apply the EDS penalty."""
+    try:
+        with repo.conn.cursor() as cur:
+            cur.execute(
+                """SELECT COUNT(*) FROM session_turn st
+                   JOIN evaluation e ON e.turn_id = st.turn_id
+                   WHERE st.session_id = %s::uuid AND st.turn_index = %s
+                         AND NOT COALESCE(st.replaced, false)
+                         AND COALESCE((e.raw_llm_output->>'hint')::boolean, false)""",
+                (session_id, question_index),
+            )
+            row = cur.fetchone()
+        return int(row[0]) if row else 0
+    except Exception:
+        repo.conn.rollback()
+        return 0
+
+
+def _raw_is_hint(raw) -> bool:
+    """True if a turn's raw_llm_output marks it as a graded hint (P-Q hint ladder)."""
+    import json as _json
+    try:
+        r = raw if isinstance(raw, dict) else (_json.loads(raw) if raw else {})
+        return bool(r.get("hint")) if isinstance(r, dict) else False
+    except Exception:
+        return False
 
 
 # Spoken-clarification prompt: when a student asks the examiner to clarify/rephrase
@@ -4443,6 +4474,8 @@ def _query_exam_results(repo, assignment_id: str, student_id: str,
         # question's sub-turns, so the max is the final.
         basis = [t for t in turns if not _replaced(t)] or turns
         eds = max((float(t[3] or 0) for t in basis), default=0.0)
+        # Hint-ladder penalty (P-Q): each graded hint on this question costs a little EDS.
+        eds = apply_hint_penalty(eds, sum(1 for t in basis if _raw_is_hint(t[4])))
         comp = next((t[5] for t in reversed(turns) if isinstance(t[5], dict)), None)
         feedback = next((fb for t in reversed(turns) if (fb := _extract_feedback(t[4]))), "")
         student_answers = [t[2] for t in turns if (t[2] or "").strip()]
@@ -7908,6 +7941,17 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         return {"answered": False, "adequate": False, "feedback": "",
                                 "probe": _MOVE_ON_ACK_LINE, "eds_delta": 0,
                                 "move_on": True}
+                    # Hint ladder (P-Q): on a quantitative question, when the student
+                    # stalls, give a graded hint (keep nudging toward an uncovered part)
+                    # instead of offering move-on — up to MAX_HINT_RUNGS. The hint is
+                    # recorded on this turn and costs a little EDS at scoring time.
+                    stalled = (
+                        not h_answered and not move_on
+                        and _nonanswer_streak(repo, session_id, question_id, actual_turn_id) >= 1)
+                    give_hint = (q_modality == "quantitative" and stalled
+                                 and _count_hints(repo, session_id, question_index) < MAX_HINT_RUNGS)
+                    h_offer_move_on = stalled and not give_hint
+
                     # Preliminary evaluation row; EDS score filled in by the async worker.
                     # eds_bucket must satisfy evaluation_bucket_chk (low|medium|high), so use
                     # a provisional bucket from answered/adequate; the async EDS overwrites it.
@@ -7916,6 +7960,8 @@ def _register_delivery(app: FastAPI, deps) -> None:
                               "feedback": h_feedback, "probe": h_probe,
                               "transcription_suspect": h_suspect,
                               "eds_pending": True, "eval_mode": "hybrid"}
+                    if give_hint:
+                        prelim["hint"] = True
                     prelim_bucket = ("high" if h_adequate
                                      else ("medium" if h_answered else "low"))
                     with repo.conn.cursor() as cur:
@@ -7936,16 +7982,15 @@ def _register_delivery(app: FastAPI, deps) -> None:
                                session_id, question_index, actual_turn_id, question_id,
                                question_text, expected_path, ctx, h_answered, h_adequate,
                                h_feedback, h_probe)
-                    # Can't-answer: after one probe on a non-answer, offer to move on.
-                    h_offer_move_on = (
-                        not h_answered and not move_on
-                        and _nonanswer_streak(repo, session_id, question_id, actual_turn_id) >= 1)
+                    # On a graded hint keep the nudge (h_probe); only offer move-on once
+                    # the ladder is spent (h_offer_move_on, computed above).
                     return {"answered": h_answered, "adequate": h_adequate,
                             "feedback": h_feedback,
                             "probe": _OFFER_MOVE_ON_LINE if h_offer_move_on else (
                                 _MOVE_ON_LINE if move_on else h_probe),
                             "eds_delta": 0, "eds_pending": True, "move_on": move_on,
                             "offer_move_on": h_offer_move_on,
+                            "hint": give_hint,
                             "transcription_suspect": h_suspect,
                             "max_turns": max_turns}
 
@@ -8246,7 +8291,8 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     cur.execute(
                         """SELECT st.turn_index,
                                   COALESCE(MAX(e.eds_score), 0) AS eds,
-                                  bool_or(COALESCE((e.raw_llm_output->>'eds_pending')::boolean, false)) AS pending
+                                  bool_or(COALESCE((e.raw_llm_output->>'eds_pending')::boolean, false)) AS pending,
+                                  COUNT(*) FILTER (WHERE COALESCE((e.raw_llm_output->>'hint')::boolean, false)) AS hints
                            FROM session_turn st
                            LEFT JOIN evaluation e ON e.turn_id = st.turn_id
                            WHERE st.session_id = %s::uuid AND NOT COALESCE(st.replaced, false)
@@ -8262,7 +8308,9 @@ def _register_delivery(app: FastAPI, deps) -> None:
                            ORDER BY st.turn_index, e.eds_score DESC""",
                         (session_id,))
                     comps = {r[0]: (r[1] if isinstance(r[1], dict) else None) for r in cur.fetchall()}
-                questions = [{"question_index": r[0], "eds": float(r[1] or 0),
+                # Apply the hint-ladder penalty so the live gauge matches the final score.
+                questions = [{"question_index": r[0],
+                              "eds": apply_hint_penalty(float(r[1] or 0), r[3] if len(r) > 3 else 0),
                               "pending": bool(r[2]), "components": comps.get(r[0])}
                              for r in rows]
                 return {"questions": questions}

@@ -39,6 +39,9 @@ export interface AnswerResponse {
   // Per-question follow-up budget (P-Q-2): scales with the question's complexity,
   // capped by the assignment max. Drives the "Turn X of N" display and the advance.
   max_turns?: number;
+  // P-Q hint ladder: this examiner reply is a graded hint (a nudge on a stall) and
+  // costs a little EDS. Shown with a "Hint" badge.
+  hint?: boolean;
   // Examiner gave up probing a stuck question (repeated answer) → advance.
   move_on?: boolean;
   // Student couldn't answer after one scaffolding probe → stop probing and OFFER

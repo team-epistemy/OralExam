@@ -165,6 +165,20 @@ def test_one_questions_probe_turns_collapse_to_a_single_result():
         ("student", "a2"), ("evaluator", "better")]
 
 
+def test_hint_turns_apply_the_eds_penalty():
+    """A graded hint on a question costs a little EDS (P-Q hint ladder): the final
+    score is the question's max coverage minus the capped hint penalty."""
+    comp = {"node_score": 0.8, "edge_score": 0.0, "r_gate": 1.0, "gen_score": 0.5}
+    # Two turns on one question: a hint nudge, then the full answer.
+    hint = ("q1", "Explain X", "a1", 0.4, {"feedback": "nudge", "hint": True}, comp, ["c"], False)
+    final = ("q1", "Explain X", "a2", 0.8, {"feedback": "good"}, comp, ["c"], False)
+    rows = [("s1", "completed", None), [hint, final], None, ("1",), ("practice",), None]
+    out = _query_exam_results(_Repo(rows), "a1", "stud@x.edu", for_student=True)
+    # max coverage 0.8 → 80, minus 5 for the single hint → 75.
+    assert out["question_results"][0]["score"] == 75
+    assert out["score"] == 75
+
+
 def test_replaced_turns_are_shown_but_left_out_of_the_score():
     """A question swapped for an alternate: its old turn stays in the transcript
     (marked replaced) but the score averages only the alternate's turns."""

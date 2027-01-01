@@ -22,6 +22,8 @@ import { DEFAULT_MAX_TURNS, TIMER_WARNING_SECONDS, TIMER_CRITICAL_SECONDS } from
 interface Turn {
   role: 'evaluator' | 'student';
   text: string;
+  // P-Q: this examiner turn was a graded hint (costs a little EDS) — shown with a badge.
+  hint?: boolean;
 }
 
 interface QuestionState {
@@ -1222,7 +1224,7 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
             if (idx !== questionIndex) return q;
             return {
               ...q,
-              turns: [...q.turns, { role: 'evaluator', text: bubble }],
+              turns: [...q.turns, { role: 'evaluator', text: bubble, hint: !!data.hint }],
               attempts: attempt,
               attempted: true,
               done: advance,
@@ -2054,17 +2056,24 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
                 className={`flex flex-col ${t.role === 'student' ? 'items-end' : 'items-start'}`}
               >
                 <span
-                  className={`text-[10px] font-bold uppercase tracking-wide mb-1 ${
+                  className={`text-[10px] font-bold uppercase tracking-wide mb-1 flex items-center gap-1.5 ${
                     t.role === 'student' ? 'text-gold' : 'text-navy'
                   }`}
                 >
                   {t.role === 'student' ? 'You' : 'Evaluator'}
+                  {t.hint && (
+                    <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-700 text-[9px] font-semibold normal-case">
+                      Hint · −5 EDS
+                    </span>
+                  )}
                 </span>
                 <div
                   className={`max-w-[85%] px-4 py-3 text-sm leading-relaxed whitespace-pre-wrap rounded-xl ${
                     t.role === 'student'
                       ? 'bg-navy text-white rounded-br-sm'
-                      : 'bg-parchment/60 border border-border text-ink rounded-bl-sm'
+                      : t.hint
+                        ? 'bg-amber-50 border border-amber-200 text-ink rounded-bl-sm'
+                        : 'bg-parchment/60 border border-border text-ink rounded-bl-sm'
                   }`}
                 >
                   {t.text}
