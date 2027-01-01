@@ -8326,6 +8326,14 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 api = factory.build_api(d["settings"], repo, d["storage"], d["queue"])
                 caller = api.caller_for_org(x_user_id, x_role, x_org_name)
                 repo.set_tenant(caller.org_id)
+                # A student may read only their OWN session's live EDS.
+                with repo.conn.cursor() as cur:
+                    cur.execute("SELECT student_id, course_id FROM exam_session WHERE session_id = %s::uuid",
+                                (session_id,))
+                    srow = cur.fetchone()
+                if not srow:
+                    raise AuthorizationError("session not found")
+                _require_own_session(repo, caller, srow[0], srow[1])
                 with repo.conn.cursor() as cur:
                     # One row per question (turn_index); EDS is cumulative across a
                     # question's sub-turns, so MAX is the current score. pending = any
