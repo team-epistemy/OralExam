@@ -1333,10 +1333,14 @@ export default function TakeExam(props: { assignmentId?: string; preview?: boole
       } catch { /* audio is best-effort; answer must still submit */ }
       answerMutation.mutate({ questionIndex: current, text: studentText, audioKey,
                               finalAnswer: showFinalAnswer ? (finalAnswer.trim() || undefined) : undefined });
-      setFinalAnswer('');
+      // Keep the typed number across this question's sub-turns (cleared on question
+      // change) so the highest-coverage turn also carries the execution credit.
     })();
   }, [draft, current, answerMutation, scrollBottom, timerExpired, stopMic,
       qData, isDemo, sessionId, stopRecordingAndGetBlob, showFinalAnswer, finalAnswer]);
+
+  // Clear the typed final answer when moving to a different question.
+  useEffect(() => { setFinalAnswer(''); }, [current]);
 
   // ── Per-answer time limit (optional, professor-set; off by default) ────────
   // Each examiner turn (question or follow-up probe) gets its own countdown.

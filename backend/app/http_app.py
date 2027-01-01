@@ -31,7 +31,7 @@ from backend.constants import (
     MAX_QUESTION_COUNT, MAX_ANSWER_LENGTH, LLM_MAX_TOKENS_GENERATION,
     LLM_MAX_TOKENS_EVALUATION, LLM_MAX_TOKENS_GRAPH,
     compute_eds, apply_hint_penalty, HINT_EDS_PENALTY, MAX_HINT_RUNGS,
-    safe_eval_arithmetic,
+    safe_eval_arithmetic, blend_execution, EXECUTION_WEIGHT_MAX,
     DEFAULT_MAX_ATTEMPTS, MAX_ATTEMPTS_LIMIT, DEFAULT_MAX_TURNS, MAX_TURNS_LIMIT,
     MIN_MATERIAL_WEEK, MAX_MATERIAL_WEEK,
     DEMO_LINK_DEFAULT_DAYS, DEMO_LINK_MAX_DAYS,
@@ -681,7 +681,7 @@ def build_examiner_eds_prompt(question_text, expected_path) -> str:
 def _run_hybrid_eds_bg(settings, org_id, course_id, student_id, session_id,
                        question_index, actual_turn_id, question_id, question_text,
                        expected_path, ctx_text, answered, adequate, feedback, probe,
-                       final_answer=None, hint=False):
+                       final_answer=None, hint=False, execution_weight=0.0):
     """Background: score EDS on Sonnet off the request's critical path, then update the
     turn's evaluation row + question_eds_aggregate. Mirrors the synchronous EDS-formula
     math; best-effort (a failure leaves the prelim 'pending' evaluation in place)."""
@@ -742,6 +742,12 @@ def _run_hybrid_eds_bg(settings, org_id, course_id, student_id, session_id,
         # Correctness-only EDS: concepts (node) + multi-concept links (edge) +
         # depth (gen). No authenticity/R gate — see constants.compute_eds.
         eds_question = compute_eds(agg_node_score, agg_edge_score, agg_gen)
+        # P-Q execution weight (slice 3): blend in the final-answer score when the
+        # assignment weights it and this question has a verified expected answer. Inert
+        # at weight 0 (the default). Hint penalty is applied later, at read time.
+        _exec = _execution_score(expected_path, final_answer)
+        if _exec is not None:
+            eds_question = blend_execution(eds_question, _exec, execution_weight)
 
         eds_components_data = {
             "node_score": node_score, "edge_score": edge_score, "r_gate": R,
@@ -906,6 +912,46 @@ def _verify_execution(path: dict) -> dict:
         cleaned["unit"] = str(ex["unit"])[:16]
     out["execution"] = cleaned
     return out
+
+
+def _parse_final_answer(text):
+    """Parse a student's TYPED final answer to a float, leniently (strip $, %, thousands
+    commas, whitespace; accept scientific notation). Returns None if not a number."""
+    if text is None:
+        return None
+    s = str(text).strip().replace(",", "").replace("$", "").replace("%", "").replace(" ", "")
+    if not s:
+        return None
+    try:
+        return float(s)
+    except (TypeError, ValueError):
+        return None
+
+
+def _execution_score(expected_path, final_answer_text):
+    """Execution component for a quantitative turn (P-Q slice 3), or None when it does
+    not apply (no verified expected answer on the question).
+
+    Returns 1.0 if the typed answer is within the expected value's tolerance, else 0.0 —
+    including 0.0 when no number was typed (the student was asked for one). Typed-only:
+    the caller passes the typed field, never a transcribed spoken number.
+    """
+    ex = (expected_path or {}).get("execution") if isinstance(expected_path, dict) else None
+    if not isinstance(ex, dict) or ex.get("value") is None:
+        return None
+    try:
+        expected = float(ex["value"])
+    except (TypeError, ValueError):
+        return None
+    got = _parse_final_answer(final_answer_text)
+    if got is None:
+        return 0.0
+    try:
+        rel = float(ex.get("rel_tol", 0.01))
+    except (TypeError, ValueError):
+        rel = 0.01
+    tol = max(abs(expected) * rel, 1e-6)   # abs floor so values near 0 still compare
+    return 1.0 if abs(got - expected) <= tol else 0.0
 
 
 def _generate_expected_path(settings, question_text: str, concept_labels: list,
@@ -8151,10 +8197,12 @@ def _register_delivery(app: FastAPI, deps) -> None:
                              _json.dumps(prelim)),
                         )
                     repo.conn.commit()
+                    _exec_weight = float((a_config or {}).get("execution_weight") or 0.0) \
+                        if isinstance(a_config, dict) else 0.0
                     _bg_thread(_run_hybrid_eds_bg, settings, org_id, course_id, caller.user_id,
                                session_id, question_index, actual_turn_id, question_id,
                                question_text, expected_path, ctx, h_answered, h_adequate,
-                               h_feedback, h_probe, final_answer, give_hint)
+                               h_feedback, h_probe, final_answer, give_hint, _exec_weight)
                     # On a graded hint keep the nudge (h_probe); only offer move-on once
                     # the ladder is spent (h_offer_move_on, computed above).
                     return {"answered": h_answered, "adequate": h_adequate,
@@ -8346,6 +8394,13 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 # Correctness-only EDS: concepts (node) + multi-concept links
                 # (edge) + depth (gen). No authenticity/R gate — compute_eds.
                 eds_question = compute_eds(agg_node_score, agg_edge_score, agg_gen)
+                # P-Q execution weight (slice 3): blend in the final-answer score (inert
+                # at weight 0). Hint penalty is applied later at read time.
+                _exec = _execution_score(expected_path, final_answer)
+                if _exec is not None:
+                    _exec_weight = float((a_config or {}).get("execution_weight") or 0.0) \
+                        if isinstance(a_config, dict) else 0.0
+                    eds_question = blend_execution(eds_question, _exec, _exec_weight)
 
                 # ── Store EDS components in evaluation ────────────────────
                 eds_components_data = {

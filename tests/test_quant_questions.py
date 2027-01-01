@@ -403,3 +403,47 @@ def test_settings_request_accepts_execution_weight():
     from pydantic import ValidationError
     with pytest.raises(ValidationError):
         H.AssignmentSettingsRequest(execution_weight=0.5)
+
+
+# ── Execution model (slice 3): blend_execution + _execution_score ────────────
+
+def test_blend_execution_inert_at_zero():
+    from backend.constants import blend_execution
+    assert blend_execution(0.8, 1.0, 0.0) == 0.8      # default weight → unchanged
+    assert blend_execution(0.8, 0.0, 0.0) == 0.8
+    assert blend_execution(0.8, 1.0, None) == 0.8     # bad weight → unchanged
+
+
+def test_blend_execution_mixes_and_clamps():
+    from backend.constants import blend_execution
+    assert blend_execution(0.5, 1.0, 0.10) == 0.55    # 0.9*0.5 + 0.1*1.0
+    assert blend_execution(0.8, 0.0, 0.10) == 0.72    # 0.9*0.8 + 0
+    # weight above the cap is clamped to 0.10.
+    assert blend_execution(0.5, 1.0, 0.9) == 0.55
+
+
+def test_parse_final_answer_lenient():
+    assert H._parse_final_answer("$12,775.46") == pytest.approx(12775.46)
+    assert H._parse_final_answer(" 19.56% ") == pytest.approx(19.56)
+    assert H._parse_final_answer("1.2e3") == 1200.0
+    assert H._parse_final_answer("not a number") is None
+    assert H._parse_final_answer("") is None and H._parse_final_answer(None) is None
+
+
+def _exec_path(value, rel_tol=0.01):
+    return {"execution": {"formula": "x", "value": value, "rel_tol": rel_tol}}
+
+
+def test_execution_score_within_tolerance():
+    assert H._execution_score(_exec_path(12775.46), "12775") == 1.0      # within 1%
+    assert H._execution_score(_exec_path(12775.46), "12000") == 0.0      # outside 1%
+    assert H._execution_score(_exec_path(100.0, rel_tol=0.05), "103") == 1.0  # within 5%
+
+
+def test_execution_score_missing_answer_is_zero_and_noop_without_block():
+    # Weighted but no typed number → 0 (the student was asked).
+    assert H._execution_score(_exec_path(826.0), None) == 0.0
+    assert H._execution_score(_exec_path(826.0), "") == 0.0
+    # No execution block (conceptual, or unverifiable quant) → not applicable.
+    assert H._execution_score({"nodes": []}, "826") is None
+    assert H._execution_score({}, "826") is None
