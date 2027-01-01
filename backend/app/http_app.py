@@ -680,7 +680,8 @@ def build_examiner_eds_prompt(question_text, expected_path) -> str:
 
 def _run_hybrid_eds_bg(settings, org_id, course_id, student_id, session_id,
                        question_index, actual_turn_id, question_id, question_text,
-                       expected_path, ctx_text, answered, adequate, feedback, probe):
+                       expected_path, ctx_text, answered, adequate, feedback, probe,
+                       final_answer=None, hint=False):
     """Background: score EDS on Sonnet off the request's critical path, then update the
     turn's evaluation row + question_eds_aggregate. Mirrors the synchronous EDS-formula
     math; best-effort (a failure leaves the prelim 'pending' evaluation in place)."""
@@ -753,6 +754,12 @@ def _run_hybrid_eds_bg(settings, org_id, course_id, student_id, session_id,
         eval_data = {"answered": answered, "adequate": adequate, "feedback": feedback,
                      "probe": probe, "eds_delta": int(eds_question * 10),
                      "eds_question": eds_question, "eval_mode": "hybrid"}
+        # Preserve the prelim's flags across this overwrite (else the live hybrid path
+        # loses them): the graded-hint marker (P-Q hint ladder) and the typed final answer.
+        if hint:
+            eval_data["hint"] = True
+        if final_answer is not None:
+            eval_data["final_answer"] = final_answer
         with conn.cursor() as cur:
             cur.execute(
                 """INSERT INTO evaluation
@@ -6639,6 +6646,10 @@ class SubmitAnswerRequest(BaseModel):
     answer_text: str = Field(..., min_length=1, max_length=MAX_ANSWER_LENGTH)
     # S3 key of the recorded spoken answer (from answer-audio-url), if captured.
     audio_key: Optional[str] = Field(default=None, max_length=512)
+    # P-Q execution model (slice 2): the student's optional TYPED final numeric answer
+    # for a quantitative question. Captured only; scored in slice 3 (execution weight).
+    # Typed-only — a spoken number is never parsed here (speech-to-text mangles digits).
+    final_answer: Optional[str] = Field(default=None, max_length=128)
 
 
 class AlternateQuestionRequest(BaseModel):
@@ -6676,6 +6687,10 @@ class AssignmentSettingsRequest(BaseModel):
     # (HINT_EDS_PENALTY / MAX_HINT_RUNGS). hint_penalty is a 0..1 EDS fraction.
     hint_penalty: Optional[float] = Field(default=None, ge=0.0, le=0.5)
     max_hint_rungs: Optional[int] = Field(default=None, ge=0, le=5)
+    # Execution weight (P-Q): fraction of a quantitative question's EDS that the final
+    # numeric answer is worth (0..EXECUTION_WEIGHT_MAX). 0/null ⇒ the number isn't scored
+    # (default) and the student sees no Final-answer field. Scoring lands in slice 3.
+    execution_weight: Optional[float] = Field(default=None, ge=0.0, le=0.10)
 
 
 class IntegrityEventRequest(BaseModel):
@@ -6917,6 +6932,10 @@ def _register_delivery(app: FastAPI, deps) -> None:
                                                            row[4] if isinstance(row[4], dict) else {}),
                     "attempts_used": attempts_used,
                     "max_turns": effective_max_turns(row[4] if isinstance(row[4], dict) else {}),
+                    # P-Q execution weight (0 default): >0 ⇒ quant questions show a typed
+                    # Final-answer field. Slice 2 captures it; slice 3 scores it.
+                    "execution_weight": float((row[4] or {}).get("execution_weight") or 0.0)
+                                        if isinstance(row[4], dict) else 0.0,
                     # Org UI flag: does the student exam render the probe before TTS audio.
                     "text_first": get_text_first(repo, caller.org_id),
                 }
@@ -6982,6 +7001,12 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     elif "max_hint_rungs" in req.model_fields_set:
                         config.pop("max_hint_rungs", None)
 
+                    # Execution weight (P-Q): set/clear like the others.
+                    if req.execution_weight is not None:
+                        config["execution_weight"] = req.execution_weight
+                    elif "execution_weight" in req.model_fields_set:
+                        config.pop("execution_weight", None)
+
                     # Parse / clear the deadline. "" or null clears it.
                     set_deadline = "deadline_at" in req.model_fields_set
                     deadline_val = None
@@ -7010,7 +7035,8 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         "max_attempts": config.get("max_attempts"),
                         "max_turns": config.get("max_turns"),
                         "hint_penalty": config.get("hint_penalty"),
-                        "max_hint_rungs": config.get("max_hint_rungs")}
+                        "max_hint_rungs": config.get("max_hint_rungs"),
+                        "execution_weight": config.get("execution_weight")}
             finally:
                 _release_repo(d, repo)
         return _guard(deps, _do)
@@ -7635,7 +7661,8 @@ def _register_delivery(app: FastAPI, deps) -> None:
 
                 with repo.conn.cursor() as cur:
                     cur.execute(
-                        """SELECT q.question_id, q.text, q.concept_ids, qsm.position, q.difficulty
+                        """SELECT q.question_id, q.text, q.concept_ids, qsm.position, q.difficulty,
+                                  q.expected_path
                            FROM question_set_membership qsm
                            JOIN question q ON q.question_id = qsm.question_id
                            WHERE qsm.question_set_id = %s::uuid
@@ -7656,9 +7683,15 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     # math pad for quantitative questions. Default conceptual.
                     _qdiff = qr[4] if len(qr) > 4 else None
                     _qdiff = _qdiff if isinstance(_qdiff, dict) else (_json.loads(_qdiff) if _qdiff else {})
+                    # has_execution: the question carries a verified expected numeric answer
+                    # (P-Q execution model) — the client shows the Final-answer field when the
+                    # assignment also weights execution.
+                    _qep = qr[5] if len(qr) > 5 else None
+                    _qep = _qep if isinstance(_qep, dict) else (_json.loads(_qep) if _qep else {})
                     q = {"question_id": str(qr[0]), "topic": topic, "text": qr[1],
                          "index": qr[3], "alternate_used": False,
-                         "modality": (_qdiff or {}).get("modality", "conceptual")}
+                         "modality": (_qdiff or {}).get("modality", "conceptual"),
+                         "has_execution": isinstance((_qep or {}).get("execution"), dict)}
                     ov = session_overrides.get(str(qr[3]))
                     if ov and ov.get("question_id"):
                         q.update(question_id=str(ov["question_id"]), text=ov.get("text") or qr[1],
@@ -7867,6 +7900,9 @@ def _register_delivery(app: FastAPI, deps) -> None:
                                    WHERE table_name='session_turn' AND column_name='audio_key'""")
                     has_audio_col = cur.fetchone() is not None
                 audio_key = (req.audio_key or None) if has_audio_col else None
+                # P-Q execution model (slice 2): the student's optional typed final answer,
+                # stashed on this turn's evaluation raw_llm_output for slice-3 scoring.
+                final_answer = (req.final_answer or "").strip() or None
 
                 with repo.conn.cursor() as cur:
                     # Each sub-turn is its own row (unique on session+turn+sub_turn),
@@ -8097,6 +8133,8 @@ def _register_delivery(app: FastAPI, deps) -> None:
                               "eds_pending": True, "eval_mode": "hybrid"}
                     if give_hint:
                         prelim["hint"] = True
+                    if final_answer is not None:
+                        prelim["final_answer"] = final_answer
                     prelim_bucket = ("high" if h_adequate
                                      else ("medium" if h_answered else "low"))
                     with repo.conn.cursor() as cur:
@@ -8116,7 +8154,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     _bg_thread(_run_hybrid_eds_bg, settings, org_id, course_id, caller.user_id,
                                session_id, question_index, actual_turn_id, question_id,
                                question_text, expected_path, ctx, h_answered, h_adequate,
-                               h_feedback, h_probe)
+                               h_feedback, h_probe, final_answer, give_hint)
                     # On a graded hint keep the nudge (h_probe); only offer move-on once
                     # the ladder is spent (h_offer_move_on, computed above).
                     return {"answered": h_answered, "adequate": h_adequate,
@@ -8215,6 +8253,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                         "probe": probe,
                         "eds_delta": eds_delta,
                         "transcription_suspect": transcription_suspect,
+                        **({"final_answer": final_answer} if final_answer is not None else {}),
                     }
                     with repo.conn.cursor() as cur:
                         cur.execute(
@@ -8329,6 +8368,7 @@ def _register_delivery(app: FastAPI, deps) -> None:
                     "eds_delta": int(eds_question * 10),
                     "eds_question": eds_question,
                     "transcription_suspect": transcription_suspect,
+                    **({"final_answer": final_answer} if final_answer is not None else {}),
                 }
                 with repo.conn.cursor() as cur:
                     cur.execute(

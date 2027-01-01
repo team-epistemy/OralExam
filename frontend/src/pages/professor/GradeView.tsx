@@ -228,7 +228,7 @@ export default function GradeView() {
 
   // Deadline / time-limit / attempts settings (P-S-4.1).
   const settingsMutation = useMutation({
-    mutationFn: (body: { deadline_at?: string | null; time_limit_minutes?: number | null; max_attempts?: number | null; max_turns?: number | null; hint_penalty?: number | null; max_hint_rungs?: number | null }) =>
+    mutationFn: (body: { deadline_at?: string | null; time_limit_minutes?: number | null; max_attempts?: number | null; max_turns?: number | null; hint_penalty?: number | null; max_hint_rungs?: number | null; execution_weight?: number | null }) =>
       updateAssignmentSettings(assignmentId!, body),
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['assignment', assignmentId] });
@@ -395,6 +395,7 @@ export default function GradeView() {
           maxTurns={(assignment?.config?.['max_turns'] as number | undefined) ?? null}
           hintPenalty={(assignment?.config?.['hint_penalty'] as number | undefined) ?? null}
           maxHintRungs={(assignment?.config?.['max_hint_rungs'] as number | undefined) ?? null}
+          executionWeight={(assignment?.config?.['execution_weight'] as number | undefined) ?? null}
           defaultAttempts={defaultAttemptsFor(assignment?.assignment_type)}
           saving={settingsMutation.isPending}
           onClose={() => setShowSettings(false)}
@@ -444,7 +445,7 @@ function toLocalInput(iso: string | null): string {
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}T${p(d.getHours())}:${p(d.getMinutes())}`;
 }
 
-function SettingsModal({ deadlineAt, timeLimit, maxAttempts, maxTurns, hintPenalty, maxHintRungs, defaultAttempts, saving, onClose, onSave }: {
+function SettingsModal({ deadlineAt, timeLimit, maxAttempts, maxTurns, hintPenalty, maxHintRungs, executionWeight, defaultAttempts, saving, onClose, onSave }: {
   deadlineAt: string | null;
   timeLimit: number | null;
   maxAttempts: number | null;
@@ -453,11 +454,13 @@ function SettingsModal({ deadlineAt, timeLimit, maxAttempts, maxTurns, hintPenal
   // P-Q hint-ladder tuning (quantitative): EDS % cost per hint, and how many hints.
   hintPenalty: number | null;
   maxHintRungs: number | null;
+  // P-Q execution weight: % of a quant question's EDS the final number is worth (0 = off).
+  executionWeight: number | null;
   // Applied when Attempts is left blank (DEFAULT_MAX_ATTEMPTS by type).
   defaultAttempts: number;
   saving: boolean;
   onClose: () => void;
-  onSave: (body: { deadline_at: string | null; time_limit_minutes: number | null; max_attempts: number | null; max_turns: number | null; hint_penalty: number | null; max_hint_rungs: number | null }) => void;
+  onSave: (body: { deadline_at: string | null; time_limit_minutes: number | null; max_attempts: number | null; max_turns: number | null; hint_penalty: number | null; max_hint_rungs: number | null; execution_weight: number | null }) => void;
 }) {
   const [deadline, setDeadline] = useState(toLocalInput(deadlineAt));
   const [limit, setLimit] = useState(timeLimit != null ? String(timeLimit) : '');
@@ -466,6 +469,8 @@ function SettingsModal({ deadlineAt, timeLimit, maxAttempts, maxTurns, hintPenal
   // hintPenalty is stored as a 0..1 fraction; show it to the professor as a percentage.
   const [hintPct, setHintPct] = useState(hintPenalty != null ? String(Math.round(hintPenalty * 100)) : '');
   const [rungs, setRungs] = useState(maxHintRungs != null ? String(maxHintRungs) : '');
+  // executionWeight is a 0..0.10 fraction; shown as a percentage.
+  const [execPct, setExecPct] = useState(executionWeight != null ? String(Math.round(executionWeight * 100)) : '');
 
   const save = () => onSave({
     // local datetime → UTC ISO; empty clears the deadline
@@ -475,6 +480,7 @@ function SettingsModal({ deadlineAt, timeLimit, maxAttempts, maxTurns, hintPenal
     max_turns: turns ? Number(turns) : null,
     hint_penalty: hintPct ? Number(hintPct) / 100 : null,
     max_hint_rungs: rungs ? Number(rungs) : null,
+    execution_weight: execPct ? Number(execPct) / 100 : null,
   });
 
   return (
@@ -524,6 +530,12 @@ function SettingsModal({ deadlineAt, timeLimit, maxAttempts, maxTurns, hintPenal
               <span className="text-[11px] text-gray-400">Max graded hints before moving on (0–5). Blank = 2.</span>
             </label>
           </div>
+          <label className="block">
+            <span className="text-xs font-medium text-gray-600">Final-answer weight (%)</span>
+            <input type="number" min={0} max={10} value={execPct} onChange={(e) => setExecPct(e.target.value)} placeholder="off (0)"
+                   className="mt-1 w-full border border-gray-300 rounded-lg px-3 py-2 text-sm" />
+            <span className="text-[11px] text-gray-400">How much a quantitative question's final number counts (0–10%). Blank/0 = scored on reasoning only; students see a Final-answer field when above 0.</span>
+          </label>
         </div>
         <div className="flex justify-end gap-2 px-5 py-4 border-t border-gray-100">
           <button onClick={onClose} className="px-4 py-2 text-sm text-gray-600 hover:text-gray-900">Cancel</button>

@@ -11,6 +11,9 @@ export interface ExamQuestion {
   alternate_used?: boolean;
   // P-Q: "quantitative" questions show the math input pad; "conceptual" (default) don't.
   modality?: QuestionModality;
+  // P-Q execution model: the question carries a verified expected numeric answer, so the
+  // Final-answer field can be shown (when the assignment also weights execution).
+  has_execution?: boolean;
 }
 
 export interface StartExamResponse {
@@ -109,11 +112,13 @@ export async function submitAnswer(
   questionIndex: number,
   answerText: string,
   audioKey?: string,
+  finalAnswer?: string,   // P-Q: typed final numeric answer for a quantitative question
 ): Promise<AnswerResponse> {
   return post<AnswerResponse>(`/api/sessions/${sessionId}/answer`, {
     question_index: questionIndex,
     answer_text: answerText,
     ...(audioKey ? { audio_key: audioKey } : {}),
+    ...(finalAnswer ? { final_answer: finalAnswer } : {}),
   });
 }
 

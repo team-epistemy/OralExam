@@ -386,3 +386,20 @@ def test_verify_execution_noop_and_tolerance_defaults():
     assert d["execution"]["value"] == 4.0 and d["execution"]["rel_tol"] == 0.01
     c = H._verify_execution({"execution": {"formula": "2*2", "rel_tol": 5}})
     assert c["execution"]["rel_tol"] == 0.5
+
+
+# ── Execution model (slice 2): final-answer capture + execution_weight knob ──
+
+def test_submit_answer_request_accepts_final_answer():
+    r = H.SubmitAnswerRequest(question_index=0, answer_text="PV = 1000/1.1^2", final_answer="826.45")
+    assert r.final_answer == "826.45"
+    assert H.SubmitAnswerRequest(question_index=0, answer_text="x").final_answer is None
+
+
+def test_settings_request_accepts_execution_weight():
+    assert H.AssignmentSettingsRequest(execution_weight=0.1).execution_weight == 0.1
+    assert H.AssignmentSettingsRequest().execution_weight is None  # omitted = unchanged
+    # Out of range rejected (cap is 0.10).
+    from pydantic import ValidationError
+    with pytest.raises(ValidationError):
+        H.AssignmentSettingsRequest(execution_weight=0.5)
