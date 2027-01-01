@@ -19,6 +19,10 @@ import pytest
 os.environ.setdefault("EPISTEMY_ACCOUNT", "000000000000")
 os.environ.setdefault("AWS_REGION", "us-west-2")
 
+# CI installs only the lean requirements.txt (no fastapi). http_app imports fastapi at
+# module load, so skip this whole module there — matching the other http_app tests.
+pytest.importorskip("fastapi")
+
 from backend.app import http_app as H  # noqa: E402
 
 
