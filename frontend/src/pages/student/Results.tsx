@@ -81,8 +81,23 @@ export default function Results() {
             </div>
           )}
 
-          {data.feedback && (
-            <div className="bg-blue-50 border border-blue-100 rounded-xl p-4 text-sm text-blue-900">{data.feedback}</div>
+          {/* Two feedback variants side by side, for the pilot comparison. Feedback 1
+              is the existing summary; Feedback 2 says what a full score still needs. */}
+          {(data.feedback || data.feedback_v2) && (
+            <div className="grid gap-3 sm:grid-cols-2">
+              {data.feedback && (
+                <div className="bg-blue-50 border border-blue-100 rounded-xl p-4">
+                  <p className="text-xs font-semibold uppercase tracking-wide text-blue-700/70 mb-1.5">Feedback 1</p>
+                  <p className="text-sm text-blue-900">{data.feedback}</p>
+                </div>
+              )}
+              {data.feedback_v2 && (
+                <div className="bg-emerald-50 border border-emerald-100 rounded-xl p-4">
+                  <p className="text-xs font-semibold uppercase tracking-wide text-emerald-700/70 mb-1.5">Feedback 2 · What a full score needs</p>
+                  <p className="text-sm text-emerald-900">{data.feedback_v2}</p>
+                </div>
+              )}
+            </div>
           )}
 
           {/* Weakest sub-topics, named specifically (S-C-5.3) */}
@@ -112,7 +127,17 @@ export default function Results() {
                     )}
                   </div>
                   {q.answer && <p className="mt-1 text-sm text-gray-600"><span className="text-gray-400">Your answer:</span> {q.answer}</p>}
-                  {q.feedback && <p className="mt-1 text-xs text-gray-500 italic">{q.feedback}</p>}
+                  {q.feedback && (
+                    <p className="mt-1.5 text-xs text-gray-500 italic">
+                      <span className="not-italic font-semibold text-gray-400">Feedback 1 · </span>{q.feedback}
+                    </p>
+                  )}
+                  {q.feedback_v2 && (
+                    <div className="mt-2 rounded-lg bg-emerald-50 border border-emerald-100 px-3 py-2">
+                      <p className="text-[11px] font-semibold uppercase tracking-wide text-emerald-700/70">Feedback 2 · What a full score needs</p>
+                      <p className="mt-0.5 text-xs text-emerald-900 leading-relaxed">{q.feedback_v2}</p>
+                    </div>
+                  )}
                 </li>
               ))}
             </ol>

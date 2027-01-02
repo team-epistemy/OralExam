@@ -183,6 +183,10 @@ export interface ExamResult {
   total_questions: number;
   questions_answered: number;
   feedback: string;
+  // Feedback 2 (session level): the "what a full score still needs" narrative, shown
+  // alongside `feedback` so the two variants can be compared. Empty string when the
+  // session isn't finished, or withheld with the score on an unreleased graded item.
+  feedback_v2?: string;
   components?: EDSComponents | null;
   // Weakest sub-topics, named specifically (S-C-5.3); empty until a grade is released
   // on graded items. Lowest-first, at most two.
@@ -193,6 +197,9 @@ export interface ExamResult {
     answer: string;
     score?: number;
     feedback?: string;
+    // Feedback 2 (per answer): 2-3 sentences naming what this answer still needs for
+    // full credit. Absent when the question has no rubric (no expected_path).
+    feedback_v2?: string;
     components?: EDSComponents | null;
     // One entry per question (probe turns grouped). The full exchange — student
     // answers and examiner replies in order — for a faithful transcript. Evaluator

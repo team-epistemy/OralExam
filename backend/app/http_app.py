@@ -83,6 +83,11 @@ from backend.app.join_links import evaluate_join_link as _join_status
 from backend.app.session_token import mint as _mint_session
 from backend.app.gap_notes import prereq_trace as _prereq_trace, cluster_errors as _cluster_errors, compose_gap_note as _compose_gap_note, GAP_TARGET as _GAP_TARGET, upstream_concepts as _upstream_concepts, prereq_trace_reconciled as _prereq_trace_reconciled, upstream_concepts_reconciled as _upstream_concepts_reconciled
 from backend.app.causal_links import build_branches as _build_branches, weeks_from_sessions as _weeks_from_sessions
+from backend.app.feedback_v2 import (
+    FEEDBACK_V2_VERSION, rubric_diff, recurring_gaps, parse_reply,
+    fallback_answer_body, fallback_overall_body,
+    build_prompt as build_fb2_prompt, build_user_message as build_fb2_user_message,
+)
 from backend.db.postgres import PostgresRepository
 from backend.app import course_access as _ca
 
@@ -4538,8 +4543,12 @@ def _withhold_unreleased(results: dict) -> dict:
         "components": None,
         "focus_areas": [],   # derived from the withheld scores — hide until released
         "feedback": "Your professor hasn't released your grade yet.",
+        # Feedback 2 names rubric concepts the student never produced — an answer key
+        # for a retake on an item whose grade isn't out yet. Withheld with the score.
+        "feedback_v2": "",
         "question_results": [
-            {**{k: v for k, v in q.items() if k not in ("score", "components", "feedback")},
+            {**{k: v for k, v in q.items()
+                if k not in ("score", "components", "feedback", "feedback_v2")},
              # The exchange carries examiner feedback too — withhold those turns, keep
              # the student's own answers (consistent with keeping `answer`).
              **({"exchange": [t for t in q["exchange"] if t.get("role") == "student"]}
@@ -4549,12 +4558,98 @@ def _withhold_unreleased(results: dict) -> dict:
     }
 
 
+def _feedback_v2(repo, settings, org_id, session_id: str, items: list,
+                 answered: int, total: int) -> dict:
+    """Feedback 2 bodies for a session: per-question + overall.
+
+    `items` carries the deterministic rubric diffs (see feedback_v2.rubric_diff).
+    One LLM call phrases every question plus the overall summary, so a Results page
+    load costs one request rather than one per question.
+
+    Caching is OPTIONAL and opportunistic. There is no migration for the
+    `session_feedback_v2` table: where it exists the bodies are stored and reused
+    (a completed session's answers and rubrics no longer change, so a cached body
+    stays correct), and where it doesn't, every Results load regenerates. That keeps
+    the feature deployable without a schema change, at one LLM call per page view.
+
+    Never raises and never blocks Results: a model failure degrades to the
+    deterministic bodies built straight from the stored rubric text.
+    """
+    import json as _json       # module-local convention in this file
+    fallback = {"questions": {it["question_id"]: fallback_answer_body(it["diff"])
+                              for it in items},
+                "overall": fallback_overall_body(
+                    {"answered": answered, "total": total,
+                     "recurring_gaps": recurring_gaps([it["diff"] for it in items])})}
+    if not items:
+        return fallback
+
+    # Cache hit: same session, same prompt version. Absent table → skip straight to
+    # generation; a missing cache must never cost the student the real narrative.
+    cache_ready = False
+    try:
+        with repo.conn.cursor() as cur:
+            cur.execute("SELECT to_regclass('public.session_feedback_v2')")
+            cache_ready = cur.fetchone()[0] is not None
+            if cache_ready:
+                cur.execute(
+                    "SELECT payload FROM session_feedback_v2 WHERE session_id = %s::uuid"
+                    " AND version = %s", (session_id, FEEDBACK_V2_VERSION))
+                row = cur.fetchone()
+        if cache_ready and row and row[0]:
+            cached = row[0] if isinstance(row[0], dict) else _json.loads(row[0])
+            parsed = parse_reply(cached)
+            if parsed["questions"] or parsed["overall"]:
+                return {"questions": {**fallback["questions"], **parsed["questions"]},
+                        "overall": parsed["overall"] or fallback["overall"]}
+    except Exception:
+        repo.conn.rollback()             # cache read is best-effort, never fatal
+        cache_ready = False
+
+    ctx = {"answered": answered, "total": total,
+           "recurring_gaps": recurring_gaps([it["diff"] for it in items])}
+    try:
+        raw = call_bedrock(settings, build_fb2_prompt(),
+                           build_fb2_user_message(items, ctx),
+                           max_tokens=LLM_MAX_TOKENS_EVALUATION, temperature=0.3,
+                           retries=1, timeout=EVAL_TIMEOUT_S)
+        parsed = parse_reply(raw)
+    except Exception as err:
+        logger.warning("Feedback 2 generation failed for session %s: %s", session_id, err)
+        return fallback
+    if not parsed["questions"] and not parsed["overall"]:
+        return fallback
+
+    # Merge over the fallback so a question the model skipped still gets a body.
+    out = {"questions": {**fallback["questions"], **parsed["questions"]},
+           "overall": parsed["overall"] or fallback["overall"]}
+    if not cache_ready:
+        return out                       # no cache table on this database
+    try:
+        with repo.conn.cursor() as cur:
+            cur.execute(
+                """INSERT INTO session_feedback_v2 (session_id, org_id, version, payload)
+                   VALUES (%s::uuid, %s::uuid, %s, %s::jsonb)
+                   ON CONFLICT (session_id) DO UPDATE
+                     SET payload = EXCLUDED.payload, version = EXCLUDED.version,
+                         generated_at = now()""",
+                (session_id, str(org_id), FEEDBACK_V2_VERSION, _json.dumps(parsed)))
+        repo.conn.commit()
+    except Exception:
+        repo.conn.rollback()             # serve it uncached rather than failing
+    return out
+
+
 def _query_exam_results(repo, assignment_id: str, student_id: str,
-                        for_student: bool = False) -> dict:
+                        for_student: bool = False, settings=None, org_id=None) -> dict:
     """Assemble the caller's exam results from their most-recent session.
 
     `for_student` gates unreleased scores (see _withhold_unreleased); professors
-    reviewing the same session always see the draft EDS."""
+    reviewing the same session always see the draft EDS.
+
+    `settings`/`org_id` enable Feedback 2 (the "what a full score still needs"
+    narrative). Omit them and the payload simply carries no Feedback 2 — callers
+    that only need scores (tests, analytics) don't pay for an LLM call."""
     with repo.conn.cursor() as cur:
         # Pick the session that represents the result: the most recent COMPLETED
         # attempt (a retake replaces the earlier score), else the most recent
@@ -4582,7 +4677,7 @@ def _query_exam_results(repo, assignment_id: str, student_id: str,
         cur.execute(
             """SELECT st.question_id, q.text, st.student_answer,
                       COALESCE(e.eds_score, 0), e.raw_llm_output, e.eds_components,
-                      q.concept_ids, COALESCE(st.replaced, false)
+                      q.concept_ids, COALESCE(st.replaced, false), q.expected_path
                FROM session_turn st
                JOIN question q ON q.question_id = st.question_id
                LEFT JOIN evaluation e ON e.turn_id = st.turn_id
@@ -4613,6 +4708,7 @@ def _query_exam_results(repo, assignment_id: str, student_id: str,
     comp_sums = {k: 0.0 for k in comp_keys}
     comp_n = 0
     summary_turns = []   # (concept_ids, eds_components) → weakest sub-topics (S-C-5.3)
+    fb2_items = []       # per-question rubric diffs → Feedback 2 narratives
     scored = 0
     def _replaced(t) -> bool:
         return bool(t[7]) if len(t) > 7 else False
@@ -4646,6 +4742,27 @@ def _query_exam_results(repo, assignment_id: str, student_id: str,
                           "feedback": feedback, "components": comp, "exchange": exchange,
                           # Swapped for an alternate: shown, but not part of the score.
                           "replaced": replaced})
+        # Feedback 2 (what a full score still needs): diff this question's rubric
+        # against everything the examiner credited across its sub-turns. Each turn's
+        # eds_components holds only THAT turn's hits (the union is re-derived at
+        # scoring time and not stored), so union them here or a student loses credit
+        # for a concept they produced on an earlier probe.
+        if not replaced:
+            _nodes_seen: set = set()
+            _edges_seen: set = set()
+            for t in basis:
+                _pc = t[5] if isinstance(t[5], dict) else None
+                if not _pc:
+                    continue
+                _nodes_seen.update(_pc.get("nodes_detected") or [])
+                _edges_seen.update(_pc.get("edges_demonstrated") or [])
+            _diff = rubric_diff(turns[0][8] if len(turns[0]) > 8 else None,
+                                _nodes_seen, _edges_seen)
+            if _diff["scorable"]:
+                fb2_items.append({"question_id": qid, "question_text": question_text,
+                                  "answer": student_answers[-1] if student_answers else "",
+                                  "diff": _diff})
+
         if replaced:
             continue
         scored += 1
@@ -4702,10 +4819,26 @@ def _query_exam_results(repo, assignment_id: str, student_id: str,
             repo.conn.rollback()  # graph unavailable → fall back to raw concept ids
         focus_areas = session_summary(summary_turns, label_of, bar=0.5).get("weak", [])
 
+    # Feedback 2 — the "what a full score still needs" narrative, shown next to the
+    # existing feedback so the two variants can be compared. Only on a FINISHED
+    # session: these bodies name rubric concepts the student never produced, which is
+    # an answer key while attempts remain (the live examiner prompt forbids it).
+    # Needs settings+org_id; callers that omit them get no Feedback 2 and no LLM call.
+    feedback_v2, overall_v2 = {}, ""
+    if settings is not None and org_id is not None and srow[1] == "completed":
+        bodies = _feedback_v2(repo, settings, org_id, session_id, fb2_items,
+                              answered, total)
+        feedback_v2, overall_v2 = bodies["questions"], bodies["overall"]
+    for q in q_results:
+        body = feedback_v2.get(q["question_id"])
+        if body:
+            q["feedback_v2"] = body
+
     out = {
         "session_id": session_id, "assignment_id": assignment_id, "status": srow[1],
         "score": overall, "total_questions": total, "questions_answered": answered,
         "feedback": feedback,
+        "feedback_v2": overall_v2,
         "components": components,
         "question_results": q_results,
         "focus_areas": focus_areas,
@@ -7584,7 +7717,8 @@ def _register_delivery(app: FastAPI, deps) -> None:
                 # results below are always the caller's own).
                 _require_assignment_reader(repo, caller, assignment_id)
                 return _query_exam_results(repo, assignment_id, caller.user_id,
-                                           for_student=caller.role != Role.PROFESSOR)
+                                           for_student=caller.role != Role.PROFESSOR,
+                                           settings=d["settings"], org_id=caller.org_id)
             finally:
                 _release_repo(d, repo)
         return _guard(deps, _do)
